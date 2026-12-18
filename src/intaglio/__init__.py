@@ -30,7 +30,7 @@ from .linking import link_enhancers_to_genes, to_nomos_prior
 from .store import CompactChromatinStore
 from .tn5_bias import Tn5BiasModel, fit_cell_gc_tilts, fit_tn5_bias_model
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 __all__ = [
     "Intaglio",

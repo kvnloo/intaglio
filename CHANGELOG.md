@@ -2,6 +2,10 @@
 
 All notable changes to INTAGLIO (`intaglio-atac`).
 
+## v0.4.2 — 2026-12-18
+
+- Kept `>8M` unsorted collision recomputation linear-I/O and bounded-RAM via per-cell disorder tracking and FD-capped external k-way merge with RAII temp-file cleanup (#5, @birnayt).
+
 ## v0.4.1 — 2026-12-18
 
 - Fixed per-batch GC tilt double-counting and pooled saturation residual under `batch_labels` (#2, @birnayt).
