@@ -1886,6 +1886,232 @@ def test_unsorted_and_interleaved_fragment_collision_invariance():
                 assert np.array_equal(ds_ref.X_leaf.toarray(), ds_cpp.X_leaf.toarray())
 
 
+def test_unsorted_collision_per_cell_disorder_and_external_merge():
+    """Verify per-cell disorder detection (zero re-reads on coordinate-sorted, barcode-sorted,
+    and concatenated multi-sample inputs) and multi-level bounded-memory external k-way merge
+    across multi-cell, 1-cell bulk (including size % ways == 1), skewed, partial-cell, and
+    >256-scaffold pooled shards with zero leftover temp files."""
+    import ctypes
+    import gzip
+    import os
+    import shlex
+    import shutil
+    import subprocess
+    import sys
+    from intaglio._native import _configure_signatures, get_native_lib
+
+    def _brute_force_collisions(frag_list, bc_to_idx):
+        by_cc = {}
+        for cn, s, e, bc in frag_list:
+            by_cc.setdefault((cn, bc_to_idx[bc]), []).append((s, e))
+        expected = np.zeros(len(bc_to_idx), dtype=np.int64)
+        for (_, cid_cell), ivs in by_cc.items():
+            ivs.sort(key=lambda x: (x[0], x[1]))
+            for idx_k, (sk, _) in enumerate(ivs):
+                if sum(1 for j in range(idx_k) if ivs[j][1] > sk) >= 2:
+                    expected[cid_cell] += 1
+        return expected
+
+    def _call_stream(lib_obj, frag_path, barcodes, chrom_sizes, out_bin_dir):
+        chroms = list(chrom_sizes.keys())
+        n_cells = len(barcodes)
+        n_chroms = len(chroms)
+        chrom_lens = np.array([chrom_sizes[c] for c in chroms], dtype=np.int64)
+        chrom_offsets = np.zeros(n_chroms, dtype=np.int64)
+        bc_flat = ("\0".join(barcodes) + "\0").encode("utf-8")
+        chr_flat = ("\0".join(chroms) + "\0").encode("utf-8")
+        len_hist = np.zeros(1024, dtype=np.int64)
+        cell_nfrag = np.zeros(n_cells, dtype=np.int64)
+        cell_collisions = np.zeros(n_cells, dtype=np.int64)
+        rc = lib_obj.intaglio_stream_fragments_to_bins(
+            str(frag_path).encode("utf-8"),
+            bc_flat,
+            ctypes.c_int32(n_cells),
+            chr_flat,
+            chrom_lens.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            chrom_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            ctypes.c_int32(n_chroms),
+            ctypes.c_int32(256),
+            len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            cell_nfrag.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            cell_collisions.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            str(out_bin_dir).encode("utf-8"),
+        )
+        return int(rc), cell_collisions
+
+    def _write_gz(path, flist, trailing_newline=True):
+        with gzip.open(path, "wt") as gz:
+            lines = [f"{cn}\t{s}\t{e}\t{bc}\t1" for cn, s, e, bc in flist]
+            gz.write("\n".join(lines) + ("\n" if trailing_newline and lines else ""))
+
+    lib = get_native_lib()
+    if lib is None:
+        pytest.skip("INTAGLIO native C++20 core unavailable on this host")
+
+    rng = np.random.default_rng(9941)
+    # 260 contigs (>256) so both direct shards and chr_pooled.bin are exercised
+    chrom_sizes = {f"chr{c}": 200_000 for c in range(1, 261)}
+    active_chroms = ("chr1", "chr2", "chr258", "chr260")
+    n_cells = 32
+    barcodes = [f"B{i:03d}" for i in range(n_cells)]
+    bc_to_idx = {b: i for i, b in enumerate(barcodes)}
+
+    # Build multi-cell dataset with dense collisions and skewed hot cell B000
+    frags = []
+    for cname in active_chroms:
+        for i in range(n_cells):
+            cnt = 140 if i == 0 else 25
+            starts = rng.integers(500, 190_000, size=cnt)
+            lens = rng.integers(80, 220, size=cnt)
+            for s, ln in zip(starts, lens):
+                frags.append((cname, int(s), int(s + ln), barcodes[i]))
+            if i < 4:
+                for k in range(6):
+                    base = 10_000 + k * 4000
+                    frags.append((cname, base, base + 150, barcodes[i]))
+                    frags.append((cname, base + 15, base + 165, barcodes[i]))
+                    frags.append((cname, base + 30, base + 180, barcodes[i]))
+    oracle = _brute_force_collisions(frags, bc_to_idx)
+    assert int(oracle.sum()) > 100
+
+    # Coordinate-sorted, barcode-sorted, concatenated multi-sample (disjoint barcodes), and shuffled
+    frags_sorted = sorted(frags, key=lambda x: (x[0], x[1], x[2]))
+    frags_bc_sorted = sorted(frags, key=lambda x: (x[3], x[0], x[1], x[2]))
+    sample_a = sorted([f for f in frags if bc_to_idx[f[3]] < n_cells // 2], key=lambda x: (x[0], x[1], x[2]))
+    sample_b = sorted([f for f in frags if bc_to_idx[f[3]] >= n_cells // 2], key=lambda x: (x[0], x[1], x[2]))
+    frags_concat = sample_a + sample_b
+    frags_shuffled = list(frags)
+    rng.shuffle(frags_shuffled)
+
+    # Partial-cell disorder: globally coordinate-sorted except cells 1 and 2 have reversed starts on chr1
+    frags_partial = list(frags_sorted)
+    dirty_idx = [idx for idx, f in enumerate(frags_partial) if f[0] == "chr1" and f[3] in ("B001", "B002")]
+    dirty_vals = [frags_partial[idx] for idx in dirty_idx][::-1]
+    for idx, val in zip(dirty_idx, dirty_vals):
+        frags_partial[idx] = val
+
+    # Partial-cell disorder that still spills >128 dirty recs (only hot cell B000 is dirty, 31/32 cells clean)
+    frags_partial_spill = list(frags_sorted)
+    dirty_hot_idx = [idx for idx, f in enumerate(frags_partial_spill) if f[0] == "chr1" and f[3] == "B000"]
+    dirty_hot_vals = [frags_partial_spill[idx] for idx in dirty_hot_idx][::-1]
+    for idx, val in zip(dirty_hot_idx, dirty_hot_vals):
+        frags_partial_spill[idx] = val
+
+    # Single-cell chrom revisit (chr1 -> chr2 -> chr1) within one contiguous cell run
+    frags_revisit = [
+        ("chr1", 1000, 1200, "B000"),
+        ("chr1", 1010, 1210, "B000"),
+        ("chr2", 500, 650, "B000"),
+        ("chr1", 1020, 1220, "B000"),
+    ]
+    oracle_revisit = _brute_force_collisions(frags_revisit, bc_to_idx)
+    assert int(oracle_revisit[0]) == 1
+
+    # Multi-cell interleaved chrom revisit (B000 returns to chr1 after chr1 was departed post-first_seen)
+    frags_interleaved_revisit = [
+        ("chr1", 1000, 1200, "B000"),
+        ("chr1", 1010, 1210, "B000"),
+        ("chr1", 2000, 2150, "B001"),
+        ("chr2", 500, 650, "B001"),
+        ("chr2", 600, 750, "B000"),
+        ("chr1", 1020, 1220, "B000"),
+    ]
+    oracle_interleaved_revisit = _brute_force_collisions(frags_interleaved_revisit, bc_to_idx)
+    assert int(oracle_interleaved_revisit[0]) == 1
+
+    # 1-cell bulk dataset with 1100 unsorted records: ceil(1100 / 128) = 9 runs (9 % 4 == 1 singleton passthrough)
+    bulk_bcs = ["BULK0"]
+    bulk_frags = []
+    for s, ln in zip(rng.integers(500, 50_000, size=1100), rng.integers(100, 260, size=1100)):
+        bulk_frags.append(("chr1", int(s), int(s + ln), "BULK0"))
+    rng.shuffle(bulk_frags)
+    oracle_bulk = _brute_force_collisions(bulk_frags, {"BULK0": 0})
+    assert int(oracle_bulk[0]) > 20
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        p_sorted = td_p / "sorted.tsv.gz"
+        p_bc = td_p / "bc_sorted.tsv.gz"
+        p_concat = td_p / "concat_multisample.tsv.gz"
+        p_shuf = td_p / "shuffled.tsv.gz"
+        p_partial = td_p / "partial.tsv.gz"
+        p_partial_spill = td_p / "partial_spill.tsv.gz"
+        p_revisit = td_p / "revisit_nonl.tsv.gz"
+        p_irevisit = td_p / "interleaved_revisit.tsv.gz"
+        p_bulk = td_p / "bulk.tsv.gz"
+        _write_gz(p_sorted, frags_sorted)
+        _write_gz(p_bc, frags_bc_sorted)
+        _write_gz(p_concat, frags_concat)
+        _write_gz(p_shuf, frags_shuffled)
+        _write_gz(p_partial, frags_partial)
+        _write_gz(p_partial_spill, frags_partial_spill)
+        _write_gz(p_revisit, frags_revisit, trailing_newline=False)
+        _write_gz(p_irevisit, frags_interleaved_revisit)
+        _write_gz(p_bulk, bulk_frags)
+
+        # 1. Per-cell disorder detection: coordinate-sorted, barcode-sorted, and concatenated
+        #    multi-sample files need ZERO shard re-reads (succeed with out_bin_dir="")
+        for lbl, pth in (("sorted", p_sorted), ("bc_sorted", p_bc), ("concat_multisample", p_concat)):
+            rc_clean, coll_clean = _call_stream(lib, pth, barcodes, chrom_sizes, "")
+            assert rc_clean == len(frags), f"{lbl} unexpectedly triggered shard re-scan (rc={rc_clean})"
+            assert np.array_equal(coll_clean, oracle), f"{lbl} collision mismatch"
+
+        # Genuine disorder (shuffled, partial-cell reversal, chrom revisits, no-newline tail) must return -5 without shards
+        for p_bad in (p_shuf, p_partial, p_partial_spill, p_revisit, p_irevisit):
+            rc_bad, _ = _call_stream(lib, p_bad, barcodes, chrom_sizes, "")
+            assert rc_bad == -5, f"Expected -5 without shards for {p_bad.name}, got {rc_bad}"
+
+        # With shards, all disordered regimes match the exact brute-force oracle with zero leftover .tmp files
+        for name, pth, bcs, n_exp, exp in (
+            ("shuf", p_shuf, barcodes, len(frags), oracle),
+            ("partial", p_partial, barcodes, len(frags), oracle),
+            ("partial_spill", p_partial_spill, barcodes, len(frags), oracle),
+            ("revisit_nonl", p_revisit, barcodes, len(frags_revisit), oracle_revisit),
+            ("interleaved_revisit", p_irevisit, barcodes, len(frags_interleaved_revisit), oracle_interleaved_revisit),
+            ("bulk", p_bulk, bulk_bcs, len(bulk_frags), oracle_bulk),
+        ):
+            sdir = td_p / f"shards_def_{name}"
+            sdir.mkdir()
+            rc_ok, coll_ok = _call_stream(lib, pth, bcs, chrom_sizes, sdir)
+            assert rc_ok == n_exp and np.array_equal(coll_ok, exp), f"Default build mismatch on {name} (rc={rc_ok})"
+            leftovers = [p.name for p in sdir.iterdir() if p.name.endswith(".tmp")]
+            assert not leftovers, f"Leftover temp files in {sdir}: {leftovers}"
+
+        # 2. Multi-level bounded-memory external k-way merge (compiled with small run cap=128 and fan-in=4)
+        cxx_raw = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+        cpp_path = Path(intaglio.__file__).resolve().parent / "csrc" / "intaglio_core.cpp"
+        if cxx_raw and cpp_path.exists() and sys.platform != "win32":
+            cxx_cmd = shlex.split(cxx_raw)
+            ext = ".dylib" if sys.platform == "darwin" else ".so"
+            small_so = td_p / f"libintaglio_small_merge{ext}"
+            cmd = [
+                *cxx_cmd, "-O2", "-std=c++20", "-Wall", "-Wextra", "-shared", "-fPIC",
+                "-DINTAGLIO_COLLISION_MEM_RECS=128ULL",
+                "-DINTAGLIO_COLLISION_MERGE_WAYS=4ULL",
+                str(cpp_path), "-lz", "-o", str(small_so),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0:
+                small_lib = ctypes.CDLL(str(small_so))
+                _configure_signatures(small_lib)
+
+                # Exercises multi-level 4-way merge across direct shards (~8 runs), pooled (~16 runs),
+                # partial-cell in-memory + spill paths, and 1-cell bulk (9 runs -> 9 % 4 == 1 passthrough)
+                for name, pth, bcs, n_exp, exp in (
+                    ("shuf_multilevel", p_shuf, barcodes, len(frags), oracle),
+                    ("partial_in_mem", p_partial, barcodes, len(frags), oracle),
+                    ("partial_spill", p_partial_spill, barcodes, len(frags), oracle),
+                    ("bulk_1cell_9runs", p_bulk, bulk_bcs, len(bulk_frags), oracle_bulk),
+                ):
+                    sdir = td_p / f"shards_small_{name}"
+                    sdir.mkdir()
+                    rc_m, coll_m = _call_stream(small_lib, pth, bcs, chrom_sizes, sdir)
+                    assert rc_m == n_exp, f"External merge failed on {name} (rc={rc_m})"
+                    assert np.array_equal(coll_m, exp), f"External merge collision mismatch on {name}"
+                    leftovers = [p.name for p in sdir.iterdir() if p.name.endswith(".tmp")]
+                    assert not leftovers, f"Leftover temp files after external merge in {sdir}: {leftovers}"
+
+
 def test_gene_activity_excludes_disjoint_nested_regions():
     """compute_gene_activity must filter candidate interval slices by each region's own end > w_lo,
     excluding disjoint nested regions behind an earlier wider interval in both promoter and body modes."""

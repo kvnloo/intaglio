@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <queue>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -100,6 +102,386 @@ inline uint32_t revcomp_kmer(uint32_t code, int k) {
     return rc;
 }
 
+#ifndef INTAGLIO_COLLISION_MEM_RECS
+#define INTAGLIO_COLLISION_MEM_RECS 8000000ULL
+#endif
+#ifndef INTAGLIO_COLLISION_MERGE_WAYS
+#define INTAGLIO_COLLISION_MERGE_WAYS 64ULL
+#endif
+
+struct CellStreamState {
+    uint64_t first_seen = 0;
+    int32_t last_chr = -1;
+    int32_t end1 = -1;
+    int32_t end2 = -1;
+    int32_t last_start = -1;
+    int32_t min_cid = -1;
+    int32_t max_cid = -1;
+    uint8_t dirty = 0;
+};
+
+struct FragRec3 {
+    int32_t s;
+    int32_t e;
+    int32_t cell;
+};
+static_assert(sizeof(FragRec3) == 3 * sizeof(int32_t), "FragRec3 must be packed");
+
+struct FragRec4 {
+    int32_t s;
+    int32_t e;
+    int32_t cell;
+    int32_t cid;
+};
+static_assert(sizeof(FragRec4) == 4 * sizeof(int32_t), "FragRec4 must be packed");
+
+struct FileHandle {
+    FILE* fp = nullptr;
+    FileHandle() = default;
+    explicit FileHandle(FILE* f) : fp(f) {}
+    FileHandle(const FileHandle&) = delete;
+    FileHandle& operator=(const FileHandle&) = delete;
+    FileHandle(FileHandle&& other) noexcept : fp(other.fp) { other.fp = nullptr; }
+    FileHandle& operator=(FileHandle&& other) noexcept {
+        if (this != &other) {
+            (void)close();
+            fp = other.fp;
+            other.fp = nullptr;
+        }
+        return *this;
+    }
+    bool close() {
+        if (!fp) return true;
+        int rc = std::fclose(fp);
+        fp = nullptr;
+        return rc == 0;
+    }
+    ~FileHandle() { (void)close(); }
+};
+
+struct TmpFileGuard {
+    std::vector<std::string> paths;
+    void add(const std::string& p) { paths.push_back(p); }
+    ~TmpFileGuard() {
+        for (const auto& p : paths) {
+            (void)std::remove(p.c_str());
+        }
+    }
+};
+
+template <typename Rec, typename SameGroupFn>
+struct CollisionSweep {
+    int64_t* cell_collisions;
+    SameGroupFn same_group_fn;
+    bool has_prev = false;
+    Rec prev_rec{};
+    int32_t ce1 = -1;
+    int32_t ce2 = -1;
+
+    bool operator()(const Rec& r) {
+        if (!has_prev || !same_group_fn(prev_rec, r)) {
+            has_prev = true;
+            prev_rec = r;
+            ce1 = r.e;
+            ce2 = -1;
+        } else {
+            if (r.s < ce1 && r.s < ce2) {
+                cell_collisions[r.cell] += 1;
+            }
+            if (r.e >= ce1) {
+                ce2 = ce1;
+                ce1 = r.e;
+            } else if (r.e > ce2) {
+                ce2 = r.e;
+            }
+            prev_rec = r;
+        }
+        return true;
+    }
+};
+
+// Recompute exact diploid >2-overlap collisions for dirty cells from one binary shard
+// in bounded memory and FD-capped external k-way merge sort (one sequential shard read,
+// one sorted-run write, and streaming <=64-way merge; extra passes only above 512M dirty recs/shard).
+template <typename Rec, typename LessFn, typename SameGroupFn>
+bool recompute_shard_collisions(
+    const std::string& shard_path,
+    size_t n_rec,
+    const std::string& tmp_prefix,
+    const std::vector<CellStreamState>& cell_state,
+    bool all_dirty,
+    int64_t* cell_collisions,
+    LessFn less_fn,
+    SameGroupFn same_group_fn
+) {
+    if (n_rec == 0) return true;
+    constexpr size_t MAX_IN_MEM_RECS = std::max<size_t>(1, static_cast<size_t>(INTAGLIO_COLLISION_MEM_RECS));
+    constexpr size_t MAX_MERGE_WAYS = std::max<size_t>(2, static_cast<size_t>(INTAGLIO_COLLISION_MERGE_WAYS));
+    constexpr size_t STREAM_CHUNK_RECS = std::min<size_t>(262144, MAX_IN_MEM_RECS);
+
+    // Declared first so all local FileHandles close before TmpFileGuard unlinks temp files (Windows-safe).
+    TmpFileGuard tmp_guard;
+
+    auto sweep_sorted_vec = [&](const std::vector<Rec>& recs) {
+        CollisionSweep<Rec, SameGroupFn> sweep{cell_collisions, same_group_fn};
+        for (const auto& r : recs) {
+            (void)sweep(r);
+        }
+    };
+
+    FileHandle rf(std::fopen(shard_path.c_str(), "rb"));
+    if (!rf.fp) return false;
+
+    // Fast in-memory path when the entire shard fits within the memory budget.
+    if (n_rec <= MAX_IN_MEM_RECS) {
+        std::vector<Rec> recs(n_rec);
+        size_t nr = std::fread(recs.data(), sizeof(Rec), n_rec, rf.fp);
+        (void)rf.close();
+        if (nr != n_rec) return false;
+        if (!all_dirty) {
+            size_t out_idx = 0;
+            for (size_t i = 0; i < n_rec; ++i) {
+                if (cell_state[recs[i].cell].dirty) {
+                    recs[out_idx++] = recs[i];
+                }
+            }
+            recs.resize(out_idx);
+        }
+        if (!recs.empty()) {
+            std::sort(recs.begin(), recs.end(), less_fn);
+            sweep_sorted_vec(recs);
+        }
+        return true;
+    }
+
+    // Pass 1: single sequential read of the shard, filtering to dirty cells and spilling sorted runs.
+    std::vector<std::string> run_files;
+    std::vector<size_t> run_counts;
+    size_t run_seq = 0;
+    std::vector<Rec> run_buf;
+
+    auto flush_run = [&]() -> bool {
+        if (run_buf.empty()) return true;
+        std::sort(run_buf.begin(), run_buf.end(), less_fn);
+        std::string rpath = tmp_prefix + "_r" + std::to_string(run_seq++) + ".tmp";
+        FileHandle wf(std::fopen(rpath.c_str(), "wb"));
+        if (!wf.fp) return false;
+        tmp_guard.add(rpath);
+        size_t nw = std::fwrite(run_buf.data(), sizeof(Rec), run_buf.size(), wf.fp);
+        bool ok = (nw == run_buf.size());
+        if (!wf.close()) ok = false;
+        if (!ok) return false;
+        run_files.push_back(std::move(rpath));
+        run_counts.push_back(run_buf.size());
+        run_buf.clear();
+        return true;
+    };
+
+    if (all_dirty) {
+        run_buf.reserve(MAX_IN_MEM_RECS);
+        size_t rem = n_rec;
+        while (rem > 0) {
+            size_t want = std::min<size_t>(rem, MAX_IN_MEM_RECS);
+            run_buf.resize(want);
+            size_t nr = std::fread(run_buf.data(), sizeof(Rec), want, rf.fp);
+            if (nr != want) return false;
+            rem -= nr;
+            if (!flush_run()) return false;
+        }
+    } else {
+        std::vector<Rec> chunk_buf(STREAM_CHUNK_RECS);
+        size_t rem = n_rec;
+        while (rem > 0) {
+            size_t want = std::min<size_t>(rem, STREAM_CHUNK_RECS);
+            size_t nr = std::fread(chunk_buf.data(), sizeof(Rec), want, rf.fp);
+            if (nr != want) return false;
+            rem -= nr;
+            for (size_t i = 0; i < nr; ++i) {
+                if (!cell_state[chunk_buf[i].cell].dirty) continue;
+                if (run_buf.size() == MAX_IN_MEM_RECS) {
+                    if (!flush_run()) return false;
+                }
+                run_buf.push_back(chunk_buf[i]);
+            }
+        }
+        if (!run_files.empty() && !run_buf.empty()) {
+            if (!flush_run()) return false;
+        }
+    }
+    (void)rf.close();
+
+    // If dirty records fit entirely in memory, sort and sweep with zero temp files written.
+    if (run_files.empty()) {
+        if (!run_buf.empty()) {
+            std::sort(run_buf.begin(), run_buf.end(), less_fn);
+            sweep_sorted_vec(run_buf);
+        }
+        return true;
+    }
+
+    // Free Pass-1 sort buffer before allocating bounded merge buffers.
+    std::vector<Rec>().swap(run_buf);
+
+    struct RunReader {
+        FileHandle fh;
+        std::string path;
+        size_t remaining = 0;
+        std::vector<Rec> buf;
+        size_t pos = 0;
+        size_t len = 0;
+
+        bool refill() {
+            size_t want = std::min<size_t>(remaining, buf.size());
+            if (want == 0) {
+                (void)fh.close();
+                pos = 0;
+                len = 0;
+                return true;
+            }
+            size_t nr = std::fread(buf.data(), sizeof(Rec), want, fh.fp);
+            if (nr != want) return false;
+            remaining -= nr;
+            pos = 0;
+            len = nr;
+            if (remaining == 0) (void)fh.close();
+            return true;
+        }
+    };
+
+    auto merge_runs = [&](const std::vector<std::string>& files,
+                          const std::vector<size_t>& counts,
+                          auto&& consumer_fn) -> bool {
+        const size_t k = files.size();
+        const size_t way_buf_recs = std::max<size_t>(
+            1, std::min<size_t>(65536, MAX_IN_MEM_RECS / std::max<size_t>(1, k))
+        );
+        std::vector<RunReader> readers;
+        readers.reserve(k);
+
+        struct HeapNode {
+            Rec rec;
+            size_t way;
+        };
+        auto heap_cmp = [&](const HeapNode& a, const HeapNode& b) {
+            if (less_fn(b.rec, a.rec)) return true;
+            if (less_fn(a.rec, b.rec)) return false;
+            return a.way > b.way;
+        };
+        std::priority_queue<HeapNode, std::vector<HeapNode>, decltype(heap_cmp)> pq(heap_cmp);
+
+        bool ok = true;
+        for (size_t w = 0; w < k; ++w) {
+            RunReader rr;
+            rr.path = files[w];
+            rr.remaining = counts[w];
+            if (rr.remaining == 0) {
+                readers.push_back(std::move(rr));
+                continue;
+            }
+            rr.fh = FileHandle(std::fopen(rr.path.c_str(), "rb"));
+            if (!rr.fh.fp) {
+                ok = false;
+                break;
+            }
+            rr.buf.resize(std::min<size_t>(way_buf_recs, rr.remaining));
+            if (!rr.refill()) {
+                ok = false;
+                break;
+            }
+            if (rr.pos < rr.len) {
+                pq.push(HeapNode{rr.buf[rr.pos++], w});
+            }
+            readers.push_back(std::move(rr));
+        }
+
+        while (ok && !pq.empty()) {
+            HeapNode top = pq.top();
+            pq.pop();
+            if (!consumer_fn(top.rec)) {
+                ok = false;
+                break;
+            }
+            RunReader& rr = readers[top.way];
+            if (rr.pos < rr.len) {
+                pq.push(HeapNode{rr.buf[rr.pos++], top.way});
+            } else if (rr.remaining > 0) {
+                if (!rr.refill()) {
+                    ok = false;
+                    break;
+                }
+                if (rr.pos < rr.len) {
+                    pq.push(HeapNode{rr.buf[rr.pos++], top.way});
+                }
+            }
+        }
+
+        for (auto& rr : readers) {
+            (void)rr.fh.close();
+        }
+        for (const auto& f : files) {
+            (void)std::remove(f.c_str());
+        }
+        return ok;
+    };
+
+    // Multi-level k-way merge whenever run count exceeds the FD-safe fan-in cap.
+    const size_t out_buf_cap = std::max<size_t>(1, std::min<size_t>(65536, MAX_IN_MEM_RECS));
+    while (run_files.size() > MAX_MERGE_WAYS) {
+        std::vector<std::string> next_files;
+        std::vector<size_t> next_counts;
+        for (size_t i = 0; i < run_files.size(); i += MAX_MERGE_WAYS) {
+            size_t j = std::min<size_t>(run_files.size(), i + MAX_MERGE_WAYS);
+            if (j - i == 1) {
+                next_files.push_back(std::move(run_files[i]));
+                next_counts.push_back(run_counts[i]);
+                continue;
+            }
+            std::string mpath = tmp_prefix + "_r" + std::to_string(run_seq++) + ".tmp";
+            FileHandle mwf(std::fopen(mpath.c_str(), "wb"));
+            if (!mwf.fp) return false;
+            tmp_guard.add(mpath);
+            std::vector<Rec> out_buf;
+            out_buf.reserve(out_buf_cap);
+            size_t merged_cnt = 0;
+            auto write_consumer = [&](const Rec& r) -> bool {
+                out_buf.push_back(r);
+                ++merged_cnt;
+                if (out_buf.size() >= out_buf_cap) {
+                    if (std::fwrite(out_buf.data(), sizeof(Rec), out_buf.size(), mwf.fp) != out_buf.size()) {
+                        return false;
+                    }
+                    out_buf.clear();
+                }
+                return true;
+            };
+            std::vector<std::string> sub_files(
+                run_files.begin() + static_cast<std::ptrdiff_t>(i),
+                run_files.begin() + static_cast<std::ptrdiff_t>(j)
+            );
+            std::vector<size_t> sub_counts(
+                run_counts.begin() + static_cast<std::ptrdiff_t>(i),
+                run_counts.begin() + static_cast<std::ptrdiff_t>(j)
+            );
+            bool ok = merge_runs(sub_files, sub_counts, write_consumer);
+            if (ok && !out_buf.empty()) {
+                if (std::fwrite(out_buf.data(), sizeof(Rec), out_buf.size(), mwf.fp) != out_buf.size()) {
+                    ok = false;
+                }
+            }
+            if (!mwf.close()) ok = false;
+            if (!ok) return false;
+            next_files.push_back(std::move(mpath));
+            next_counts.push_back(merged_cnt);
+        }
+        run_files = std::move(next_files);
+        run_counts = std::move(next_counts);
+    }
+
+    // Final k-way merge directly into the streaming diploid collision counter.
+    CollisionSweep<Rec, SameGroupFn> sweep_consumer{cell_collisions, same_group_fn};
+    return merge_runs(run_files, run_counts, sweep_consumer);
+}
+
 } // anonymous namespace
 
 extern "C" {
@@ -179,31 +561,64 @@ int64_t intaglio_stream_fragments_to_bins(
         }
     }
 
-    // Streaming collision detector per cell (tracks last 2 fragment ends on current chrom)
-    std::vector<int32_t> last_chr(n_cells, -1);
-    std::vector<int32_t> end1(n_cells, -1);
-    std::vector<int32_t> end2(n_cells, -1);
-    std::vector<int32_t> prev_start(n_chroms, -1);
-    std::vector<uint8_t> chrom_closed(n_chroms, 0);
+    // Streaming collision detector with timestamp-based per-cell disorder tracking.
+    // Exact in one pass for coordinate-sorted, barcode-sorted, and concatenated multi-sample
+    // (disjoint-barcode) inputs; only cells that see a start reversal or revisit a chromosome
+    // that was globally departed after that cell's first_seen timestamp are marked dirty.
+    uint64_t frag_seq = 0;
+    std::vector<uint64_t> chrom_last_leave(static_cast<size_t>(std::max<int32_t>(n_chroms, 0)), 0);
+    std::vector<CellStreamState> cell_state(static_cast<size_t>(std::max<int32_t>(n_cells, 0)));
     std::vector<size_t> shard_counts(n_direct, 0);
     size_t pooled_count = 0;
     int32_t prev_cid = -1;
-    bool need_sort_collisions = false;
-    auto track_order = [&](int32_t cid_v, int32_t s_v) {
+    size_t n_dirty_cells = 0;
+
+    auto record_collision_and_order = [&](int32_t cid_v, int32_t s_v, int32_t e_v, int32_t cell_v) {
+        ++frag_seq;
         if (cid_v < n_direct) {
             shard_counts[cid_v] += 1;
         } else {
             pooled_count += 1;
         }
         if (cid_v != prev_cid) {
-            if (prev_cid >= 0) chrom_closed[prev_cid] = 1;
-            if (chrom_closed[cid_v]) need_sort_collisions = true;
+            if (prev_cid >= 0) chrom_last_leave[prev_cid] = frag_seq;
             prev_cid = cid_v;
         }
-        if (s_v < prev_start[cid_v]) {
-            need_sort_collisions = true;
+        CellStreamState& st = cell_state[cell_v];
+        if (st.first_seen == 0) {
+            st.first_seen = frag_seq;
+            st.min_cid = cid_v;
+            st.max_cid = cid_v;
         } else {
-            prev_start[cid_v] = s_v;
+            if (cid_v < st.min_cid) st.min_cid = cid_v;
+            if (cid_v > st.max_cid) st.max_cid = cid_v;
+        }
+        if (!st.dirty) {
+            if (st.last_chr == cid_v) {
+                if (s_v < st.last_start) {
+                    st.dirty = 1;
+                    ++n_dirty_cells;
+                } else {
+                    if (s_v < st.end1 && s_v < st.end2) {
+                        cell_collisions[cell_v] += 1;
+                    }
+                    if (e_v > st.end1) {
+                        st.end2 = st.end1;
+                        st.end1 = e_v;
+                    } else if (e_v > st.end2) {
+                        st.end2 = e_v;
+                    }
+                }
+            } else {
+                if (st.last_chr >= 0 && chrom_last_leave[cid_v] > st.first_seen) {
+                    st.dirty = 1;
+                    ++n_dirty_cells;
+                }
+                st.last_chr = cid_v;
+                st.end1 = e_v;
+                st.end2 = -1;
+            }
+            st.last_start = s_v;
         }
     };
 
@@ -283,22 +698,9 @@ int64_t intaglio_stream_fragments_to_bins(
                                         int32_t hbin = static_cast<int32_t>(std::min<int64_t>(flen, 1023));
                                         len_hist_1024[hbin] += 1;
                                         cell_nfrag[cell] += 1;
-                                        track_order(cid, static_cast<int32_t>(s));
-                                        if (last_chr[cell] == cid) {
-                                            if (s < end1[cell] && s < end2[cell]) {
-                                                cell_collisions[cell] += 1;
-                                            }
-                                            if (e > end1[cell]) {
-                                                end2[cell] = end1[cell];
-                                                end1[cell] = static_cast<int32_t>(e);
-                                            } else if (e > end2[cell]) {
-                                                end2[cell] = static_cast<int32_t>(e);
-                                            }
-                                        } else {
-                                            last_chr[cell] = cid;
-                                            end1[cell] = static_cast<int32_t>(e);
-                                            end2[cell] = -1;
-                                        }
+                                        record_collision_and_order(
+                                            cid, static_cast<int32_t>(s), static_cast<int32_t>(e), cell
+                                        );
                                         if (write_shards) {
                                             if (cid < n_direct) {
                                                 auto& sb = shard_bufs[cid];
@@ -377,22 +779,7 @@ int64_t intaglio_stream_fragments_to_bins(
             int64_t flen = e - s;
             len_hist_1024[std::min<int64_t>(flen, 1023)] += 1;
             cell_nfrag[cell] += 1;
-            track_order(cid, static_cast<int32_t>(s));
-            if (last_chr[cell] == cid) {
-                if (s < end1[cell] && s < end2[cell]) {
-                    cell_collisions[cell] += 1;
-                }
-                if (e > end1[cell]) {
-                    end2[cell] = end1[cell];
-                    end1[cell] = static_cast<int32_t>(e);
-                } else if (e > end2[cell]) {
-                    end2[cell] = static_cast<int32_t>(e);
-                }
-            } else {
-                last_chr[cell] = cid;
-                end1[cell] = static_cast<int32_t>(e);
-                end2[cell] = -1;
-            }
+            record_collision_and_order(cid, static_cast<int32_t>(s), static_cast<int32_t>(e), cell);
             if (write_shards) {
                 if (cid < n_direct) {
                     auto& sb = shard_bufs[cid];
@@ -444,20 +831,9 @@ int64_t intaglio_stream_fragments_to_bins(
                                     int64_t flen = e - s;
                                     len_hist_1024[(flen < 1023) ? flen : 1023] += 1;
                                     cell_nfrag[cell] += 1;
-                                    track_order(cid, static_cast<int32_t>(s));
-                                    if (last_chr[cell] != cid) {
-                                        last_chr[cell] = cid;
-                                        end1[cell] = static_cast<int32_t>(e);
-                                        end2[cell] = -1;
-                                    } else {
-                                        if (s < end1[cell] && s < end2[cell]) cell_collisions[cell] += 1;
-                                        if (e > end1[cell]) {
-                                            end2[cell] = end1[cell];
-                                            end1[cell] = static_cast<int32_t>(e);
-                                        } else if (e > end2[cell]) {
-                                            end2[cell] = static_cast<int32_t>(e);
-                                        }
-                                    }
+                                    record_collision_and_order(
+                                        cid, static_cast<int32_t>(s), static_cast<int32_t>(e), cell
+                                    );
                                     if (write_shards) {
                                         if (cid < n_direct) {
                                             auto& sb = shard_bufs[cid];
@@ -495,169 +871,66 @@ int64_t intaglio_stream_fragments_to_bins(
             }
             std::fclose(pooled_file);
         }
-        // If input fragments arrived out of (chrom, start) order or with interleaved chromosomes,
-        // recompute exact diploid >2-overlap collisions from the written shards sorted by (cell, start, end).
-        // Uses tracked 64-bit record counts (no 32-bit ftell overflow) and cell-striped bounded-memory passes on huge shards.
-        if (need_sort_collisions && write_ok) {
-            std::memset(cell_collisions, 0, sizeof(int64_t) * static_cast<size_t>(n_cells));
-            constexpr size_t MAX_IN_MEM_RECS = 8000000;
-            constexpr size_t STREAM_CHUNK_RECS = 1048576;
-            struct FragRec3 { int32_t s, e, cell; };
-            auto scan_direct = [&](std::vector<FragRec3>& recs) {
-                std::sort(recs.begin(), recs.end(), [](const FragRec3& a, const FragRec3& b) {
+        // If any cell saw out-of-order starts or revisited a chromosome, recompute exact
+        // diploid >2-overlap collisions for dirty cells only in bounded memory via external k-way merge.
+        if (n_dirty_cells > 0 && write_ok) {
+            try {
+                int32_t dirty_min_cid = n_chroms;
+                int32_t dirty_max_cid = -1;
+                for (int32_t i = 0; i < n_cells; ++i) {
+                    if (cell_state[i].dirty) {
+                        cell_collisions[i] = 0;
+                        if (cell_state[i].min_cid >= 0) {
+                            dirty_min_cid = std::min(dirty_min_cid, cell_state[i].min_cid);
+                            dirty_max_cid = std::max(dirty_max_cid, cell_state[i].max_cid);
+                        }
+                    }
+                }
+                const bool all_dirty = (n_dirty_cells == static_cast<size_t>(n_cells));
+                auto direct_less = [](const FragRec3& a, const FragRec3& b) {
                     if (a.cell != b.cell) return a.cell < b.cell;
                     if (a.s != b.s) return a.s < b.s;
                     return a.e < b.e;
-                });
-                int32_t cur_cell = -1, ce1 = -1, ce2 = -1;
-                for (const auto& r : recs) {
-                    if (r.cell != cur_cell) {
-                        cur_cell = r.cell;
-                        ce1 = r.e;
-                        ce2 = -1;
-                    } else {
-                        if (r.s < ce1 && r.s < ce2) {
-                            cell_collisions[cur_cell] += 1;
-                        }
-                        if (r.e >= ce1) {
-                            ce2 = ce1;
-                            ce1 = r.e;
-                        } else if (r.e > ce2) {
-                            ce2 = r.e;
-                        }
-                    }
-                }
-            };
-            for (int32_t c = 0; c < n_direct && write_ok; ++c) {
-                size_t n_rec = shard_counts[c];
-                if (n_rec == 0) continue;
-                std::string fpath = std::string(out_bin_dir) + "/chr_" + std::to_string(c) + ".bin";
-                FILE* rf = std::fopen(fpath.c_str(), "rb");
-                if (!rf) {
-                    write_ok = false;
-                    break;
-                }
-                if (n_rec <= MAX_IN_MEM_RECS) {
-                    std::vector<FragRec3> recs(n_rec);
-                    size_t nr = std::fread(recs.data(), sizeof(FragRec3), n_rec, rf);
-                    if (nr != n_rec) {
+                };
+                auto direct_same_group = [](const FragRec3& a, const FragRec3& b) {
+                    return a.cell == b.cell;
+                };
+                int32_t c_lo = std::max<int32_t>(0, dirty_min_cid);
+                int32_t c_hi = std::min<int32_t>(n_direct - 1, dirty_max_cid);
+                for (int32_t c = c_lo; c <= c_hi && write_ok; ++c) {
+                    size_t n_rec = shard_counts[c];
+                    if (n_rec == 0) continue;
+                    std::string fpath = std::string(out_bin_dir) + "/chr_" + std::to_string(c) + ".bin";
+                    std::string tpref = std::string(out_bin_dir) + "/.intaglio_coll_c" + std::to_string(c);
+                    if (!recompute_shard_collisions<FragRec3>(
+                            fpath, n_rec, tpref, cell_state, all_dirty,
+                            cell_collisions, direct_less, direct_same_group)) {
                         write_ok = false;
-                    } else {
-                        scan_direct(recs);
-                    }
-                } else {
-                    size_t n_passes = (n_rec + MAX_IN_MEM_RECS - 1) / MAX_IN_MEM_RECS;
-                    int32_t c_step = static_cast<int32_t>(
-                        std::max<size_t>(1, (static_cast<size_t>(n_cells) + n_passes - 1) / n_passes)
-                    );
-                    std::vector<FragRec3> chunk_buf(STREAM_CHUNK_RECS);
-                    std::vector<FragRec3> stripe;
-                    stripe.reserve(MAX_IN_MEM_RECS);
-                    for (int32_t c0 = 0; c0 < n_cells && write_ok; c0 += c_step) {
-                        int32_t c1 = std::min<int32_t>(n_cells, c0 + c_step);
-                        std::rewind(rf);
-                        stripe.clear();
-                        size_t rem = n_rec;
-                        while (rem > 0) {
-                            size_t want = std::min<size_t>(rem, STREAM_CHUNK_RECS);
-                            size_t nr = std::fread(chunk_buf.data(), sizeof(FragRec3), want, rf);
-                            if (nr != want) {
-                                write_ok = false;
-                                break;
-                            }
-                            rem -= nr;
-                            for (size_t i = 0; i < nr; ++i) {
-                                if (chunk_buf[i].cell >= c0 && chunk_buf[i].cell < c1) {
-                                    stripe.push_back(chunk_buf[i]);
-                                }
-                            }
-                        }
-                        if (write_ok && !stripe.empty()) {
-                            scan_direct(stripe);
-                        }
                     }
                 }
-                std::fclose(rf);
-            }
-            if (has_pooled && pooled_count > 0 && write_ok) {
-                struct FragRec4 { int32_t s, e, cell, cid; };
-                auto scan_pooled = [&](std::vector<FragRec4>& recs) {
-                    std::sort(recs.begin(), recs.end(), [](const FragRec4& a, const FragRec4& b) {
+                if (has_pooled && pooled_count > 0 && dirty_max_cid >= n_direct && write_ok) {
+                    auto pooled_less = [](const FragRec4& a, const FragRec4& b) {
                         if (a.cid != b.cid) return a.cid < b.cid;
                         if (a.cell != b.cell) return a.cell < b.cell;
                         if (a.s != b.s) return a.s < b.s;
                         return a.e < b.e;
-                    });
-                    int32_t cur_cid = -1, cur_cell = -1, ce1 = -1, ce2 = -1;
-                    for (const auto& r : recs) {
-                        if (r.cid != cur_cid || r.cell != cur_cell) {
-                            cur_cid = r.cid;
-                            cur_cell = r.cell;
-                            ce1 = r.e;
-                            ce2 = -1;
-                        } else {
-                            if (r.s < ce1 && r.s < ce2) {
-                                cell_collisions[cur_cell] += 1;
-                            }
-                            if (r.e >= ce1) {
-                                ce2 = ce1;
-                                ce1 = r.e;
-                            } else if (r.e > ce2) {
-                                ce2 = r.e;
-                            }
-                        }
+                    };
+                    auto pooled_same_group = [](const FragRec4& a, const FragRec4& b) {
+                        return a.cid == b.cid && a.cell == b.cell;
+                    };
+                    std::string ppath = std::string(out_bin_dir) + "/chr_pooled.bin";
+                    std::string tpref = std::string(out_bin_dir) + "/.intaglio_coll_pooled";
+                    if (!recompute_shard_collisions<FragRec4>(
+                            ppath, pooled_count, tpref, cell_state, all_dirty,
+                            cell_collisions, pooled_less, pooled_same_group)) {
+                        write_ok = false;
                     }
-                };
-                std::string ppath = std::string(out_bin_dir) + "/chr_pooled.bin";
-                FILE* rf = std::fopen(ppath.c_str(), "rb");
-                if (!rf) {
-                    write_ok = false;
-                } else {
-                    if (pooled_count <= MAX_IN_MEM_RECS) {
-                        std::vector<FragRec4> recs(pooled_count);
-                        size_t nr = std::fread(recs.data(), sizeof(FragRec4), pooled_count, rf);
-                        if (nr != pooled_count) {
-                            write_ok = false;
-                        } else {
-                            scan_pooled(recs);
-                        }
-                    } else {
-                        size_t n_passes = (pooled_count + MAX_IN_MEM_RECS - 1) / MAX_IN_MEM_RECS;
-                        int32_t c_step = static_cast<int32_t>(
-                            std::max<size_t>(1, (static_cast<size_t>(n_cells) + n_passes - 1) / n_passes)
-                        );
-                        std::vector<FragRec4> chunk_buf(STREAM_CHUNK_RECS);
-                        std::vector<FragRec4> stripe;
-                        stripe.reserve(MAX_IN_MEM_RECS);
-                        for (int32_t c0 = 0; c0 < n_cells && write_ok; c0 += c_step) {
-                            int32_t c1 = std::min<int32_t>(n_cells, c0 + c_step);
-                            std::rewind(rf);
-                            stripe.clear();
-                            size_t rem = pooled_count;
-                            while (rem > 0) {
-                                size_t want = std::min<size_t>(rem, STREAM_CHUNK_RECS);
-                                size_t nr = std::fread(chunk_buf.data(), sizeof(FragRec4), want, rf);
-                                if (nr != want) {
-                                    write_ok = false;
-                                    break;
-                                }
-                                rem -= nr;
-                                for (size_t i = 0; i < nr; ++i) {
-                                    if (chunk_buf[i].cell >= c0 && chunk_buf[i].cell < c1) {
-                                        stripe.push_back(chunk_buf[i]);
-                                    }
-                                }
-                            }
-                            if (write_ok && !stripe.empty()) {
-                                scan_pooled(stripe);
-                            }
-                        }
-                    }
-                    std::fclose(rf);
                 }
+            } catch (...) {
+                write_ok = false;
             }
         }
-    } else if (need_sort_collisions) {
+    } else if (n_dirty_cells > 0) {
         return -5;
     }
     return write_ok ? total_kept : -4;
