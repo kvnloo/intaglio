@@ -10,6 +10,7 @@ from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
 import scipy.sparse as sp
+from scipy.special import gammainc, gammaincc
 
 from ._native import get_native_lib
 from .fragments import ChromatinDataset
@@ -26,30 +27,26 @@ SparseLike = Union[sp.csr_matrix, CompactChromatinStore]
 
 
 def _censored_poisson_mean(lam: np.ndarray, cap: int) -> np.ndarray:
-    """Exact expectation E[min(Poisson(lam), cap)] for integer diploid/repeat ceiling cap >= 1."""
+    """Exact expectation E[min(Poisson(lam), cap)] for any integer ceiling cap >= 1 via incomplete gamma."""
+    lc = np.maximum(np.asarray(lam, dtype=np.float64), 0.0)
     if cap <= 1:
-        return -np.expm1(-np.maximum(lam, 0.0))
-    if cap == 2:
-        lc = np.maximum(lam, 0.0)
-        return 2.0 - (2.0 + lc) * np.exp(-np.minimum(lc, 700.0))
-    lc = np.clip(lam, 0.0, float(cap) * 15.0 + 50.0)
-    term = np.exp(-lc)
-    rem = float(cap) * term
-    for k in range(1, cap):
-        term = term * (lc / float(k))
-        rem = rem + float(cap - k) * term
-    return np.maximum(0.0, float(cap) - rem)
+        return -np.expm1(-lc)
+    # Exact identity: E[min(Pois(lam), c)] = lam * Q(c - 1, lam) + c * P(c, lam) (exact & overflow-free for all c >= 2)
+    fin = np.isfinite(lc)
+    lc_f = np.where(fin, lc, 0.0)
+    res = lc_f * gammaincc(float(cap - 1), lc_f) + float(cap) * gammainc(float(cap), lc_f)
+    return np.where(fin, res, float(cap))
 
 
 def _fit_censored_poisson_null_basis(
     cell_nfrag: np.ndarray,
     feat_counts: np.ndarray,
     repeat_cap: float,
-    rank: int = 4,
+    rank: Optional[int] = None,
     n_grid: int = 64,
     max_iter: int = 32,
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
-    """Fit a low-rank (rank <= 4) residual correction for diploid-censored Poisson saturation.
+    """Fit a low-rank residual correction for diploid/repeat-censored Poisson saturation.
 
     Under the pure null X_ij = min(Poisson(d_i * r_j), c), E[X_ij] = m_c(d_i * r_j) deviates from the
     linear rank-1 null n_i * pi_j whenever heavy-tailed feature rates approach the cap c. Solves for
@@ -59,7 +56,7 @@ def _fit_censored_poisson_null_basis(
     is negligible (max |1 - m_c(lam)/lam| < 1e-3).
     """
     cap = int(round(float(repeat_cap)))
-    if cap < 1 or cap >= 50:
+    if cap < 1:
         return None
     n_pos_m = cell_nfrag >= 1.0
     c_pos_m = feat_counts >= 1.0
@@ -71,15 +68,13 @@ def _fit_censored_poisson_null_basis(
 
     # Quick upper-bound check: if max(n_i) * max(C_j) / S_tot is far below cap, saturation is negligible
     lam_ub = float(cell_nfrag[n_pos_m].max()) * float(feat_counts[c_pos_m].max()) / S_tot
-    if lam_ub < 0.05 * float(cap):
-        return None
     m_ub = float(_censored_poisson_mean(np.array([lam_ub]), cap)[0])
     if 1.0 - (m_ub / max(lam_ub, 1e-12)) < 1e-3:
         return None
 
     def _log_quantile_bins(vals: np.ndarray, g: int):
         lv = np.log(np.maximum(vals, 1.0))
-        qs = np.unique(np.quantile(lv, np.linspace(0.0, 1.0, g + 1)))
+        qs = np.unique(np.linspace(float(lv.min()), float(lv.max()), g + 1))
         if qs.size <= 2:
             return np.array([float(vals.mean())]), np.array([float(vals.size)]), np.zeros(vals.size, dtype=np.int32)
         bid = np.clip(np.digitize(lv, qs[1:-1]), 0, qs.size - 2).astype(np.int32)
@@ -127,7 +122,10 @@ def _fit_censored_poisson_null_basis(
     U, s, Vt = np.linalg.svd(Dw, full_matrices=False)
     if s.size == 0 or s[0] <= 1e-12:
         return None
-    r_use = min(int(rank), int(np.sum(s > 1e-4 * s[0])))
+    s2 = s * s
+    e_cum = np.cumsum(s2) / max(float(np.sum(s2)), 1e-30)
+    r_auto = int(np.searchsorted(e_cum, 1.0 - 1e-4)) + 1
+    r_use = min(int(s.size), r_auto if rank is None else min(int(rank), int(np.sum(s > 1e-4 * s[0]))))
     if r_use == 0:
         return None
 
@@ -1579,7 +1577,7 @@ def fit_embedding(
             m_g = b_codes == g
             if not np.any(m_g):
                 continue
-            sat_g = _fit_censored_poisson_null_basis(cell_nfrag[m_g], batch_feat_counts[g], repeat_cap, rank=4)
+            sat_g = _fit_censored_poisson_null_basis(cell_nfrag[m_g], batch_feat_counts[g], repeat_cap)
             if sat_g is None:
                 continue
             B_sat_g, alpha_sat_g, ln_g, A_g = sat_g
@@ -1601,7 +1599,7 @@ def fit_embedding(
             sat_batch_log_n_grid = np.concatenate(sg_list).astype(np.float64)
             sat_batch_a_grid = np.concatenate(sa_flat_list).astype(np.float64)
     else:
-        sat_res = _fit_censored_poisson_null_basis(cell_nfrag, feat_counts, repeat_cap, rank=4)
+        sat_res = _fit_censored_poisson_null_basis(cell_nfrag, feat_counts, repeat_cap)
         if sat_res is not None:
             B_sat, alpha_sat, sat_log_n_grid, sat_a_grid = sat_res
             B_gc = np.hstack([B_gc, B_sat]).astype(np.float32)

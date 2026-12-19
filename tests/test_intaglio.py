@@ -2146,3 +2146,35 @@ def test_gene_activity_excludes_disjoint_nested_regions():
                     result.toarray(), [[2.0 + 3.0 * weight], [4.0 + 5.0 * weight]], rtol=1e-6,
                 )
 
+
+
+def test_censored_poisson_incomplete_gamma_high_cap_null_invariance():
+    """Verify exact incomplete-gamma censored-Poisson null removes the cap>=50 cliff across low/high caps and +inf."""
+    from intaglio.embedding import _censored_poisson_mean
+
+    # 1. Exact incomplete-gamma identity across cap=1..10,000 including 0, tiny lam, huge lam, and +inf
+    lam_grid = np.array([0.0, 1e-12, 1e-6, 0.5, 2.0, 20.0, 150.0, 5000.0, np.inf])
+    for cap in (1, 2, 10, 50, 200, 10_000):
+        m = _censored_poisson_mean(lam_grid, cap)
+        assert np.all(np.isfinite(m))
+        assert np.all(m >= 0.0) and np.all(m <= cap + 1e-9)
+        assert float(m[-1]) == float(cap)
+        assert np.all(m[:-1] <= lam_grid[:-1] + 1e-9)
+
+    # 2. High-cap (cap >= 50) heavy-tailed sigma=1.8 pure Poisson nulls return K* == 0 (previously K* = 4-5!)
+    for dep_mean in (2500.0, 4000.0, 6000.0):
+        rs = np.random.default_rng(2001)
+        N, P = 450, 1400
+        r = np.exp(1.8 * rs.standard_normal(P))
+        r /= r.sum()
+        dep = rs.lognormal(np.log(dep_mean), 0.9, size=N)
+        X = sp.csr_matrix(rs.poisson(dep[:, None] * r[None, :]).astype(np.float32))
+        ds = intaglio.from_tile_matrix(
+            X, np.repeat(["chr1", "chr2"], P // 2),
+            np.tile(np.arange(P // 2, dtype=np.int64) * 512, 2),
+            np.full(P, 512, dtype=np.int32), min_leaf_count=1,
+        )
+        emb = intaglio.fit_embedding(ds, use_2shift=False, compute_knn=False, device="cpu", seed=0)
+        assert emb.repeat_cap >= 50.0
+        assert emb.sat_a_grid is not None
+        assert emb.rank == 0, f"Spurious K*={emb.rank} at cap={emb.repeat_cap} (dep={dep_mean})"
