@@ -8,11 +8,24 @@ https://github.com/user-attachments/assets/49beee65-f606-451d-a81a-c7f1ca1f0741
 
 **Zero-tuning, peak-free single-cell ATAC-seq and Multiome chromatin accessibility, Tn5-deconvolved transcription factor footprinting, and cis-regulatory linking.**
 
-INTAGLIO (`intaglio-atac`) replaces peak calling (MACS2/3), depth-confounded TF-IDF + LSI embeddings (Signac, ArchR, SnapATAC2) and background-peak motif scoring (chromVAR) with one inhomogeneous Poisson point-process model.
+INTAGLIO (`intaglio-atac`) combines peak-free element calling, chromatin embedding, footprinting, and motif scoring into one inhomogeneous Poisson point-process model (an alternative to MACS2/3, Signac/ArchR/SnapATAC2, and chromVAR — on embedding purity, replacing SnapATAC2 holds on the internal table below, not on the independent 13-dataset set; see Known issues and Independent Open Benchmark).
 
-It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs or sparse tile matrices, with zero tuning knobs.
+It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse **fragment-count** tile matrices, with zero tuning knobs (for matrices storing 2 Tn5 insertions per fragment, see Known issues below).
 
 ![INTAGLIO embedding and 10x depth invariance](figures/fig1_embedding_depth_invariance.png)
+
+
+## Known issues (0.4.3)
+
+- **Tn5 insertion-count matrices (2 per fragment) cause rank explosion:** INTAGLIO's hollow Poisson diagonal subtraction assumes unit-dispersion **fragment** counts. Many public GEO/10x/Signac/SnapATAC2 peak and window matrices store **Tn5 insertion counts** (2 cuts per fragment: 82–95% of nonzero entries are even, 61–79% equal to 2). On those matrices, uncapped `K*` explodes (1,026 on *Arabidopsis*, 1,158 on `BMMC s1d1` 6k, 2,248 on BMMC 4-batch 23k, 2,856 on *Drosophila* 23k), dropping 15-NN purity by 7 to 23 pp and timing out past 3,600 s on `BMMC 69k` (31.8 GB RSS) and `Cusanovich 45k` (51.3 GB RSS). Until fixed, check the fraction of even nonzeros and pass fragment-rounded counts `ceil(X / 2)` (see the diagnostic table below) or use raw fragment files:
+  ```python
+  import numpy as np
+  nnz = X.data  # for scipy.sparse CSR/CSC
+  print('frac even:', np.mean((nnz % 2) == 0))  # ~0.82-0.95 -> insertion counts; pass (X / 2).ceil()
+  ```
+- **Conservative `link_genes()` and slow deep DA:** On unseen `pbmc_unsorted_3k` (3.39M pairs, smallest q = 0.057, 122 at q <= 0.10) and `BMMC s1d1` (125,872 pairs), `link_genes()` returns 0 significant links at q <= 0.05 (with 0 null false links on a trans-chromosomal null). On deep Chromium X PBMC 10k (~3M leaves), `differential_accessibility()` exceeded 1,470 s wall time.
+- **Ultra-low coverage and rank jitter:** On Chen 2019 ultra-low coverage (250 and 1,000 fragments/cell, 6 classes), INTAGLIO under-selects rank (`K*` = 2 and 3), trailing SnapATAC2 ARI by −23.8 pp (0.2207 vs. 0.4584) and −25.7 pp (0.6869 vs. 0.9441). Across 5 seeds (0, 1, 2, 7, 42), purity is tight (±0.0003–0.0027) while `K*` shifts slightly (14 to 13 on PBMC 3k; 85 to 89 on Buenrostro 2018; 15-NN Jaccard 0.489–0.647).
+- **Overdispersed noise and element breadth:** On synthetic overdispersed IID integer noise (Poisson(1.2) + 1, Fano 2.63, 1,000 × 36,601), `K*` explodes to 759 (vs. `K*` = 0 in 0.41 s on unit-dispersion Poisson). On real full-hg38 naked DNA (`GSE92674`/`SRR5123141`, chr19–22), INTAGLIO calls 260 significant elements (0.32 Mb; 129 on chr20, ~2× density) vs. 2,999 MACS3 false peaks (11.5× fewer by count, 2.9× by bp).
 
 ## What's new in v0.4.0
 
@@ -79,7 +92,32 @@ links_df = model.link_genes(tss_df, rna_counts=X_rna, rna_gene_names=gene_names)
 prior_df = model.to_nomos_prior(links_df, sites_df)
 ```
 
-## Benchmarks
+
+## Independent Open Benchmark (v0.4.3, Audited)
+
+On 13 brand-new open scATAC/Multiome datasets (5 organisms, 5 technologies; 15-NN label purity, tie tolerance 0.005, 95% bootstrap CI, 3,600 s CPU limit) plus ENCODE bulk ATAC-seq, real Bioconductor `chromVAR 1.30.1`, and 8 null controls:
+
+- **15-NN purity vs. SnapATAC2 2.10.0:** On the 50k-matrix / 250k-fragment setting, **1 win, 3 ties, 9 losses** across all 13 (mean −15.7 pp counting the 2 insertion-count timeouts as losses, 95% CI −33.6 to −2.4 pp; **1W/3T/7L**, mean −3.5 pp on the 11 completed). Against SnapATAC2's default 500k features: **1W/2T/10L** overall (**1W/2T/8L**, mean −3.9 pp on the 11 completed). On raw-fragment 10x Multiome, INTAGLIO wins `pbmc_unsorted_3k` (0.7161 vs. 0.6960; 51.8 s vs. 72.3 s) and sits close on `pbmc_10k_chromx` (0.7004 vs. 0.7077; 191.2 s vs. 439.3 s).
+- **15-NN purity vs. TF-IDF + LSI and PeakVI:** Beats TF-IDF + LSI on **8W/0T/5L** (all 13). Beats PeakVI (`scvi-tools 1.5.3`) on **7W/1T/1L** (9 paired incl. `BMMC 69k` timeout, mean +8.3 pp; **7W/1T/0L**, mean +19.2 pp on the 8 completed, 95% CI +10.3 to +29.0 pp).
+- **Diagnostic — halving insertion-count matrices (`ceil(X / 2)`):**
+
+| Dataset | % Even nnz | Default K* / Purity (s) | `ceil(X/2)` K* / Purity (s) | SnapATAC2 Purity |
+|---|---:|---|---|---:|
+| `bmmc_s1d1` | 85.3% | 1,158 / 0.6125 (134.1 s) | 12 / 0.8202 (6.6 s) | 0.8463 |
+| `arabidopsis_root_dorrity` | 94.8% | 1,026 / 0.6045 (137.0 s) | 34 / 0.7113 (8.0 s) | 0.7374 |
+| `drosophila_embryo_sciatac` | 82.2% | 2,856 / 0.7996 (1,482.5 s) | 95 / 0.8671 (67.7 s) | 0.8718 |
+| `cusanovich2018_mouse_atlas` | 90.7% | TIMEOUT (>3,600 s) | 340 / 0.8475 (926.1 s) | 0.8339 |
+| `buenrostro2018` | 14.6% | 85 / 0.7158 (29.1 s) | 23 / 0.7424 (8.3 s) | 0.7519 |
+
+- **Motif deviations vs. Bioconductor `chromVAR 1.30.1` (13 immune TFs, per-cell RNA > 0 masks; JASPAR2024 vs. JASPAR2020):** INTAGLIO leads on `pbmc_unsorted_3k` (0.7413 vs. 0.7190, +2.23 pp) and `dev_pbmc10k` (0.7524 vs. 0.7488, +0.36 pp).
+- **10× depth stress (unseen 10x Multiome):** Beats SnapATAC2 2.10.0 on both (`pbmc_unsorted_3k` purity 0.5045 / mixing 0.703 vs. 0.4898 / 0.646; `pbmc_10k_chromx` purity 0.6508 / mixing 0.794 vs. 0.6309 / 0.685 — note SnapATAC2 2.10.0 achieves 0.65–0.69 here, higher than the 0.14 in the internal table below).
+- **Significant elements vs. MACS3 3.0.3 (0W/0T/4L, `significant == True`, q <= 0.05):** Trails on `pbmc_unsorted_3k` (F1 0.559 vs. 0.601; 2.63% vs. 1.26% cov), `pbmc_10k_chromx` (0.366 vs. 0.648; 11.02% vs. 2.26% cov), ENCODE K562 IDR (0.558 vs. 0.583), and GM12878 IDR (0.674 vs. 0.772).
+- **ENCODE TF footprinting vs. TOBIAS 0.17.5 & HINT-ATAC 1.0.2 (K562 8.1M / GM12878 22.8M paired fragments, below the ~100M remark):** Inside MACS3 peaks, INTAGLIO trails TOBIAS on standalone `p_bind` (K562 0.5665 vs. 0.7129; GM12878 0.5900 vs. 0.7512), `occupancy_score` (0.5697 / 0.6183), and `acc+PWM+p_bind` (0.6621 / 0.6782 vs. `acc+PWM` alone 0.6873 / 0.6854). On chr19–22 vs. HINT-ATAC, `occupancy_score` trails on K562 (0.5703 vs. 0.6052) and beats HINT-ATAC on GM12878 (0.6590 vs. 0.6283).
+- **Null calibration (incl. real naked DNA):** `K*` = 0 and 0 significant false DA calls across Nulls 3, 4, 5, structure-free Null 6 (all 3 thinning schedules × both orders), role-swap nulls, and structureless 60k + 4-batch paths; Null 7 has 4 of 2,147,306 significant noise-chr DA hits (0.61% of 655 total). On real full-hg38 naked DNA (`GSE92674`/`SRR5123141`, 38,061 sites across 19 TFs), **0 of 38,061 (0.000%)** significant false footprints (30/38,061 at `p_bind >= 0.5`).
+
+---
+
+## Benchmarks — Internal Panel (v0.4.0)
 
 ### Chromatin embedding and 10× depth invariance
 
@@ -94,7 +132,7 @@ All five public 10x Genomics Multiome atlases were run on 100% of nuclei against
 | Adult Human Brain 3k (3,233) | Held-out | 14 | **0.687** | 0.664 | 0.665 | 0.614 | **0.704** | 0.631 | 0.349 |
 | Human Lymph Node 14k (14,645) | Held-out | 21 | 0.563 | **0.568** | 0.562 | 0.541 | **0.738** | 0.571 | 0.216 |
 
-K\* for PBMC 10k is shown for v0.2.0 / v0.3.0. When half of the PBMC 10k nuclei are thinned to 10% of their fragments, INTAGLIO keeps a shallow-to-deep mixing ratio of 1.06 (ideal 1.00), against 0.14 for SnapATAC2 and 0.12 for TF-IDF + LSI.
+K\* for PBMC 10k is shown for v0.2.0 / v0.3.0. On this internal PBMC 10k panel, when half of nuclei are thinned to 10% of their fragments, INTAGLIO keeps a shallow-to-deep mixing ratio of 1.06 (ideal 1.00), against 0.14 for SnapATAC2 and 0.12 for TF-IDF + LSI (on unseen 10x Multiome datasets in the independent benchmark above, INTAGLIO scores 0.703–0.794 vs. 0.646–0.685 for SnapATAC2 2.10.0).
 
 ### Motifs, rare-cell DA and footprinting
 
