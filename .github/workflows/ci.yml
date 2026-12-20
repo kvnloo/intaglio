@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      INTAGLIO_BUNDLE_NATIVE: '1'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zlib1g-dev
+      - name: Build distribution and check metadata
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -W error -m build --sdist
+          g++ -O3 -std=c++20 -fopenmp -shared -fPIC src/intaglio/csrc/intaglio_core.cpp -lz -o src/intaglio/libintaglio_core.so
+          INTAGLIO_BUNDLE_NATIVE=1 python -W error -m build --wheel
+          twine check --strict dist/*
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install ".[dev]"
+      - name: Run pytest
+        run: |
+          pytest -v
