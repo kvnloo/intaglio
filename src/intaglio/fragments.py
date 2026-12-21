@@ -57,10 +57,32 @@ class ChromatinDataset:
     count_fano_scale: float = 1.0  # data-driven baseline Fano factor a0 >= 1.0 from V(mu) = (a0 + a1*mu)*mu
     count_disp_slope: float = 0.0  # data-driven quadratic overdispersion slope a1 >= 0.0 from V(mu) = (a0 + a1*mu)*mu
     _temp_shard_owned: bool = False
+    source_col_idx: Optional[np.ndarray] = None  # maps raw input columns -> sorted/filtered X_leaf columns
+    source_n_cols: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self._temp_shard_owned and self.shard_dir is not None:
             self._shard_finalizer = weakref.finalize(self, shutil.rmtree, str(self.shard_dir), True)
+
+
+    def align_query(self, X_raw: Any) -> sp.csr_matrix:
+        """Align a raw query matrix from the original pre-sort/pre-filter input feature space to ``X_leaf``.
+
+        Use this when ``from_tile_matrix()`` or ``from_anndata()`` filtered low-count columns or
+        lex-sorted features by ``(chrom, start)`` before fitting, so ``emb.transform(ds.align_query(X_raw))``
+        never mismatches feature columns.
+        """
+        X_csr = _coerce_to_csr(X_raw, copy=False)
+        if self.source_col_idx is None or self.source_n_cols is None:
+            if X_csr.shape[1] != self.X_leaf.shape[1]:
+                raise ValueError(f"Expected {self.X_leaf.shape[1]} columns, got {X_csr.shape[1]}.")
+            return X_csr
+        if X_csr.shape[1] != self.source_n_cols:
+            raise ValueError(
+                f"Expected {self.source_n_cols} raw input columns (matching original matrix passed to "
+                f"from_tile_matrix/from_anndata), got {X_csr.shape[1]}."
+            )
+        return X_csr[:, self.source_col_idx].tocsr()
 
     def to_compact_store(self, store_dir: Optional[str | Path] = None, build_csc: bool = True) -> "ChromatinDataset":
         """Convert X_leaf in-place to a disk-backed uint8 + int32 CompactChromatinStore."""
@@ -881,6 +903,7 @@ def from_tile_matrix(
     cid_arr = np.array([chr_to_id[c] for c in chr_arr], dtype=np.int32)
 
     order = np.lexsort((wd_arr, st_arr, cid_arr))
+    source_col_idx = np.flatnonzero(keep)[order].astype(np.int32)
     X_csr = X_csr[:, order].tocsr()
     cid_arr = cid_arr[order]
     st_arr = st_arr[order].astype(np.int64)
@@ -930,6 +953,8 @@ def from_tile_matrix(
         sample_labels=np.asarray(sample_labels, dtype=str) if sample_labels is not None else None,
         count_fano_scale=float(count_fano),
         count_disp_slope=float(count_disp_slope),
+        source_col_idx=source_col_idx,
+        source_n_cols=int(n_feat),
     )
     if store_dir is not None:
         ds.to_compact_store(store_dir=store_dir, build_csc=True)
@@ -1122,3 +1147,119 @@ def compute_gene_activity(
     else:
         G = (dataset.X_leaf @ M_gene).tocsr().astype(np.float32)
     return G, gene_names
+
+
+def from_fragments_fast(
+    fragments_path: str | Path,
+    barcodes: Sequence[str],
+    chrom_sizes: str | Path | Dict[str, int],
+    min_leaf_count: int = 2,
+    leaf_bp: Optional[int] = None,
+    block_target_bytes: int = 1 << 23,
+) -> ChromatinDataset:
+    """Fast parallel BGZF direct count-only fragment reader for the embedding path.
+
+    Decompresses BGZF blocks in parallel via OpenMP + standard zlib with int64 CSR indptr
+    (safe above 2^31-1 nonzeros). Note on RAM: reads the compressed BGZF file plus retained
+    fragment triplets into RAM (~1x compressed file size + 12 bytes per retained fragment).
+    Deliberately skips fragment shards, GC moments, diploid allelic collision counts
+    (``cell_collisions`` and ``doublet_collision_z`` are set to 0), and motif features; use
+    ``ingest_fragments()`` / ``from_fragments()`` for doublet scoring, elements, or footprinting.
+    """
+    import ctypes
+    from ._native import get_native_lib
+    from .io import load_chrom_sizes
+
+    cs = load_chrom_sizes(chrom_sizes) if isinstance(chrom_sizes, (str, Path)) else {str(k): int(v) for k, v in chrom_sizes.items()}
+    lib = get_native_lib()
+    if lib is None or not hasattr(lib, "intaglio_bgzf_read_events"):
+        return ingest_fragments(
+            fragments_path,
+            barcodes=barcodes,
+            chrom_sizes=cs,
+            min_leaf_count=min_leaf_count,
+            leaf_bp=leaf_bp,
+        )
+    chroms = list(cs.keys())
+    bc_list = [str(b) for b in barcodes]
+    if not bc_list or not chroms:
+        raise ValueError("barcodes and chrom_sizes must be non-empty.")
+    if any((not x) or ("\0" in x) for x in bc_list) or any((not x) or ("\0" in x) for x in chroms):
+        raise ValueError("empty or NUL-containing barcode or chromosome name.")
+
+    bcs_flat = ("\0".join(bc_list) + "\0").encode("utf-8")
+    chroms_flat = ("\0".join(chroms) + "\0").encode("utf-8")
+    lens = np.ascontiguousarray([cs[c] for c in chroms], dtype=np.int64)
+    hist = np.zeros(1024, dtype=np.int64)
+    meta3 = np.zeros(3, dtype=np.int64)
+    err = ctypes.create_string_buffer(512)
+
+    handle = lib.intaglio_bgzf_read_events(
+        os.fsencode(str(fragments_path)),
+        ctypes.c_int32(len(bc_list)),
+        ctypes.c_int32(len(chroms)),
+        bcs_flat,
+        chroms_flat,
+        lens.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ctypes.c_size_t(int(block_target_bytes)),
+        hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        meta3.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        err,
+    )
+    if not handle:
+        msg = err.value.decode("utf-8", errors="replace")
+        if "unavailable" in msg:
+            raise RuntimeError(msg)
+        raise ValueError(msg)
+    try:
+        physics = infer_fragment_physics(hist)
+        use_leaf_bp = int(leaf_bp) if leaf_bp is not None else int(physics.leaf_bp)
+        meta2 = np.zeros(2, dtype=np.int64)
+        rc = lib.intaglio_bgzf_bin_events(
+            handle,
+            ctypes.c_int32(use_leaf_bp),
+            ctypes.c_int32(int(min_leaf_count)),
+            meta2.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            err,
+        )
+        if rc != 0:
+            raise ValueError(err.value.decode("utf-8", errors="replace"))
+        nnz, n_leaves = int(meta2[0]), int(meta2[1])
+        n_cells = len(bc_list)
+        rp = np.empty(n_cells + 1, dtype=np.int64)
+        ri = np.empty(nnz, dtype=np.int32)
+        rx = np.empty(nnz, dtype=np.int32)
+        l_chrom = np.empty(n_leaves, dtype=np.int32)
+        l_start = np.empty(n_leaves, dtype=np.int64)
+        cell_depth = np.empty(n_cells, dtype=np.int64)
+        lib.intaglio_bgzf_copy_events(
+            handle,
+            rp.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            ri.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            rx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            l_chrom.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            l_start.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            cell_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        )
+    finally:
+        lib.intaglio_bgzf_free_events(handle)
+
+    indptr = rp.astype(np.int32) if nnz <= np.iinfo(np.int32).max else rp
+    X_leaf = sp.csr_matrix((rx.astype(np.float32), ri, indptr), shape=(n_cells, n_leaves))
+    X_leaf.has_canonical_format = True
+    return ChromatinDataset(
+        X_leaf=X_leaf,
+        barcodes=np.asarray(bc_list, dtype=object),
+        chroms=chroms,
+        chrom_lengths=cs,
+        leaf_chrom_idx=l_chrom,
+        leaf_start_bp=l_start,
+        leaf_width_bp=np.full(n_leaves, use_leaf_bp, dtype=np.int32),
+        leaf_gc=np.full(n_leaves, 0.5, dtype=np.float32),
+        cell_nfrag=cell_depth.astype(np.float64),
+        cell_collisions=np.zeros(n_cells, dtype=np.int64),
+        cell_gc_moments=None,
+        physics=physics,
+        shard_dir=None,
+        fasta_path=None,
+    )

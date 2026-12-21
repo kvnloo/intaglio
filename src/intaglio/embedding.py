@@ -1691,6 +1691,100 @@ def compute_same_state_log_bf_knn(
     return out_idx, out_bf
 
 
+
+def _fit_compact_opk_transform(
+    X_in: SparseLike,
+    U_in: np.ndarray,
+    batch_labels: Optional[Sequence[str]] = None,
+    chunk_cells: int = 2048,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Fit zero-constant, compact O(P x K) residualized inductive projection aligned to U_in.
+
+    Streams over X_in in bounded row chunks (supporting both CSR and CompactChromatinStore)
+    without materializing dense N x P matrices, duplicating float64 CSR buffers, or retaining
+    O(nnz_ref) reference counts. Uses exact Gauss-Markov inverse-variance feature weighting
+    over all P features with nnz >= 2 (v_floor = 1.0 * median(var_f[nnz >= 2])) and analytical
+    leave-one-out calibration to U_in.
+    """
+    n_cells, n_leaves = X_in.shape
+    U64 = np.asarray(U_in, dtype=np.float64)
+    K = int(U64.shape[1]) if U64.ndim == 2 else 0
+    if K == 0 or n_cells < 4 or n_leaves == 0:
+        return np.zeros((n_leaves, K), dtype=np.float32), np.zeros(K, dtype=np.float64)
+
+    is_store = isinstance(X_in, CompactChromatinStore)
+    X_csr_full = None if is_store else (X_in if sp.isspmatrix_csr(X_in) else X_in.tocsr())
+    eff_chunk = min(chunk_cells, max(256, (n_cells + 3) // 4))
+
+    def _iter_chunks():
+        if is_store:
+            yield from X_in.iter_row_chunks(eff_chunk, dtype=np.float32)
+        else:
+            for s0 in range(0, n_cells, eff_chunk):
+                s1 = min(n_cells, s0 + eff_chunk)
+                yield s0, s1, X_csr_full[s0:s1]
+
+    if batch_labels is not None:
+        b_u, b_inv = np.unique(np.asarray(batch_labels, dtype=str), return_inverse=True)
+        if b_u.size > 1:
+            Q0, _ = np.linalg.qr(np.eye(b_u.size, dtype=np.float64)[b_inv])
+        else:
+            Q0 = np.ones((n_cells, 1), dtype=np.float64) / np.sqrt(float(n_cells))
+    else:
+        Q0 = np.ones((n_cells, 1), dtype=np.float64) / np.sqrt(float(n_cells))
+
+    u_mean = np.mean(U64, axis=0)
+    U_c = U64 - Q0 @ (Q0.T @ U64)
+    U_orth, _ = np.linalg.qr(U_c, mode="reduced")
+
+    # Pass 1: zero-copy streaming feature moments + residualized loadings L_raw = X_rate^T U_orth
+    sum_rate = np.zeros(n_leaves, dtype=np.float64)
+    sum_rate_sq = np.zeros(n_leaves, dtype=np.float64)
+    nnz_col = np.zeros(n_leaves, dtype=np.int64)
+    L_raw = np.zeros((n_leaves, K), dtype=np.float64)
+    for s0, s1, Xc in _iter_chunks():
+        dc = np.maximum(np.asarray(Xc.sum(axis=1)).ravel().astype(np.float64), 1.0)
+        inv_dc = 1.0 / dc
+        row_nnz = np.diff(Xc.indptr)
+        if Xc.nnz > 0:
+            r_vals = Xc.data.astype(np.float64) * np.repeat(inv_dc, row_nnz)
+            sum_rate += np.bincount(Xc.indices, weights=r_vals, minlength=n_leaves)
+            sum_rate_sq += np.bincount(Xc.indices, weights=r_vals * r_vals, minlength=n_leaves)
+            nnz_col += np.bincount(Xc.indices, minlength=n_leaves)
+        # X_rate^T @ U_orth == Xc^T @ (inv_dc[:, None] * U_orth[s0:s1]) -> ZERO CSR copy!
+        L_raw += np.asarray(Xc.T @ (inv_dc[:, None] * U_orth[s0:s1]), dtype=np.float64)
+
+    inv_n = 1.0 / float(n_cells)
+    mu_rate = sum_rate * inv_n
+    var_f = np.maximum(sum_rate_sq * inv_n - mu_rate * mu_rate, 0.0)
+    keep_f = nnz_col >= 2
+    pos_v = var_f[keep_f]
+    v_floor = float(np.median(pos_v)) if pos_v.size > 0 else 1e-12
+    w_prec = np.where(keep_f, 1.0 / (var_f + max(v_floor, 1e-15)), 0.0)
+    # In-place precision weighting (eliminates duplicate (P, K) float64 W_blue allocation!)
+    L_raw *= w_prec[:, None]
+    mu_W = mu_rate @ L_raw
+
+    # Pass 2: zero-copy streaming exact analytical leave-one-out reference scores Z_ref_loo
+    Z_ref_loo = np.empty((n_cells, K), dtype=np.float64)
+    for s0, s1, Xc in _iter_chunks():
+        dc = np.maximum(np.asarray(Xc.sum(axis=1)).ravel().astype(np.float64), 1.0)
+        inv_dc = 1.0 / dc
+        z_in = np.asarray(Xc @ L_raw, dtype=np.float64) * inv_dc[:, None] - mu_W[None, :]
+        if Xc.nnz > 0:
+            row_ids = np.repeat(np.arange(s1 - s0, dtype=np.int32), np.diff(Xc.indptr))
+            x2_w = (Xc.data.astype(np.float64) ** 2) * w_prec[Xc.indices]
+            self_diag = np.bincount(row_ids, weights=x2_w, minlength=s1 - s0) * (inv_dc * inv_dc)
+        else:
+            self_diag = np.zeros(s1 - s0, dtype=np.float64)
+        Z_ref_loo[s0:s1] = z_in - self_diag[:, None] * U_orth[s0:s1]
+
+    A_cal, _, _, _ = np.linalg.lstsq(Z_ref_loo, U64 - u_mean[None, :], rcond=None)
+    W_proj = (L_raw @ A_cal).astype(np.float32)
+    b_proj = (mu_rate @ W_proj.astype(np.float64) - u_mean).astype(np.float64)
+    return W_proj, b_proj
+
+
 @dataclass
 class IntaglioEmbedding:
     """Frozen, zero-drift INTAGLIO chromatin embedding model & results."""
@@ -1730,6 +1824,8 @@ class IntaglioEmbedding:
     sat_batch_a_grid: Optional[np.ndarray] = None
     count_fano_scale: float = 1.0
     count_disp_slope: float = 0.0
+    opk_W: Optional[np.ndarray] = None  # (n_input_leaves, K*) compact O(P x K) residualized projection
+    opk_b: Optional[np.ndarray] = None  # (K*,) float64 reference projection offset
 
     @property
     def rank(self) -> int:
@@ -1773,12 +1869,50 @@ class IntaglioEmbedding:
     ) -> np.ndarray:
         """Zero-drift online projection of unseen cells onto the frozen reference operator.
 
-        In multi-batch models with ``batch_bg_hist_w``, ``cell_gc_eta`` is interpreted relative
-        to each cell's batch GC baseline rather than the pooled global baseline.
+        ``X_new`` must match the column order of ``dataset.X_leaf`` used during ``fit_embedding()``.
+        When ``from_tile_matrix()`` or ``from_anndata()`` filtered or lex-sorted unsorted input
+        features by ``(chrom, start)``, call ``dataset.align_query(X_raw)`` before ``transform()``.
         """
+        K = self.rank
+        if self.opk_W is not None and self.opk_b is not None:
+            is_st_q = isinstance(X_new, CompactChromatinStore)
+            X_csr = None if is_st_q else _coerce_to_csr(X_new, copy=False)
+            n_new, n_cols_q = X_new.shape if is_st_q else X_csr.shape
+            if n_cols_q != self.n_input_leaves:
+                raise ValueError(f"Expected {self.n_input_leaves} input leaves, got {n_cols_q}.")
+            if K == 0 or n_new == 0:
+                return np.zeros((n_new, K), dtype=np.float32)
+            if (not is_st_q) and X_csr.nnz > 0:
+                d_v = X_csr.data
+                if not np.all(np.isfinite(d_v)) or float(d_v.min()) < 0.0:
+                    raise ValueError("Input matrix must contain finite nonnegative counts.")
+                if np.issubdtype(d_v.dtype, np.floating):
+                    non_int = np.abs(d_v - np.rint(d_v)) > 1e-3
+                    if float(np.mean(non_int)) > 0.01:
+                        raise ValueError("Input matrix appears to contain continuous non-integer values (e.g. log1p/TF-IDF); pass raw counts.")
+            if batch_labels is not None and len(batch_labels) != n_new:
+                raise ValueError(f"batch_labels length {len(batch_labels)} != n_new {n_new}.")
+            W64 = self.opk_W.astype(np.float64)
+            b64 = self.opk_b.astype(np.float64)
+            out = np.zeros((n_new, K), dtype=np.float32)
+            chunk_sz = 16384
+            ch_iter = (
+                X_new.iter_row_chunks(chunk_sz, dtype=np.float32)
+                if is_st_q
+                else ((s0, min(n_new, s0 + chunk_sz), X_csr[s0 : min(n_new, s0 + chunk_sz)]) for s0 in range(0, n_new, chunk_sz))
+            )
+            for s0, s1, Xc in ch_iter:
+                Xc64 = Xc.astype(np.float64)
+                dc = np.asarray(Xc64.sum(axis=1)).ravel()
+                ok = dc >= 2.0
+                if np.any(ok):
+                    Z_c = np.asarray(Xc64 @ W64, dtype=np.float64) / np.maximum(dc[:, None], 1.0) - b64[None, :]
+                    Z_c[~ok] = 0.0
+                    out[s0:s1] = Z_c.astype(np.float32)
+            return out
+
         Xf = self._map_input_to_selected(X_new)
         n_new = Xf.shape[0]
-        K = self.rank
         if K == 0:
             return np.zeros((n_new, 0), dtype=np.float32)
 
@@ -1963,6 +2097,9 @@ class IntaglioEmbedding:
             sat_batch_a_grid=self.sat_batch_a_grid if has_sat_batch else np.zeros(0, dtype=np.float64),
             count_fano_scale=np.array([self.count_fano_scale], dtype=np.float64),
             count_disp_slope=np.array([self.count_disp_slope], dtype=np.float64),
+            has_opk=np.array([1 if (self.opk_W is not None and self.opk_b is not None) else 0], dtype=np.int8),
+            opk_W=self.opk_W.astype(np.float32) if self.opk_W is not None else np.zeros((0, 0), dtype=np.float32),
+            opk_b=self.opk_b.astype(np.float64) if self.opk_b is not None else np.zeros(0, dtype=np.float64),
         )
         return p
 
@@ -1981,6 +2118,7 @@ class IntaglioEmbedding:
         has_batch_hw = bool(int(d["has_batch_hw"][0])) if "has_batch_hw" in d else False
         has_sat = bool(int(d["has_sat"][0])) if "has_sat" in d else False
         has_sat_batch = bool(int(d["has_sat_batch"][0])) if "has_sat_batch" in d else False
+        has_opk = bool(int(d["has_opk"][0])) if "has_opk" in d else False
         return cls(
             embedding=d["embedding"],
             raw_projection=d["raw_projection"],
@@ -2018,6 +2156,8 @@ class IntaglioEmbedding:
             sat_batch_a_grid=d["sat_batch_a_grid"] if has_sat_batch else None,
             count_fano_scale=float(d["count_fano_scale"][0]) if "count_fano_scale" in d else 1.0,
             count_disp_slope=float(d["count_disp_slope"][0]) if "count_disp_slope" in d else 0.0,
+            opk_W=d["opk_W"] if has_opk else None,
+            opk_b=d["opk_b"] if has_opk else None,
         )
 
 
@@ -2345,6 +2485,7 @@ def fit_embedding(
     K1 = min(int(np.sum(ev1 > tau1)), cap_eff)
 
     def _pack_result(th_star, th_hat, S_diag, tr_S, sig_K, tau_fin, ev_all, Phi_K, knn_idx, knn_bf):
+        opk_W_fit, opk_b_fit = _fit_compact_opk_transform(dataset.X_leaf, th_star, batch_labels=batch_labels)
         return IntaglioEmbedding(
             embedding=th_star,
             raw_projection=th_hat,
@@ -2382,6 +2523,8 @@ def fit_embedding(
             sat_batch_a_grid=sat_batch_a_grid,
             count_fano_scale=count_fano_scale,
             count_disp_slope=count_disp_slope,
+            opk_W=opk_W_fit,
+            opk_b=opk_b_fit,
         )
 
     if K1 == 0:

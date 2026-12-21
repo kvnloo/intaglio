@@ -16,6 +16,7 @@ from .fragments import (
     from_bam,
     from_tile_matrix,
     ingest_fragments,
+    from_fragments_fast,
     ingest_samples,
 )
 from .io import (
@@ -30,7 +31,7 @@ from .linking import link_enhancers_to_genes, to_nomos_prior
 from .store import CompactChromatinStore
 from .tn5_bias import Tn5BiasModel, fit_cell_gc_tilts, fit_tn5_bias_model
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "Intaglio",
@@ -41,6 +42,7 @@ __all__ = [
     "Tn5BiasModel",
     "MotifPWM",
     "ingest_fragments",
+    "from_fragments_fast",
     "ingest_samples",
     "from_tile_matrix",
     "from_anndata",

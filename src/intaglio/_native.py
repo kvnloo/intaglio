@@ -98,6 +98,27 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
             c_i64_p, c_i32_p, c_u8_p,
         ]
         lib.intaglio_csr_to_csc_u8.restype = None
+        if hasattr(lib, "intaglio_bgzf_read_events"):
+            lib.intaglio_bgzf_read_events.argtypes = [
+                ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32,
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int64),
+                ctypes.c_size_t, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
+                ctypes.c_char_p,
+            ]
+            lib.intaglio_bgzf_read_events.restype = ctypes.c_void_p
+            lib.intaglio_bgzf_bin_events.argtypes = [
+                ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_int64), ctypes.c_char_p,
+            ]
+            lib.intaglio_bgzf_bin_events.restype = ctypes.c_int32
+            lib.intaglio_bgzf_copy_events.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
+            ]
+            lib.intaglio_bgzf_copy_events.restype = None
+            lib.intaglio_bgzf_free_events.argtypes = [ctypes.c_void_p]
+            lib.intaglio_bgzf_free_events.restype = None
 
     lib.intaglio_rivera_walther_scan.argtypes = [
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,

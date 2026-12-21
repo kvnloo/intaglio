@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Optional, Sequence
 
+import hashlib
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -172,15 +173,18 @@ def link_enhancers_to_genes(
             Y_csc = Y_csc.tocsr()[idx_align, :].tocsc()
         elif Y_csc.shape[0] != n_cells:
             raise ValueError(f"rna_counts has {Y_csc.shape[0]} rows, expected {n_cells} cells.")
-        g2col = {str(g): i for i, g in enumerate(rna_gene_names)}
-        rna_depth = np.asarray(Y_csc.sum(axis=1)).ravel().astype(np.float64)
+        g2cols: Dict[str, List[int]] = {}
+        for i_g, g_sym in enumerate(rna_gene_names):
+            g2cols.setdefault(str(g_sym), []).append(i_g)
+        rna_depth = np.asarray(Y_csc.astype(np.float64).sum(axis=1)).ravel()
         tot_rna = max(float(rna_depth.sum()), 1.0)
         valid_genes = []
         for row in tss_df.itertuples(index=False):
             gn = str(row.gene_name)
             ch = str(row.chrom)
-            if gn in g2col and ch in chr_to_cid:
-                valid_genes.append((gn, chr_to_cid[ch], int(row.tss), g2col[gn]))
+            if gn in g2cols and ch in chr_to_cid:
+                cols_g = g2cols[gn]
+                valid_genes.append((gn, chr_to_cid[ch], int(row.tss), cols_g[0] if len(cols_g) == 1 else tuple(cols_g)))
     else:
         # Single sparse multiply X_leaf @ M_tss (avoids per-gene CSR slicing and dense N x G arrays)
         chr_l = {}
@@ -243,8 +247,13 @@ def link_enhancers_to_genes(
     n_tested_chr_dbin = np.zeros((n_chroms, n_dbins), dtype=np.int64)
     n_total_cis_tested = 0
 
-    # Build thin orthonormal FWL projection basis Q_Z spanning [1, cell_scale_gc, Z_bio]
-    cov_blocks = [np.ones((n_cells, 1), dtype=np.float64), cell_scale_gc / max(float(np.mean(cell_scale_gc)), 1e-12)]
+    # Build thin orthonormal projection basis Q_Z spanning [1, cell_scale_gc, log1p(atac_depth), log1p(rna_depth), Z_bio]
+    cov_blocks = [
+        np.ones((n_cells, 1), dtype=np.float64),
+        cell_scale_gc / max(float(np.mean(cell_scale_gc)), 1e-12),
+        np.log1p(np.maximum(cell_depth_full, 0.0))[:, None],
+        np.log1p(np.maximum(rna_depth, 0.0))[:, None],
+    ]
     if embedding is not None:
         Z_bio = embedding.embedding if hasattr(embedding, "embedding") else np.asarray(embedding)
         Z_bio = np.asarray(Z_bio, dtype=np.float64)
@@ -261,7 +270,33 @@ def link_enhancers_to_genes(
     else:
         Q_Z = np.zeros((n_cells, 0), dtype=np.float64)
 
-    rng = np.random.default_rng(seed + 9091)
+    # Binary element-accessibility indicator B_el = (X_el > 0) eliminates diploid/PCR single-cell
+    # leverage spikes, and exact conditional Poisson GLR on variance-stabilized log1p-CPM gene activity
+    # eliminates zero-inflation left-skewness and Cauchy-Schwarz variance self-cancellation!
+    B_el = X_el.copy()
+    if B_el.nnz > 0:
+        B_el.data = np.ones_like(B_el.data, dtype=np.float32)
+
+    def _signed_pois_glr(K: np.ndarray, E: np.ndarray) -> np.ndarray:
+        K_c = np.maximum(K, 0.0)
+        E_c = np.maximum(E, 1e-12)
+        term = np.where(K_c > 0.0, K_c * np.log(np.maximum(K_c, 1e-12) / E_c) - (K_c - E_c), E_c)
+        z_mag = np.sqrt(np.maximum(2.0 * term, 0.0))
+        return np.where(K_c >= E_c, z_mag, -z_mag)
+
+    pos_rd = rna_depth[rna_depth > 0.0]
+    med_rna_d = float(np.median(pos_rd)) if pos_rd.size > 0 else 1.0
+    inv_rna_d = med_rna_d / np.maximum(rna_depth, 1.0)
+    # Derive ATAC-only TSS self-exclusion buffer from empirical fragment-length 99th percentile
+    lh_lk = np.asarray(dataset.physics.len_hist, dtype=np.float64)
+    if lh_lk.size > 1 and float(lh_lk.sum()) > 0.0:
+        q99_fl = int(np.searchsorted(np.cumsum(lh_lk) / float(lh_lk.sum()), 0.99))
+        atac_self_buf_bp = max(1000, q99_fl)
+    else:
+        atac_self_buf_bp = 1000
+    # Sort genes canonically and derive each gene's trans-null RNG from (seed, g_name)
+    # so TSS-row order and RNA-gene-column order never change any link statistic or call.
+    valid_genes = sorted(valid_genes, key=lambda g: (g[1], g[2], g[0]))
     cand_g, cand_e, cand_d, cand_z, cand_cid = [], [], [], [], []
     trans_z_all = []
     all_el_idx = np.arange(n_el, dtype=np.int32)
@@ -269,20 +304,26 @@ def link_enhancers_to_genes(
     for g_name, g_cid, g_tss, g_col in valid_genes:
         if g_cid not in el_chr_bounds:
             continue
-        y_col = np.asarray(Y_csc[:, g_col].toarray()).ravel().astype(np.float64)
+        if isinstance(g_col, tuple):
+            y_col = np.asarray(Y_csc[:, list(g_col)].astype(np.float64).sum(axis=1)).ravel()
+        else:
+            y_col = np.asarray(Y_csc[:, g_col].toarray()).ravel().astype(np.float64)
         y_tot = float(y_col.sum())
         if y_tot < 5.0:
             continue
 
-        mu_g = rna_depth * (y_tot / tot_rna)
-        r_g = y_col - mu_g
+        # Variance-stabilized depth-normalized log1p-CPM expression and Q_Z-conditioned expectation mu_g
+        y_vst = np.log1p(np.maximum(y_col, 0.0) * inv_rna_d)
         if Q_Z.shape[1] > 0:
-            r_g = r_g - Q_Z @ (Q_Z.T @ r_g)
-        r_g_var = float(np.sum(r_g * r_g))
+            mu_g = np.clip(Q_Z @ (Q_Z.T @ y_vst), 1e-6, None)
+        else:
+            mu_g = np.full(n_cells, max(float(np.mean(y_vst)), 1e-6), dtype=np.float64)
+        res_g = y_vst - mu_g
+        r_g_var = float(np.sum(res_g * res_g))
         if r_g_var < 1e-12:
             continue
-        r_g_norm = r_g / np.sqrt(r_g_var)
-        r_g_sq = r_g_norm * r_g_norm
+        phi_g = max(1e-12, r_g_var / max(float(np.sum(mu_g)), 1e-12))
+        inv_sqrt_phi = 1.0 / np.sqrt(phi_g)
 
         c_lo, c_hi = el_chr_bounds[g_cid]
         i0 = c_lo + int(np.searchsorted(el_mid[c_lo:c_hi], g_tss - max_cis_bp, side="left"))
@@ -292,7 +333,7 @@ def link_enhancers_to_genes(
         cis_e = np.arange(i0, i1, dtype=np.int32)
 
         if atac_only:
-            not_self = (el_en[cis_e] <= g_tss - 1000) | (el_st[cis_e] >= g_tss + 1000)
+            not_self = (el_en[cis_e] <= g_tss - atac_self_buf_bp) | (el_st[cis_e] >= g_tss + atac_self_buf_bp)
             cis_e = cis_e[not_self]
             if cis_e.size == 0:
                 continue
@@ -301,15 +342,15 @@ def link_enhancers_to_genes(
         if trans_pool.size == 0:
             continue
         n_tr = min(n_trans_per_gene, trans_pool.size)
-        trans_e = rng.choice(trans_pool, size=n_tr, replace=False)
+        g_seed = int.from_bytes(hashlib.blake2b(f'{seed}:{g_name}'.encode('utf-8'), digest_size=8).digest(), 'little')
+        rng_g = np.random.default_rng(g_seed)
+        trans_e = rng_g.choice(trans_pool, size=n_tr, replace=False)
 
         def _score_elements(e_idx: np.ndarray) -> np.ndarray:
-            Xe = X_el[:, e_idx]
-            # Exact FWL-centered score & heteroskedastic Poisson sandwich variance in one sparse pass
-            # (cell_scale_gc lies in span(Q_Z), so s_exp = pi_e * (r_g_norm @ cell_scale_gc) == 0)
-            s_obs = np.asarray(r_g_norm @ Xe).ravel().astype(np.float64)
-            v_hat = np.asarray(r_g_sq @ Xe).ravel().astype(np.float64)
-            return np.where(v_hat > 1e-12, s_obs / np.sqrt(np.maximum(v_hat, 1e-12)), 0.0)
+            Be = B_el[:, e_idx]
+            K_obs = np.asarray(y_vst @ Be).ravel().astype(np.float64)
+            E_exp = np.asarray(mu_g @ Be).ravel().astype(np.float64)
+            return _signed_pois_glr(K_obs, E_exp) * inv_sqrt_phi
 
         z_cis_raw = _score_elements(cis_e)
         z_trans_raw = _score_elements(trans_e)

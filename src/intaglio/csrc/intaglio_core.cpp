@@ -13,7 +13,21 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <climits>
+#include <memory>
+#include <stdexcept>
 #include <zlib.h>
+#if !defined(_WIN32)
+#define INTAGLIO_HAVE_BGZF_ZLIB 1
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#define INTAGLIO_HAVE_BGZF_ZLIB 0
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -2179,5 +2193,412 @@ void intaglio_csr_to_csc_u8(
         }
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// 7. Portable, int64-safe parallel BGZF direct count-only fragment reader
+//    (embedding-only fast path; standard zlib -lz + OpenMP, zero extra deps)
+// ---------------------------------------------------------------------------
+#if INTAGLIO_HAVE_BGZF_ZLIB
+namespace bgzf_fast {
+
+using I = int32_t;
+using L = int64_t;
+using H = std::unordered_map<std::string_view, I>;
+
+struct Block { size_t off, len, total; };
+
+struct Part {
+    std::vector<std::array<I, 3>> records;
+    std::array<L, 1024> hist{};
+    std::string prefix, suffix, error;
+    bool no_break = false;
+    L lines = 0;
+};
+
+struct Result {
+    std::vector<Part> parts;
+    std::vector<I> chrom, cols, mids;
+    std::vector<L> ptr, begin, start, sizes, cell_depth;
+    std::array<L, 1024> hist{};
+    L n = 0, lines = 0, leaves = 0, nnz = 0, records = 0;
+};
+
+struct In {
+    int fd = -1;
+    size_t n = 0;
+    std::unique_ptr<uint8_t[]> bytes;
+    ~In() { if (fd >= 0) ::close(fd); }
+    void read_all(const char* path) {
+        fd = ::open(path, O_RDONLY);
+        struct stat st{};
+        if (fd < 0 || ::fstat(fd, &st) != 0 || st.st_size <= 0)
+            throw std::runtime_error("cannot read compressed file");
+        n = static_cast<size_t>(st.st_size);
+        bytes.reset(new uint8_t[n]);
+        int bad = 0;
+        constexpr size_t chunk = 1u << 20;
+        #pragma omp parallel for schedule(dynamic) reduction(|:bad)
+        for (size_t i = 0; i < n; i += chunk) {
+            size_t len = std::min(n - i, chunk), got = 0;
+            while (got < len) {
+                ssize_t b = ::pread(fd, bytes.get() + i + got, len - got, static_cast<off_t>(i + got));
+                if (b < 0 && errno == EINTR) continue;
+                if (b <= 0) { bad = 1; break; }
+                got += static_cast<size_t>(b);
+            }
+        }
+        if (bad) throw std::runtime_error("incomplete read");
+    }
+};
+
+static inline unsigned u16(const uint8_t* x) {
+    return unsigned(x[0]) + (unsigned(x[1]) << 8);
+}
+static inline unsigned u32(const uint8_t* x) {
+    return u16(x) + (u16(x + 2) << 16);
+}
+
+static std::vector<Block> scan_blocks(const In& f) {
+    std::vector<Block> out;
+    for (size_t i = 0; i < f.n;) {
+        const uint8_t* b = f.bytes.get() + i;
+        if (f.n - i < 26 || u16(b) != 0x8b1f || b[2] != 8 || !(b[3] & 4))
+            throw std::runtime_error("input is not BGZF");
+        size_t h = 12 + u16(b + 10), len = 0;
+        if (h + 8 > f.n - i) throw std::runtime_error("truncated BGZF header");
+        for (size_t t = 12; t < h;) {
+            if (t + 4 > h || t + 4 + u16(b + t + 2) > h)
+                throw std::runtime_error("invalid BGZF extra field");
+            if (b[t] == 'B' && b[t + 1] == 'C' && u16(b + t + 2) == 2)
+                len = 1 + u16(b + t + 4);
+            t += 4 + u16(b + t + 2);
+        }
+        if (len < h + 8 || len > f.n - i) throw std::runtime_error("invalid BGZF block length");
+        size_t uncomp = u32(b + len - 4);
+        if (uncomp > 65536) throw std::runtime_error("oversized BGZF block");
+        out.push_back({i, len, uncomp});
+        i += len;
+    }
+    return out;
+}
+
+static H make_idmap(I n, const char* p) {
+    H h;
+    h.reserve(static_cast<size_t>(n) * 2 + 1);
+    for (I i = 0; i < n; ++i) {
+        std::string_view s(p);
+        if (s.empty() || !h.emplace(s, i).second)
+            throw std::runtime_error("duplicate or empty name");
+        p += s.size() + 1;
+    }
+    return h;
+}
+
+struct Parser {
+    const H& bc;
+    const H& chrom;
+    const L* sizes;
+    std::string_view prev;
+    I cid = -1;
+    void line(Part& p, const char* s, const char* e) {
+        if (e > s && e[-1] == '\r') --e;
+        if (e == s || *s == '#') return;
+        ++p.lines;
+        const char* a = static_cast<const char*>(std::memchr(s, '\t', static_cast<size_t>(e - s)));
+        if (!a) return;
+        std::string_view ch(s, static_cast<size_t>(a - s));
+        if (ch != prev) {
+            auto q = chrom.find(ch);
+            cid = (q == chrom.end()) ? -1 : q->second;
+            prev = ch;
+        }
+        if (cid < 0) return;
+        const char* b = static_cast<const char*>(std::memchr(a + 1, '\t', static_cast<size_t>(e - a - 1)));
+        if (!b) return;
+        const char* c = static_cast<const char*>(std::memchr(b + 1, '\t', static_cast<size_t>(e - b - 1)));
+        if (!c) return;
+        const char* d = static_cast<const char*>(std::memchr(c + 1, '\t', static_cast<size_t>(e - c - 1)));
+        if (!d) d = e;
+        auto it = bc.find(std::string_view(c + 1, static_cast<size_t>(d - c - 1)));
+        if (it == bc.end()) return;
+        I x = 0, y = 0;
+        auto l = std::from_chars(a + 1, b, x);
+        auto r = std::from_chars(b + 1, c, y);
+        if (l.ec != std::errc() || r.ec != std::errc() || l.ptr != b || r.ptr != c
+            || x < 0 || x >= y || static_cast<L>(y) > sizes[cid]) return;
+        p.hist[std::min<I>(1023, y - x)]++;
+        p.records.push_back({cid, x + (y - x) / 2, it->second});
+    }
+};
+
+static void read_bgzf(
+    Result& res, const char* path, I n, I p,
+    const char* bcs, const char* chroms, const L* sizes, size_t goal
+) {
+    if (n < 1 || p < 1 || !goal) throw std::runtime_error("invalid input dimensions");
+    res.n = n;
+    res.sizes.assign(sizes, sizes + p);
+    for (L sz : res.sizes) {
+        if (sz <= 0 || sz > INT_MAX)
+            throw std::runtime_error("count-only reader requires positive 32-bit genome coordinates");
+    }
+    const H bc = make_idmap(n, bcs), chrom = make_idmap(p, chroms);
+    In file;
+    file.read_all(path);
+    const auto bl = scan_blocks(file);
+    std::vector<size_t> cuts{0};
+    size_t total = 0;
+    for (size_t k = 0; k < bl.size(); ++k) {
+        total += bl[k].total;
+        if (total >= goal) { cuts.push_back(k + 1); total = 0; }
+    }
+    if (cuts.back() != bl.size()) cuts.push_back(bl.size());
+    res.parts.resize(cuts.size() - 1);
+
+    #pragma omp parallel for schedule(dynamic)
+    for (size_t q = 0; q < res.parts.size(); ++q) {
+        auto& part = res.parts[q];
+        try {
+            z_stream zs{};
+            if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK)
+                throw std::runtime_error("zlib inflateInit2 failed");
+            struct ZGuard { z_stream* z; ~ZGuard() { inflateEnd(z); } } zg{&zs};
+
+            size_t bytes = 0;
+            for (size_t j = cuts[q]; j < cuts[q + 1]; ++j) bytes += bl[j].total;
+            std::unique_ptr<char[]> buf(new char[bytes + 1]);
+            size_t used = 0;
+            for (size_t j = cuts[q]; j < cuts[q + 1]; ++j) {
+                auto b = bl[j];
+                if (inflateReset2(&zs, 16 + MAX_WBITS) != Z_OK)
+                    throw std::runtime_error("zlib inflateReset2 failed");
+                zs.next_in = const_cast<Bytef*>(file.bytes.get() + b.off);
+                zs.avail_in = static_cast<uInt>(b.len);
+                zs.next_out = reinterpret_cast<Bytef*>(buf.get() + used);
+                zs.avail_out = static_cast<uInt>(b.total);
+                int st = inflate(&zs, Z_FINISH);
+                if (st != Z_STREAM_END || zs.avail_in != 0 || zs.total_out != b.total)
+                    throw std::runtime_error("invalid BGZF payload or checksum");
+                used += b.total;
+            }
+            part.records.reserve(bytes / 48 + 16);
+            Parser parse{bc, chrom, sizes};
+            const char* cur = buf.get();
+            const char* end = cur + used;
+            const char* nl = static_cast<const char*>(std::memchr(cur, '\n', static_cast<size_t>(end - cur)));
+            if (!nl) { part.no_break = true; part.prefix.assign(cur, static_cast<size_t>(end - cur)); continue; }
+            part.prefix.assign(cur, static_cast<size_t>(nl - cur));
+            cur = nl + 1;
+            while (cur < end) {
+                nl = static_cast<const char*>(std::memchr(cur, '\n', static_cast<size_t>(end - cur)));
+                if (!nl) break;
+                parse.line(part, cur, nl);
+                cur = nl + 1;
+            }
+            part.suffix.assign(cur, static_cast<size_t>(end - cur));
+        } catch (const std::exception& e) {
+            part.error = e.what();
+        }
+    }
+
+    std::string carry;
+    for (auto& part : res.parts) {
+        if (!part.error.empty()) throw std::runtime_error(part.error);
+        carry += part.prefix;
+        if (!part.no_break) {
+            Parser boundary{bc, chrom, sizes};
+            boundary.line(part, carry.data(), carry.data() + carry.size());
+            carry = part.suffix;
+        }
+    }
+    if (!carry.empty()) {
+        Parser last{bc, chrom, sizes};
+        last.line(res.parts.back(), carry.data(), carry.data() + carry.size());
+    }
+    for (auto& part : res.parts) {
+        res.lines += part.lines;
+        res.records += static_cast<L>(part.records.size());
+        for (int j = 0; j < 1024; ++j) res.hist[j] += part.hist[j];
+    }
+}
+
+static void bin_bgzf(Result& r, I leaf_bp, I min_leaf_count) {
+    if (leaf_bp <= 0 || min_leaf_count <= 0) throw std::runtime_error("invalid leaf settings");
+    std::vector<L> bstart{0};
+    for (L s : r.sizes) bstart.push_back(bstart.back() + (s + leaf_bp - 1) / leaf_bp);
+    L total = bstart.back();
+    if (total > INT_MAX) throw std::runtime_error("count-only reader requires <= 2^31-1 leaves");
+    const L n = r.n;
+    const L np = static_cast<L>(r.parts.size());
+#ifdef _OPENMP
+    const int nt = omp_get_max_threads();
+#else
+    const int nt = 1;
+#endif
+    std::vector<I> tot(static_cast<size_t>(total), 0);
+    std::vector<L> hist(static_cast<size_t>(nt) * static_cast<size_t>(n), 0);
+    r.mids.resize(static_cast<size_t>(r.records));
+    r.begin.resize(static_cast<size_t>(n + 1));
+    r.cell_depth.resize(static_cast<size_t>(n));
+
+    #pragma omp parallel
+    {
+#ifdef _OPENMP
+        const int id = omp_get_thread_num(), nw = omp_get_num_threads();
+#else
+        const int id = 0, nw = 1;
+#endif
+        L* local = hist.data() + static_cast<L>(id) * n;
+        L lo = (static_cast<L>(id) * np) / nw;
+        L hi = (static_cast<L>(id + 1) * np) / nw;
+        for (L k = lo; k < hi; ++k) {
+            for (auto& v : r.parts[static_cast<size_t>(k)].records) {
+                I col = static_cast<I>(bstart[static_cast<size_t>(v[0])] + v[1] / leaf_bp);
+                ++local[v[2]];
+                v[1] = col;
+                #pragma omp atomic update
+                tot[static_cast<size_t>(col)]++;
+            }
+        }
+        #pragma omp barrier
+        #pragma omp single
+        {
+            L offset = 0;
+            for (L i = 0; i < n; ++i) {
+                r.begin[static_cast<size_t>(i)] = offset;
+                for (int h = 0; h < nw; ++h) {
+                    L& u = hist[static_cast<size_t>(h) * static_cast<size_t>(n) + static_cast<size_t>(i)];
+                    L v = u;
+                    u = offset;
+                    offset += v;
+                }
+                r.cell_depth[static_cast<size_t>(i)] = offset - r.begin[static_cast<size_t>(i)];
+            }
+            r.begin[static_cast<size_t>(n)] = offset;
+        }
+        for (L k = lo; k < hi; ++k) {
+            for (const auto& v : r.parts[static_cast<size_t>(k)].records) {
+                r.mids[static_cast<size_t>(local[v[2]]++)] = v[1];
+            }
+        }
+    }
+    std::vector<Part>().swap(r.parts);
+    for (size_t cid = 0; cid < r.sizes.size(); ++cid) {
+        for (L j = bstart[cid]; j < bstart[cid + 1]; ++j) {
+            if (tot[static_cast<size_t>(j)] < min_leaf_count) {
+                tot[static_cast<size_t>(j)] = -1;
+                continue;
+            }
+            tot[static_cast<size_t>(j)] = static_cast<I>(r.chrom.size());
+            r.chrom.push_back(static_cast<I>(cid));
+            r.start.push_back((j - bstart[cid]) * static_cast<L>(leaf_bp));
+        }
+    }
+    r.leaves = static_cast<L>(r.chrom.size());
+    r.ptr.resize(static_cast<size_t>(n + 1));
+    r.ptr[0] = 0;
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (L i = 0; i < n; ++i) {
+        auto a = r.mids.begin() + r.begin[static_cast<size_t>(i)];
+        auto b = r.mids.begin() + r.begin[static_cast<size_t>(i + 1)];
+        std::sort(a, b);
+        L cnt = 0;
+        I last = -1;
+        for (auto v = a; v != b; ++v) {
+            if (*v != last) { last = *v; cnt += (tot[static_cast<size_t>(last)] >= 0) ? 1 : 0; }
+        }
+        r.ptr[static_cast<size_t>(i + 1)] = cnt;
+    }
+    for (L i = 0; i < n; ++i) r.ptr[static_cast<size_t>(i + 1)] += r.ptr[static_cast<size_t>(i)];
+    r.nnz = r.ptr[static_cast<size_t>(n)];
+    r.cols.swap(tot);
+}
+
+static void set_err(char* dst, const char* msg) {
+    if (dst) std::snprintf(dst, 512, "%s", msg);
+}
+
+} // namespace bgzf_fast
+
+void* intaglio_bgzf_read_events(
+    const char* path, int32_t n_cells, int32_t n_chroms,
+    const char* bcs, const char* chroms, const int64_t* lens,
+    size_t block_goal, int64_t* hist_1024, int64_t* meta_3, char* err_512
+) {
+    try {
+        auto x = std::make_unique<bgzf_fast::Result>();
+        bgzf_fast::read_bgzf(*x, path, n_cells, n_chroms, bcs, chroms, lens, block_goal);
+        std::copy(x->hist.begin(), x->hist.end(), hist_1024);
+        meta_3[0] = x->lines;
+        meta_3[1] = x->records;
+        meta_3[2] = static_cast<int64_t>(x->parts.size());
+        return x.release();
+    } catch (const std::exception& e) {
+        bgzf_fast::set_err(err_512, e.what());
+        return nullptr;
+    }
+}
+
+int32_t intaglio_bgzf_bin_events(
+    void* handle, int32_t leaf_bp, int32_t min_leaf_count, int64_t* meta_2, char* err_512
+) {
+    try {
+        auto* r = static_cast<bgzf_fast::Result*>(handle);
+        bgzf_fast::bin_bgzf(*r, leaf_bp, min_leaf_count);
+        meta_2[0] = r->nnz;
+        meta_2[1] = r->leaves;
+        return 0;
+    } catch (const std::exception& e) {
+        bgzf_fast::set_err(err_512, e.what());
+        return -1;
+    }
+}
+
+void intaglio_bgzf_copy_events(
+    void* handle, int64_t* rp, int32_t* ri, int32_t* rx,
+    int32_t* chrom, int64_t* start, int64_t* cell_depth
+) {
+    auto* r = static_cast<bgzf_fast::Result*>(handle);
+    std::copy(r->ptr.begin(), r->ptr.end(), rp);
+    std::copy(r->chrom.begin(), r->chrom.end(), chrom);
+    std::copy(r->start.begin(), r->start.end(), start);
+    std::copy(r->cell_depth.begin(), r->cell_depth.end(), cell_depth);
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (int64_t i = 0; i < r->n; ++i) {
+        int64_t h = rp[i];
+        int64_t b0 = r->begin[static_cast<size_t>(i)];
+        int64_t b1 = r->begin[static_cast<size_t>(i + 1)];
+        for (int64_t k = b0; k < b1;) {
+            int32_t j = r->mids[static_cast<size_t>(k)];
+            int64_t a = k++;
+            while (k < b1 && r->mids[static_cast<size_t>(k)] == j) ++k;
+            int32_t col = r->cols[static_cast<size_t>(j)];
+            if (col >= 0) {
+                ri[h] = col;
+                rx[h++] = static_cast<int32_t>(k - a);
+            }
+        }
+    }
+}
+
+void intaglio_bgzf_free_events(void* handle) {
+    delete static_cast<bgzf_fast::Result*>(handle);
+}
+#else
+void* intaglio_bgzf_read_events(
+    const char*, int32_t, int32_t, const char*, const char*, const int64_t*,
+    size_t, int64_t*, int64_t*, char* err_512
+) {
+    if (err_512) std::snprintf(err_512, 512, "BGZF fast reader unavailable (built without POSIX/zlib)");
+    return nullptr;
+}
+int32_t intaglio_bgzf_bin_events(void*, int32_t, int32_t, int64_t*, char* err_512) {
+    if (err_512) std::snprintf(err_512, 512, "BGZF fast reader unavailable");
+    return -1;
+}
+void intaglio_bgzf_copy_events(void*, int64_t*, int32_t*, int32_t*, int32_t*, int64_t*, int64_t*) {}
+void intaglio_bgzf_free_events(void*) {}
+#endif
 
 } // extern "C"
