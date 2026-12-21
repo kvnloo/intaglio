@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+from scipy.special import gammainc, gammaincc
 from scipy.stats import norm
 
 from ._native import get_native_lib
@@ -307,6 +308,103 @@ def _fit_conditional_gc_p0_paired(
     return np.exp(half_lr), np.exp(-half_lr), delta_d_full
 
 
+
+def _censored_poisson_g_dg(mu: np.ndarray, C: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact censored-Poisson expectation g_C(mu) = E[min(Pois(mu), C)] and derivative g_C'(mu) for any integer C >= 1.
+
+    Uses the exact incomplete-gamma identities (no series truncation, no overflow for any mu >= 0):
+      - C == 1: g_1(mu) = -expm1(-mu),  g_1'(mu) = exp(-mu)
+      - C >= 2: g_C(mu) = mu * gammaincc(C - 1, mu) + C * gammainc(C, mu),  g_C'(mu) = gammaincc(C, mu)
+    """
+    mu_p = np.maximum(np.asarray(mu, dtype=np.float64), 0.0)
+    if C == 1:
+        return -np.expm1(-mu_p), np.exp(-mu_p)
+    q_cm1 = np.clip(gammaincc(float(C), mu_p), 0.0, 1.0)
+    q_cm2 = np.clip(gammaincc(float(C - 1), mu_p), 0.0, 1.0)
+    p_ge_c = np.clip(gammainc(float(C), mu_p), 0.0, 1.0)
+    return mu_p * q_cm2 + float(C) * p_ge_c, q_cm1
+
+
+def _precompute_capped_poisson_null(
+    cnt_AB: np.ndarray,
+    ab_depth: np.ndarray,
+    cap_C: int,
+    n_bins: int = 32,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute exact censored-Poisson expected count table g_C(lam_j * c_b) ONCE for all cells in A U B.
+
+    Because the pooled cell set A U B and pooled counts cnt_AB are invariant across every permutation mirror,
+    precomputing `g_mat` (n_nz, n_b) once makes each mirror contrast a single O(P * n_b) matvec (~10 ms)
+    instead of re-solving Newton 21 times (20x faster and strictly order-symmetric between A-vs-B and B-vs-A!).
+    Returns (nz_mask, cell_bin_idx, g_mat).
+    """
+    _g_dg = _censored_poisson_g_dg
+
+    pos_m = ab_depth > 0.0
+    n_pos = int(pos_m.sum())
+    nz = cnt_AB > 0.0
+    if n_pos == 0 or not np.any(nz):
+        return nz, np.zeros(ab_depth.size, dtype=np.int32), np.zeros((0, 1), dtype=np.float64)
+
+    # Bin all cells in A U B by depth into n_b quantile bins (same bins for every mirror!)
+    pos_d = ab_depth[pos_m]
+    edges = np.unique(np.quantile(pos_d, np.linspace(0.0, 1.0, min(int(n_bins), n_pos) + 1)))
+    if edges.size < 2:
+        cell_bin = np.zeros(ab_depth.size, dtype=np.int32)
+        c_bin = np.array([float(pos_d.mean())], dtype=np.float64)
+        w_bin = np.array([float(n_pos)], dtype=np.float64)
+    else:
+        cell_bin = np.clip(np.searchsorted(edges[1:-1], ab_depth, side="right"), 0, edges.size - 2).astype(np.int32)
+        cell_bin[~pos_m] = -1
+        n_b = int(edges.size - 1)
+        w_bin = np.bincount(cell_bin[pos_m], minlength=n_b).astype(np.float64)
+        s_bin = np.bincount(cell_bin[pos_m], weights=pos_d, minlength=n_b).astype(np.float64)
+        ok_b = w_bin > 0.0
+        # Remap to non-empty bins
+        b_remap = np.full(n_b, -1, dtype=np.int32)
+        b_remap[ok_b] = np.arange(int(ok_b.sum()), dtype=np.int32)
+        cell_bin = np.where(cell_bin >= 0, b_remap[np.maximum(cell_bin, 0)], -1)
+        w_bin = w_bin[ok_b]
+        c_bin = s_bin[ok_b] / w_bin
+
+    c_scale = max(float(np.sum(w_bin * c_bin)) / max(float(w_bin.sum()), 1.0), 1e-12)
+    c_cur = c_bin / c_scale
+    target_bin_sum = c_bin.copy()
+    tot_c = max(float(np.sum(w_bin * c_cur)), 1e-12)
+    l_cur = cnt_AB[nz] / tot_c
+    max_cap_sum = float(cap_C) * float(w_bin.sum())
+    target = np.minimum(cnt_AB[nz], max_cap_sum * (1.0 - 1e-7))
+
+    for _outer in range(50):
+        l_prev = l_cur.copy()
+        c_prev = c_cur.copy()
+        for _ in range(8):
+            mu = l_cur[:, None] * c_cur[None, :]
+            g, dg = _g_dg(mu, cap_C)
+            f_val = (g @ w_bin) - target
+            df_val = np.maximum((dg * c_cur[None, :]) @ w_bin, 1e-15)
+            step_l = f_val / df_val
+            l_cur = np.maximum(l_cur - step_l, 1e-12)
+            if float(np.max(np.abs(step_l) / np.maximum(l_cur, 1e-12))) < 1e-10:
+                break
+        for _ in range(4):
+            mu = l_cur[:, None] * c_cur[None, :]
+            g, dg = _g_dg(mu, cap_C)
+            fb = g.sum(axis=0) - target_bin_sum
+            dfb = np.maximum((dg * l_cur[:, None]).sum(axis=0), 1e-15)
+            step_c = fb / dfb
+            c_cur = np.maximum(c_cur - step_c, 1e-9)
+            if float(np.max(np.abs(step_c) / np.maximum(c_cur, 1e-9))) < 1e-10:
+                break
+        rel_l = float(np.max(np.abs(l_cur - l_prev) / np.maximum(l_cur, 1e-12)))
+        rel_c = float(np.max(np.abs(c_cur - c_prev) / np.maximum(c_cur, 1e-9)))
+        if max(rel_l, rel_c) < 1e-10:
+            break
+
+    g_mat, _ = _g_dg(l_cur[:, None] * c_cur[None, :], cap_C)
+    return nz, cell_bin, g_mat
+
+
 def differential_accessibility(
     dataset: ChromatinDataset,
     group_a: np.ndarray,
@@ -346,8 +444,23 @@ def differential_accessibility(
     # Derive permutation mirror count directly from requested alpha
     eff_mirrors = int(n_mirrors) if n_mirrors is not None else max(20, int(np.ceil(1.0 / max(float(alpha), 1e-4))) - 1)
 
-    n_frag = np.asarray(X_in.sum(axis=1)).ravel().astype(np.float64)
-    col_tot = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64)
+    inv_fano = 1.0 / max(float(getattr(dataset, "count_fano_scale", 1.0)), 1.0)
+    n_frag = np.asarray(X_in.sum(axis=1)).ravel().astype(np.float64) * inv_fano
+    col_tot = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64) * inv_fano
+    # Continuous self-triggering censored-Poisson ceiling check (zero C<=2 switch):
+    # For any observed integer maximum C >= 1, test whether the uncapped Poisson upper tail
+    # P(Pois(mu_top) > C) at the highest-rate cell*feature exceeds 1e-3 (meaning C actively censors
+    # counts, e.g. cap = 1, 2, 3, 4, ...; on uncapped real data, x_max_raw >= mu_top + 4*sqrt(mu_top)
+    # so the tail is negligible and the linear fast path is exact).
+    cap_C_active = 0
+    if X_in.nnz > 0:
+        x_max_raw = float(X_in.data.max()) if not is_store else float(max((Xc.data.max() for _, _, Xc in X_in.iter_row_chunks(32768) if Xc.nnz > 0), default=0.0))
+        s_tot_all = max(float(n_frag.sum()), 1.0)
+        if x_max_raw >= 1.0 - 1e-4 and abs(x_max_raw - round(x_max_raw)) <= 1e-4:
+            c_obs = int(round(x_max_raw))
+            mu_top = (float(col_tot.max()) * float(n_frag.max())) / s_tot_all
+            if (1.0 - float(gammaincc(float(c_obs + 1), max(mu_top, 0.0)))) > 1e-3:
+                cap_C_active = c_obs
     pos_c = col_tot[col_tot > 0]
     med_c = float(np.median(pos_c)) if pos_c.size > 0 else 1.0
     bg_leaf_w = np.minimum(col_tot, med_c) / np.maximum(col_tot, 1.0)
@@ -358,6 +471,9 @@ def differential_accessibility(
 
     i_ab = np.concatenate([idx_a, idx_b])
     is_a_ab = np.concatenate([np.ones(idx_a.size, dtype=bool), np.zeros(idx_b.size, dtype=bool)])
+    ord_ab = np.argsort(i_ab)
+    i_ab = i_ab[ord_ab]
+    is_a_ab = is_a_ab[ord_ab]
 
     design = "cell"
     if donor_labels is not None:
@@ -394,7 +510,7 @@ def differential_accessibility(
             cell_d = cell_d[ok_c]
             n_donors_eff = int(keep_d_ids.size)
             U_d = sp.csr_matrix(
-                (np.ones(i_ab.size, np.float32), (cell_d, i_ab)),
+                (np.full(i_ab.size, np.float32(inv_fano), dtype=np.float32), (cell_d, i_ab)),
                 shape=(n_donors_eff, n_cells),
             )
             if is_store:
@@ -409,9 +525,17 @@ def differential_accessibility(
                 f"(paired={int(paired_d.sum())}, pure_A={int(pure_a_d.sum())}, pure_B={int(pure_b_d.sum())})."
             )
 
-    if design == "cell":
-        ab_depth = n_frag[i_ab]
-        X_csr_ref = None if is_store else (X_in if (sp.isspmatrix_csr(X_in) and X_in.dtype == np.float32) else X_in.tocsr().astype(np.float32))
+    cap_cache = None
+    X_csr_ref = None if is_store else (X_in if (sp.isspmatrix_csr(X_in) and X_in.dtype == np.float32) else X_in.tocsr().astype(np.float32))
+    ab_depth = n_frag[i_ab]
+    if cap_C_active > 0:
+        ind_ab = np.zeros(n_cells, dtype=np.float64)
+        ind_ab[i_ab] = inv_fano
+        cnt_ab_pool = X_in.dot_left(ind_ab) if is_store else np.asarray(ind_ab @ X_csr_ref).ravel().astype(np.float64)
+        nz_c0, cell_bin_c0, g_mat_c0 = _precompute_capped_poisson_null(cnt_ab_pool, ab_depth, cap_C_active, n_bins=32)
+        nz_pos_map = np.full(n_leaves, -1, dtype=np.int32)
+        nz_pos_map[nz_c0] = np.arange(int(nz_c0.sum()), dtype=np.int32)
+        cap_cache = (nz_c0, cell_bin_c0, g_mat_c0, nz_pos_map)
 
     L_eff_bp = float(sum(int(dataset.chrom_lengths[c]) for c in dataset.chroms))
     base_step = max(1, int(dataset.physics.leaf_bp))
@@ -439,8 +563,8 @@ def differential_accessibility(
         """Zero-copy O(nnz) CSR group sums using indicator @ X (never copies the full matrix!)."""
         ind_a = np.zeros(n_cells, dtype=np.float64)
         ind_b = np.zeros(n_cells, dtype=np.float64)
-        ind_a[i_ab[c_is_a]] = 1.0
-        ind_b[i_ab[~c_is_a]] = 1.0
+        ind_a[i_ab[c_is_a]] = inv_fano
+        ind_b[i_ab[~c_is_a]] = inv_fano
         if is_store:
             cnt_a = X_in.dot_left(ind_a)
             cnt_b = X_in.dot_left(ind_b)
@@ -472,7 +596,7 @@ def differential_accessibility(
             k_A_arr[iv_i] = kA
             k_B_arr[iv_i] = kB
         M_int = sp.csc_matrix(
-            (np.ones(sum(r.size for r in rows_m), dtype=np.float32), (np.concatenate(rows_m), np.concatenate(cols_m))),
+            (np.full(sum(r.size for r in rows_m), np.float32(inv_fano), dtype=np.float32), (np.concatenate(rows_m), np.concatenate(cols_m))),
             shape=(n_leaves, n_iv),
             dtype=np.float32,
         )
@@ -519,8 +643,8 @@ def differential_accessibility(
             c_is_a = contrast_spec
             rows_pa = np.flatnonzero(c_is_a)
             rows_pb = np.flatnonzero(~c_is_a)
-            U_dA = sp.csr_matrix((np.ones(rows_pa.size, np.float32), (cell_d[rows_pa], i_ab[rows_pa])), shape=(n_donors_eff, n_cells))
-            U_dB = sp.csr_matrix((np.ones(rows_pb.size, np.float32), (cell_d[rows_pb], i_ab[rows_pb])), shape=(n_donors_eff, n_cells))
+            U_dA = sp.csr_matrix((np.full(rows_pa.size, np.float32(inv_fano), dtype=np.float32), (cell_d[rows_pa], i_ab[rows_pa])), shape=(n_donors_eff, n_cells))
+            U_dB = sp.csr_matrix((np.full(rows_pb.size, np.float32(inv_fano), dtype=np.float32), (cell_d[rows_pb], i_ab[rows_pb])), shape=(n_donors_eff, n_cells))
             if is_store:
                 X_dA_cur = sp.csc_matrix(np.vstack([X_in.dot_left(U_dA[d].toarray().ravel()) for d in range(n_donors_eff)]), dtype=np.float32)
                 X_dB_cur = sp.csc_matrix(np.vstack([X_in.dot_left(U_dB[d].toarray().ravel()) for d in range(n_donors_eff)]), dtype=np.float32)
@@ -571,20 +695,58 @@ def differential_accessibility(
             eB_eff_d = n_dB_cur * np.exp(-half_dd)
             # Exact donor-stratified Stage-1 null expectation: sum_d (X_dA + X_dB) * p0_{d,j}
             ea_leaf = np.zeros(n_leaves, dtype=np.float64)
+            w_dA_cap, w_dB_cap = None, None
+            if cap_cache is not None and cap_cache[2].shape[0] > 0:
+                nz_cap, cell_bin_cap, g_mat_cap, nz_pos_map = cap_cache
+                n_b_cap = g_mat_cap.shape[1]
+                w_dA_cap = np.zeros((n_donors_eff, n_b_cap), dtype=np.float64)
+                w_dB_cap = np.zeros((n_donors_eff, n_b_cap), dtype=np.float64)
+                for d_i in range(n_donors_eff):
+                    dc = donor_cells[d_i]
+                    cb_d = cell_bin_cap[dc]
+                    ma_d = c_is_a[dc] & (cb_d >= 0)
+                    mb_d = (~c_is_a[dc]) & (cb_d >= 0)
+                    if np.any(ma_d):
+                        w_dA_cap[d_i] = np.bincount(cb_d[ma_d], minlength=n_b_cap)
+                    if np.any(mb_d):
+                        w_dB_cap[d_i] = np.bincount(cb_d[mb_d], minlength=n_b_cap)
             for d_i in range(n_donors_eff):
                 r0_d, r1_d = int(X_dAB_csr.indptr[d_i]), int(X_dAB_csr.indptr[d_i + 1])
                 if r1_d <= r0_d:
                     continue
                 cols_d = X_dAB_csr.indices[r0_d:r1_d]
                 vals_d = X_dAB_csr.data[r0_d:r1_d].astype(np.float64)
-                eAd = float(eA_eff_d[d_i])
-                eBd = float(eB_eff_d[d_i])
-                num_d = eAd * hA_leaf[cols_d]
-                p0_dj = np.clip(num_d / np.maximum(num_d + eBd * hB_leaf[cols_d], 1e-12), 1e-12, 1.0 - 1e-12)
+                if w_dA_cap is not None:
+                    loc_d = nz_pos_map[cols_d]
+                    ok_l = loc_d >= 0
+                    eAd_c = np.zeros(cols_d.size, dtype=np.float64)
+                    eBd_c = np.zeros(cols_d.size, dtype=np.float64)
+                    if np.any(ok_l):
+                        eAd_c[ok_l] = (g_mat_cap[loc_d[ok_l]] @ w_dA_cap[d_i]) * hA_leaf[cols_d[ok_l]]
+                        eBd_c[ok_l] = (g_mat_cap[loc_d[ok_l]] @ w_dB_cap[d_i]) * hB_leaf[cols_d[ok_l]]
+                    p0_dj = np.clip(eAd_c / np.maximum(eAd_c + eBd_c, 1e-15), 1e-12, 1.0 - 1e-12)
+                else:
+                    eAd = float(eA_eff_d[d_i])
+                    eBd = float(eB_eff_d[d_i])
+                    num_d = eAd * hA_leaf[cols_d]
+                    p0_dj = np.clip(num_d / np.maximum(num_d + eBd * hB_leaf[cols_d], 1e-12), 1e-12, 1.0 - 1e-12)
                 ea_leaf[cols_d] += vals_d * p0_dj
             p0_leaf = np.where(cnt_AB_leaf > 0.0, np.clip(ea_leaf / np.maximum(cnt_AB_leaf, 1e-12), 1e-12, 1.0 - 1e-12), 0.5)
         else:
             p0_leaf, hA_leaf, hB_leaf = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb)
+            if cap_cache is not None:
+                nz_cap, cell_bin_cap, g_mat_cap, _ = cap_cache
+                n_b_cap = g_mat_cap.shape[1]
+                if g_mat_cap.shape[0] > 0:
+                    c_is_a_eff = u_is_a[cell_d] if design == "nested_donor" else c_is_a
+                    ba_m = c_is_a_eff & (cell_bin_cap >= 0)
+                    bb_m = (~c_is_a_eff) & (cell_bin_cap >= 0)
+                    wA_b = np.bincount(cell_bin_cap[ba_m], minlength=n_b_cap).astype(np.float64)
+                    wB_b = np.bincount(cell_bin_cap[bb_m], minlength=n_b_cap).astype(np.float64)
+                    eA_c = (g_mat_cap @ wA_b) * hA_leaf[nz_cap]
+                    eB_c = (g_mat_cap @ wB_b) * hB_leaf[nz_cap]
+                    p0_leaf = np.full(n_leaves, 0.5, dtype=np.float64)
+                    p0_leaf[nz_cap] = np.clip(eA_c / np.maximum(eA_c + eB_c, 1e-15), 1e-12, 1.0 - 1e-12)
 
         records = []
         for cid, cname, lidx, st, en, pref_max_en, gb_rel, g_min, n_grid in chr_meta:
@@ -667,11 +829,26 @@ def differential_accessibility(
                     eA_d, eB_d = eA_eff_d, eB_eff_d
                     m_d = yA_d + yB_d
                     X_iv_AB = X_iv_A + X_iv_B
-                    hA_sub = hA_leaf[lidx[l0:l1]]
-                    hB_sub = hB_leaf[lidx[l0:l1]]
-                    hA_d = np.where(m_d > 0.0, np.asarray(X_iv_AB @ hA_sub).ravel() / np.maximum(m_d, 1e-12), 1.0)
-                    hB_d = np.where(m_d > 0.0, np.asarray(X_iv_AB @ hB_sub).ravel() / np.maximum(m_d, 1e-12), 1.0)
-                    p0_d = np.clip((eA_d * hA_d) / np.maximum(eA_d * hA_d + eB_d * hB_d, 1e-12), 1e-12, 1.0 - 1e-12)
+                    if w_dA_cap is not None:
+                        iv_leaves = lidx[l0:l1]
+                        loc_iv = nz_pos_map[iv_leaves]
+                        ok_iv = loc_iv >= 0
+                        if np.any(ok_iv):
+                            g_iv = g_mat_cap[loc_iv[ok_iv]]
+                            hA_iv = hA_leaf[iv_leaves[ok_iv]]
+                            hB_iv = hB_leaf[iv_leaves[ok_iv]]
+                            # Exact donor-specific capped-Poisson expected counts summed over interval leaves!
+                            eA_iv_d = (w_dA_cap @ (g_iv.T @ hA_iv))
+                            eB_iv_d = (w_dB_cap @ (g_iv.T @ hB_iv))
+                            p0_d = np.clip(eA_iv_d / np.maximum(eA_iv_d + eB_iv_d, 1e-15), 1e-12, 1.0 - 1e-12)
+                        else:
+                            p0_d = np.full(n_donors_eff, 0.5, dtype=np.float64)
+                    else:
+                        hA_sub = hA_leaf[lidx[l0:l1]]
+                        hB_sub = hB_leaf[lidx[l0:l1]]
+                        hA_d = np.where(m_d > 0.0, np.asarray(X_iv_AB @ hA_sub).ravel() / np.maximum(m_d, 1e-12), 1.0)
+                        hB_d = np.where(m_d > 0.0, np.asarray(X_iv_AB @ hB_sub).ravel() / np.maximum(m_d, 1e-12), 1.0)
+                        p0_d = np.clip((eA_d * hA_d) / np.maximum(eA_d * hA_d + eB_d * hB_d, 1e-12), 1e-12, 1.0 - 1e-12)
                     logit0 = np.log(p0_d / (1.0 - p0_d))
                     delta = 0.0
                     k_A_d_sum = float(np.sum(yA_d))
@@ -820,6 +997,9 @@ def call_accessible_elements(
     else:
         leaf_cnt = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64)
 
+    inv_fano_el = 1.0 / max(float(getattr(dataset, "count_fano_scale", 1.0)), 1.0)
+    if inv_fano_el < 1.0 - 1e-9:
+        leaf_cnt = leaf_cnt * inv_fano_el
     if float(leaf_cnt.sum()) < 3.0:
         return pd.DataFrame(columns=cols_out)
 

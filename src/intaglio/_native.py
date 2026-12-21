@@ -52,6 +52,25 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.intaglio_hollow_spmm.restype = None
 
+    if hasattr(lib, "intaglio_local_band_cov"):
+        lib.intaglio_local_band_cov.argtypes = [
+            c_i64_p, c_i32_p, c_f32_p, c_f64_p,
+            ctypes.c_int32, ctypes.c_int32,
+            c_i64_p, c_i32_p, ctypes.c_int64,
+            c_f64_p,
+        ]
+        lib.intaglio_local_band_cov.restype = None
+
+    if hasattr(lib, "intaglio_sparse_br_spmm"):
+        lib.intaglio_sparse_br_spmm.argtypes = [
+            c_i64_p, c_i32_p, c_f32_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            c_f64_p, c_i32_p, c_f64_p, c_f64_p,
+            ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_uint64, c_f64_p,
+        ]
+        lib.intaglio_sparse_br_spmm.restype = None
+
     if hasattr(lib, "intaglio_hollow_spmm_csr_csc"):
         lib.intaglio_hollow_spmm_csr_csc.argtypes = [
             c_i64_p, c_i32_p, ctypes.c_void_p,

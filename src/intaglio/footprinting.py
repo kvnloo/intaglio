@@ -909,7 +909,8 @@ def compute_motif_deviations(
         raise ValueError(f"leaf_motif_affinity has {A.shape[0]} rows, expected {n_leaves} leaves.")
     n_motifs = A.shape[1]
 
-    leaf_counts = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64)
+    inv_fano_m = 1.0 / max(float(getattr(dataset, "count_fano_scale", 1.0)), 1.0)
+    leaf_counts = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64) * inv_fano_m
     pos_c = leaf_counts[leaf_counts > 0]
     mean_c = float(np.mean(pos_c)) if pos_c.size > 0 else 1.0
     excess = np.maximum(0.0, leaf_counts - mean_c)
@@ -932,7 +933,7 @@ def compute_motif_deviations(
     # Zero-copy weighted strata counts N_i2d = X_in @ (wo_full * S_2d_full)!
     nz_idx = np.flatnonzero(nz_w).astype(np.int32)
     S_2d_w = sp.csc_matrix(
-        (wo.astype(np.float32), (nz_idx, cell_2d)),
+        ((wo * inv_fano_m).astype(np.float32), (nz_idx, cell_2d)),
         shape=(n_leaves, n_2d),
         dtype=np.float32,
     )
@@ -1011,7 +1012,7 @@ def compute_motif_deviations(
             r1 = min(n_cells, r0 + chunk_cells)
             Xc = X_in.row_chunk_csr(r0, r1, dtype=np.float32) if is_store else X_csr[r0:r1]
             OM = Xc @ M_w_full
-            O_c = np.asarray(OM.toarray() if sp.issparse(OM) else OM, dtype=np.float64)
+            O_c = np.asarray(OM.toarray() if sp.issparse(OM) else OM, dtype=np.float64) * inv_fano_m
 
             lg_c = np.clip(eta[r0:r1] @ Q_gc.T, -12.0, 12.0)
             lg_c -= lg_c.max(axis=1, keepdims=True)

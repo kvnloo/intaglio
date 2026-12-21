@@ -13,7 +13,7 @@ import scipy.sparse as sp
 from scipy.special import gammainc, gammaincc
 
 from ._native import get_native_lib
-from .fragments import ChromatinDataset
+from .fragments import ChromatinDataset, _estimate_noise_variance_function
 from .store import CompactChromatinStore
 from .tn5_bias import (
     GC_BINS,
@@ -230,6 +230,29 @@ _build_gl4_gc_basis = _build_gc_bin_basis
 _compute_cell_gl4_coeffs = _compute_cell_gc_coeffs
 
 
+def _robust_repeat_cap_from_col_sums(col_s: np.ndarray, n_c: int, disp_slope: float) -> float:
+    n_f = int(col_s.size)
+    if n_c <= 0 or n_f <= 0:
+        return 2.0
+    col_means = col_s / float(n_c)
+    nz_cm = col_means[col_means > 0.0]
+    # Robust bulk mean_per_bin uses trimmed/q90-capped column means so even 2%-5% satellite repeat
+    # contamination (mean=500) cannot inflate the baseline repeat ceiling or wipe out real columns!
+    mu_q90 = float(np.quantile(nz_cm, 0.90)) if nz_cm.size > 0 else 0.0
+    mean_per_bin = float(np.minimum(col_means, max(mu_q90 * 20.0, 1.0)).sum()) / float(n_f)
+    s_pos = max(float(disp_slope), 0.0)
+    if s_pos <= 1e-6:
+        return float(max(2, int(np.ceil(20.0 * mean_per_bin))))
+    # NB2(r=1/a1) tail scales with a1 * mu_q90; immune up to 10% satellite repeat columns!
+    return float(max(2, int(np.ceil(20.0 * mean_per_bin + 45.0 * s_pos * mu_q90))))
+
+
+def _robust_repeat_cap(X_mat: SparseLike, inv_fano: float, disp_slope: float) -> float:
+    n_c = int(X_mat.shape[0])
+    col_s = np.asarray(X_mat.sum(axis=0)).ravel().astype(np.float64) * float(inv_fano)
+    return _robust_repeat_cap_from_col_sums(col_s, n_c, disp_slope)
+
+
 def _build_disjoint_enhancer_view(
     X_leaf: SparseLike,
     leaf_chrom_idx: np.ndarray,
@@ -237,7 +260,10 @@ def _build_disjoint_enhancer_view(
     leaf_width_bp: np.ndarray,
     leaf_gc: np.ndarray,
     merge_sub_enhancer_bins: bool,
-) -> Tuple[SparseLike, np.ndarray, Optional[sp.csc_matrix], float]:
+    count_fano_scale: float = 1.0,
+    count_disp_slope: float = 0.0,
+    is_external_matrix: bool = False,
+) -> Tuple[SparseLike, np.ndarray, Optional[sp.csc_matrix], float, float, float]:
     """Build molecule-preserving disjoint enhancer tiles (merging sub-300 bp leaves to 2x width).
 
     Supports both in-memory CSR matrices and disk-backed CompactChromatinStore without unnecessary copies.
@@ -245,24 +271,31 @@ def _build_disjoint_enhancer_view(
     n_cells, n_leaves = X_leaf.shape
     base_bp = int(np.median(leaf_width_bp)) if n_leaves > 0 else 512
 
+    inv_fano = 1.0 / max(float(count_fano_scale), 1.0)
+    has_fano = inv_fano < 1.0 - 1e-9
+
     if isinstance(X_leaf, CompactChromatinStore):
         # Disk-backed store: keep streaming zero-copy store when already >= 300 bp or unmerged!
-        tot_sum = float(X_leaf.sum())
+        tot_sum = float(X_leaf.sum()) * inv_fano
         if not merge_sub_enhancer_bins or base_bp > 300:
             mean_per_bin = tot_sum / max(float(n_cells * max(n_leaves, 1)), 1.0)
-            cap_val = float(max(2, int(np.ceil(20.0 * mean_per_bin))))
-            if X_leaf.nnz > 0 and float(X_leaf.data.max()) > cap_val:
-                out_dt = np.uint8 if (np.issubdtype(X_leaf.dtype, np.integer) and cap_val <= 255.0) else (
-                    np.uint16 if (np.issubdtype(X_leaf.dtype, np.integer) and cap_val <= 65535.0) else np.float32
+            cap_val = _robust_repeat_cap(X_leaf, inv_fano, count_disp_slope)
+            if has_fano or (X_leaf.nnz > 0 and float(X_leaf.data.max()) * inv_fano > cap_val):
+                out_dt = np.float32 if has_fano else (
+                    np.uint8 if (np.issubdtype(X_leaf.dtype, np.integer) and cap_val <= 255.0) else (
+                        np.uint16 if (np.issubdtype(X_leaf.dtype, np.integer) and cap_val <= 65535.0) else np.float32
+                    )
                 )
                 def _cap_iter():
                     for _, _, Xc in X_leaf.iter_row_chunks(32768, dtype=np.float32):
+                        if has_fano and Xc.nnz > 0:
+                            Xc.data *= np.float32(inv_fano)
                         if Xc.nnz > 0 and float(Xc.data.max()) > cap_val:
                             np.minimum(Xc.data, cap_val, out=Xc.data)
                         yield Xc
                 X_cap = CompactChromatinStore.from_row_chunks(_cap_iter(), shape=X_leaf.shape, dtype=out_dt, store_dir=None, build_csc=True)
-                return X_cap, leaf_gc.astype(np.float32), None, cap_val
-            return X_leaf, leaf_gc.astype(np.float32), None, cap_val
+                return X_cap, leaf_gc.astype(np.float32), None, cap_val, count_fano_scale, count_disp_slope
+            return X_leaf, leaf_gc.astype(np.float32), None, cap_val, count_fano_scale, count_disp_slope
         # Stream chunk-by-chunk through disjoint 2x merge into a fresh compact store (bounded RAM!)
         win_bp = 2 * base_bp
         chr64 = leaf_chrom_idx.astype(np.int64)
@@ -275,14 +308,34 @@ def _build_disjoint_enhancer_view(
             shape=(n_leaves, n_u),
         )
         mean_per_bin = tot_sum / max(float(n_cells * max(n_u, 1)), 1.0)
-        cap_val = float(max(2, int(np.ceil(20.0 * mean_per_bin))))
-        out_dt = np.uint8 if (np.issubdtype(X_leaf.dtype, np.integer) and cap_val <= 255.0) else (
-            np.uint16 if (np.issubdtype(X_leaf.dtype, np.integer) and cap_val <= 65535.0) else np.float32
+        col_s_m0 = np.asarray(M.T @ (np.asarray(X_leaf.sum(axis=0)).ravel().astype(np.float64) * inv_fano)).ravel()
+        cap_val = _robust_repeat_cap_from_col_sums(col_s_m0, n_cells, count_disp_slope)
+        out_dt = np.float32 if has_fano else (
+            np.uint8 if (np.issubdtype(X_leaf.dtype, np.integer) and cap_val <= 255.0) else (
+                np.uint16 if (np.issubdtype(X_leaf.dtype, np.integer) and cap_val <= 65535.0) else np.float32
+            )
         )
-        # Pass 1: count merged column totals without materializing full matrix
+        # Pass 1: re-estimate merged variance function (if overdispersed) and count merged column totals
+        eff_fano_s, eff_slope_s = count_fano_scale, count_disp_slope
+        if (is_external_matrix or has_fano or eff_slope_s > 0.0) and X_leaf.nnz > 0:
+            # Stream raw merged counts into a lightweight temporary store to compute exact merged (a0, a1)
+            def _raw_m_iter():
+                for _, _, Xc in X_leaf.iter_row_chunks(32768, dtype=np.float32):
+                    yield (Xc @ M).tocsr()
+            X_raw_m = CompactChromatinStore.from_row_chunks(_raw_m_iter(), shape=(n_cells, n_u), dtype=np.float32, store_dir=None, build_csc=False)
+            eff_fano_s, eff_slope_s = _estimate_noise_variance_function(X_raw_m)
+            inv_fano = 1.0 / max(eff_fano_s, 1.0)
+            has_fano = inv_fano < 1.0 - 1e-9
+            tot_sum = float(X_leaf.sum()) * inv_fano
+            mean_per_bin = tot_sum / max(float(n_cells * max(n_u, 1)), 1.0)
+            col_s_m1 = np.asarray(X_raw_m.sum(axis=0)).ravel().astype(np.float64) * inv_fano
+            cap_val = _robust_repeat_cap_from_col_sums(col_s_m1, n_cells, eff_slope_s)
+            out_dt = np.float32 if has_fano else out_dt
         ct = np.zeros(n_u, dtype=np.float64)
         for _, _, Xc in X_leaf.iter_row_chunks(32768, dtype=np.float32):
             Xm = (Xc @ M).tocsr()
+            if has_fano and Xm.nnz > 0:
+                Xm.data *= np.float32(inv_fano)
             if Xm.nnz > 0 and float(Xm.data.max()) > cap_val:
                 np.minimum(Xm.data, cap_val, out=Xm.data)
             ct += np.asarray(Xm.sum(axis=0)).ravel()
@@ -294,6 +347,8 @@ def _build_disjoint_enhancer_view(
         def _merge_iter():
             for _, _, Xc in X_leaf.iter_row_chunks(32768, dtype=np.float32):
                 Xm = (Xc @ M_k_csr).tocsr()
+                if has_fano and Xm.nnz > 0:
+                    Xm.data *= np.float32(inv_fano)
                 if Xm.nnz > 0 and float(Xm.data.max()) > cap_val:
                     np.minimum(Xm.data, cap_val, out=Xm.data)
                 yield Xm
@@ -307,17 +362,21 @@ def _build_disjoint_enhancer_view(
             np.asarray((lc * leaf_gc.astype(np.float64)) @ M_k).ravel() / np.maximum(w_sum, 1e-12),
             np.asarray(leaf_gc.astype(np.float64) @ M_k).ravel() / cnt_l,
         ).astype(np.float32)
-        return Xa_store, g_k, M_k, cap_val
+        return Xa_store, g_k, M_k, cap_val, eff_fano_s, eff_slope_s
 
-    X_in = X_leaf if (sp.isspmatrix_csr(X_leaf) and X_leaf.dtype == np.float32) else X_leaf.tocsr().astype(np.float32)
+    X_raw = X_leaf if (sp.isspmatrix_csr(X_leaf) and X_leaf.dtype == np.float32) else X_leaf.tocsr().astype(np.float32)
 
     if not merge_sub_enhancer_bins or base_bp > 300:
+        X_in = X_raw
+        if has_fano and X_in.nnz > 0:
+            X_in = X_in.copy()
+            X_in.data *= np.float32(inv_fano)
         mean_per_bin = float(X_in.sum()) / max(float(n_cells * max(n_leaves, 1)), 1.0)
-        cap_val = float(max(2, int(np.ceil(20.0 * mean_per_bin))))
+        cap_val = _robust_repeat_cap(X_leaf, inv_fano, count_disp_slope)
         if X_in.nnz > 0 and float(X_in.data.max()) > cap_val:
             X_in = X_in.copy()
             np.minimum(X_in.data, cap_val, out=X_in.data)
-        return X_in, leaf_gc.astype(np.float32), None, cap_val
+        return X_in, leaf_gc.astype(np.float32), None, cap_val, count_fano_scale, count_disp_slope
 
     win_bp = 2 * base_bp
     chr64 = leaf_chrom_idx.astype(np.int64)
@@ -330,9 +389,17 @@ def _build_disjoint_enhancer_view(
         (np.ones(n_leaves, dtype=np.float32), (np.arange(n_leaves, dtype=np.int32), inv.astype(np.int32))),
         shape=(n_leaves, n_u),
     )
-    Xa = (X_in @ M).tocsr()
+    Xa = (X_raw @ M).tocsr()
+    # Re-estimate variance function on merged 2x tiles (boundary-split cuts re-pair inside merged tiles!)
+    eff_fano, eff_slope = count_fano_scale, count_disp_slope
+    if (is_external_matrix or has_fano or eff_slope > 0.0) and Xa.nnz > 0:
+        fano_m, slope_m = _estimate_noise_variance_function(Xa)
+        eff_fano, eff_slope = fano_m, slope_m
+        if eff_fano > 1.0 + 1e-9:
+            Xa.data *= np.float32(1.0 / eff_fano)
+    X_in = X_raw
     mean_per_bin = float(Xa.sum()) / max(float(n_cells * max(n_u, 1)), 1.0)
-    cap_val = float(max(2, int(np.ceil(20.0 * mean_per_bin))))
+    cap_val = _robust_repeat_cap(Xa, 1.0, eff_slope)
     if Xa.nnz > 0 and float(Xa.data.max()) > cap_val:
         np.minimum(Xa.data, cap_val, out=Xa.data)
     ct = np.asarray(Xa.sum(axis=0)).ravel()
@@ -352,7 +419,7 @@ def _build_disjoint_enhancer_view(
         np.asarray((lc * leaf_gc.astype(np.float64)) @ M_k).ravel() / np.maximum(w_sum, 1e-12),
         np.asarray(leaf_gc.astype(np.float64) @ M_k).ravel() / cnt_l,
     ).astype(np.float32)
-    return Xa, g_k, M_k, cap_val
+    return Xa, g_k, M_k, cap_val, eff_fano, eff_slope
 
 
 class _CpuMatvecCache:
@@ -386,6 +453,451 @@ class _CpuMatvecCache:
             self.csc_indices = np.ascontiguousarray(X_csc.indices, dtype=np.int32)
             self.csc_data_f32 = np.ascontiguousarray(X_csc.data, dtype=np.float32)
             self.csc_data_u8 = None
+
+
+
+def _compute_cell_content_hashes(X_csr: SparseLike) -> np.ndarray:
+    """Compute deterministic 64-bit content hashes per cell from its sparse (indices, data).
+
+    Invariant to cell row permutation and CompactChromatinStore chunk boundaries.
+    """
+    n_cells = int(X_csr.shape[0])
+    out = np.zeros(n_cells, dtype=np.uint64)
+    mask64 = np.uint64(0xFFFFFFFFFFFFFFFF)
+    mult1 = np.uint64(0x9E3779B97F4A7C15)
+    mult2 = np.uint64(0xBF58476D1CE4E5B9)
+    mult3 = np.uint64(0x94D049BB133111EB)
+
+    def _hash_chunk(Xc: sp.csr_matrix, dst: np.ndarray) -> None:
+        m_c = int(Xc.shape[0])
+        if m_c == 0:
+            return
+        ip = Xc.indptr
+        lens = np.diff(ip)
+        nz_r = np.flatnonzero(lens > 0)
+        if nz_r.size == 0:
+            return
+        ix = Xc.indices.astype(np.uint64)
+        dv = np.rint(Xc.data.astype(np.float64) * 1024.0).astype(np.int64).view(np.uint64)
+        eh = ((ix * mult1) ^ (dv * mult2)) & mask64
+        eh = ((eh ^ (eh >> np.uint64(30))) * mult3) & mask64
+        h_nz = np.add.reduceat(eh, ip[nz_r])
+        h_nz = (h_nz ^ (lens[nz_r].astype(np.uint64) * mult1)) & mask64
+        h_nz = ((h_nz ^ (h_nz >> np.uint64(30))) * mult2) & mask64
+        h_nz = ((h_nz ^ (h_nz >> np.uint64(27))) * mult3) & mask64
+        dst[nz_r] = h_nz ^ (h_nz >> np.uint64(31))
+
+    if isinstance(X_csr, CompactChromatinStore):
+        for r0, r1, Xc in X_csr.iter_row_chunks(32768, dtype=np.float32):
+            _hash_chunk(Xc, out[r0:r1])
+    else:
+        _hash_chunk(X_csr, out)
+    return out
+
+
+def _pair_t1_cov_cpp_or_py(
+    X_csr: SparseLike,
+    inv_d: np.ndarray,
+    pj_s: np.ndarray,
+    pk_s: np.ndarray,
+) -> np.ndarray:
+    """Compute exact t1[b] = sum_i inv_d[i] * X_i,pj_s[b] * X_i,pk_s[b] in O(nnz) via C++20 or Python fallback.
+    Expects (pj_s, pk_s) already lexicographically sorted with pj_s < pk_s.
+    """
+    n_cells, n_feat = X_csr.shape
+    n_p = int(pj_s.size)
+    if n_p == 0:
+        return np.zeros(0, dtype=np.float64)
+    p_ip = np.zeros(n_feat + 1, dtype=np.int64)
+    np.add.at(p_ip[1:], pj_s, 1)
+    np.cumsum(p_ip, out=p_ip)
+    pk_c = np.ascontiguousarray(pk_s, dtype=np.int32)
+    t1 = np.zeros(n_p, dtype=np.float64)
+    lib = get_native_lib()
+    is_store = isinstance(X_csr, CompactChromatinStore)
+    if lib is not None and hasattr(lib, "intaglio_local_band_cov"):
+        if is_store:
+            for r0, r1, Xc in X_csr.iter_row_chunks(32768, dtype=np.float32):
+                if Xc.nnz == 0:
+                    continue
+                if not Xc.has_sorted_indices:
+                    Xc.sort_indices()
+                lib.intaglio_local_band_cov(
+                    np.ascontiguousarray(Xc.indptr, dtype=np.int64).ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    np.ascontiguousarray(Xc.indices, dtype=np.int32).ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    np.ascontiguousarray(Xc.data, dtype=np.float32).ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    np.ascontiguousarray(inv_d[r0:r1], dtype=np.float64).ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_int32(r1 - r0), ctypes.c_int32(n_feat),
+                    p_ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    pk_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_int64(n_p),
+                    t1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+        else:
+            if not X_csr.has_sorted_indices:
+                X_csr.sort_indices()
+            lib.intaglio_local_band_cov(
+                np.ascontiguousarray(X_csr.indptr, dtype=np.int64).ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                np.ascontiguousarray(X_csr.indices, dtype=np.int32).ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                np.ascontiguousarray(X_csr.data, dtype=np.float32).ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                inv_d.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int32(n_cells), ctypes.c_int32(n_feat),
+                p_ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                pk_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int64(n_p),
+                t1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+    else:
+        chunk_iter = (
+            X_csr.iter_row_chunks(8192, dtype=np.float32)
+            if is_store
+            else ((s0, min(n_cells, s0 + 8192), X_csr[s0 : min(n_cells, s0 + 8192)]) for s0 in range(0, n_cells, 8192))
+        )
+        for r0, r1, Xc in chunk_iter:
+            if Xc.nnz == 0:
+                continue
+            sw = np.sqrt(inv_d[r0:r1])
+            rr = np.repeat(np.arange(r1 - r0, dtype=np.int32), np.diff(Xc.indptr))
+            Xw = sp.csr_matrix((Xc.data.astype(np.float64) * sw[rr], Xc.indices, Xc.indptr), shape=Xc.shape).tocsc()
+            t1 += np.asarray(Xw[:, pj_s].multiply(Xw[:, pk_s]).sum(axis=0)).ravel()
+    return t1
+
+
+def _compositional_pos_spike(
+    wf: np.ndarray,
+    pi_vec: np.ndarray,
+    var_res: np.ndarray,
+) -> Tuple[float, Optional[np.ndarray]]:
+    """Exact rank-1 positive eigencomponent of compositional heteroskedasticity bias E_comp.
+
+    For independent features with heterogeneous Fano phi_j = var_j / pi_j, cell-total centering
+    r_ij = X_ij - n_i * pi_j creates exact rank-2 off-diagonal bias
+      E_comp = -(w*pi)(w*v)^T - (w*v)(w*pi)^T + (sum v)(w*pi)(w*pi)^T.
+    Its unique positive eigenvalue lam_pos >= 0 is identically 0 when Fano is constant (Poisson,
+    fragments, uniform paired), and exactly removes the spurious rank-1 compositional spike on
+    heterogeneous-Fano matrices (e.g. NB2 r=0.25..0.5 at large N) in O(P) time with zero free knobs.
+    """
+    a = wf.astype(np.float64) * pi_vec.astype(np.float64)
+    b = wf.astype(np.float64) * var_res.astype(np.float64)
+    c = float(var_res.sum())
+    na = float(np.linalg.norm(a))
+    if na < 1e-30:
+        return 0.0, None
+    q1 = a / na
+    alpha = float(q1 @ b)
+    b_perp = b - alpha * q1
+    nb = float(np.linalg.norm(b_perp))
+    if nb < 1e-30:
+        return 0.0, None
+    q2 = b_perp / nb
+    m11 = c * na * na - 2.0 * na * alpha
+    m12 = -na * nb
+    lam_pos = 0.5 * (m11 + float(np.sqrt(m11 * m11 + 4.0 * m12 * m12)))
+    if lam_pos <= 1e-18:
+        return 0.0, None
+    vn = float(np.hypot(lam_pos, m12))
+    u_pos = ((lam_pos / vn) * q1 + (m12 / vn) * q2).astype(np.float32)
+    return float(lam_pos), u_pos
+
+
+def _build_hollow_and_br_state(
+    X_csr: SparseLike,
+    wf: np.ndarray,
+    B_gc: np.ndarray,
+    alpha_gc: np.ndarray,
+    omega: np.ndarray,
+    feat_chrom: np.ndarray,
+    feat_start: np.ndarray,
+    feat_width: np.ndarray,
+    bio_cov_factors: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    allow_local_straddling: bool = True,
+    band_bp: int = 1000,
+    repeat_cap: float = float("inf"),
+) -> Tuple[sp.csr_matrix, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute exact zero-diagonal + optional same-chrom <=1kb straddling correction E_tot for mode=0,
+    and variance-matched per-feature scaling c_scale = sqrt(var_res / s_x2) for the unified Block-Rademacher
+    hollow Wishart null (one rule for all count regimes: Poisson, binary, paired insertions, NB2, overdispersed).
+
+    Returns (E_tot, c_scale, var_res, inv_d).
+    """
+    n_cells, n_feat = X_csr.shape
+    ni = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
+    wi = omega.astype(np.float64)
+    ok = (ni >= 2.0) & (wi > 0.0)
+    inv_d = np.ascontiguousarray(np.where(ok, wi / np.maximum(ni * (ni - 1.0), 1.0), 0.0), dtype=np.float64)
+
+    B64 = B_gc.astype(np.float64)
+    a64 = alpha_gc.astype(np.float64)
+    cap_thresh = float(repeat_cap) - 1e-4 if np.isfinite(repeat_cap) and repeat_cap > 0.0 else float("inf")
+    is_store = isinstance(X_csr, CompactChromatinStore)
+    if is_store:
+        s_x2 = np.zeros(n_feat, dtype=np.float64)
+        col_w = np.zeros(n_feat, dtype=np.float64)
+        col_w_clip = np.zeros(n_feat, dtype=np.float64)
+        AX = np.zeros((B64.shape[1], n_feat), dtype=np.float64)
+        W_ax = (inv_d * ni)[:, None] * a64
+        for r0, r1, Xc in X_csr.iter_row_chunks(32768, dtype=np.float32):
+            if Xc.nnz == 0:
+                continue
+            X2c = Xc.copy()
+            X2c.data = X2c.data.astype(np.float64) ** 2
+            s_x2 += np.asarray(inv_d[r0:r1] @ X2c).ravel()
+            col_w += np.asarray(inv_d[r0:r1] @ Xc).ravel()
+            if np.isfinite(cap_thresh) and float(Xc.data.max()) >= cap_thresh:
+                m_cl = Xc.data >= cap_thresh
+                Xcl = sp.csr_matrix((np.where(m_cl, Xc.data, 0.0).astype(np.float32), Xc.indices, Xc.indptr), shape=Xc.shape)
+                col_w_clip += np.asarray(inv_d[r0:r1] @ Xcl).ravel()
+            AX += W_ax[r0:r1].T @ Xc
+    else:
+        X2 = X_csr.copy()
+        X2.data = X2.data.astype(np.float64) ** 2
+        s_x2 = np.asarray(inv_d @ X2).ravel()
+        col_w = np.asarray(inv_d @ X_csr).ravel()
+        col_w_clip = np.zeros(n_feat, dtype=np.float64)
+        if np.isfinite(cap_thresh) and X_csr.nnz > 0 and float(X_csr.data.max()) >= cap_thresh:
+            m_cl = X_csr.data >= cap_thresh
+            Xcl = sp.csr_matrix((np.where(m_cl, X_csr.data, 0.0).astype(np.float32), X_csr.indices, X_csr.indptr), shape=X_csr.shape)
+            col_w_clip = np.asarray(inv_d @ Xcl).ravel()
+        AX = (((inv_d * ni)[:, None] * a64).T) @ X_csr
+    s_xmu = np.sum(B64 * AX.T, axis=1)
+    M_ab = (a64.T * (inv_d * ni * ni)[None, :]) @ a64
+    s_mu2 = np.sum((B64 @ M_ab) * B64, axis=1)
+    var_tot = np.maximum(s_x2 - 2.0 * s_xmu + s_mu2, 0.0)
+
+    if bio_cov_factors is not None:
+        L1_b, M_bio_b = bio_cov_factors
+        bio_var_raw = np.maximum(np.sum((L1_b @ M_bio_b) * L1_b, axis=1), 0.0)
+        var_res = np.maximum(var_tot - bio_var_raw, 0.0)
+    else:
+        bio_var_raw = None
+        var_res = var_tot
+
+    wf64 = wf.astype(np.float64)
+    # mode=0 subtracts col_w on diagonal; E_tot subtracts the remaining (var_res - col_w) -> exact noise diag == 0!
+    h_jj = (wf64 ** 2) * (var_tot - col_w)
+    D_corr = sp.diags(h_jj.astype(np.float32), format="csr")
+    # Restore exact Poisson baseline variance strictly for entries clipped at repeat_cap
+    # (identically 0 on unclipped matrices -> zero Jensen bias; prevents null-edge collapse on clipped repeats!)
+    var_null = np.maximum(var_res, col_w_clip)
+    c_scale = np.ascontiguousarray(
+        np.sqrt(np.where(s_x2 > 1e-30, var_null / np.maximum(s_x2, 1e-30), 0.0)),
+        dtype=np.float64,
+    )
+
+    if (not allow_local_straddling) or n_feat < 4 or n_cells < 2:
+        return D_corr, c_scale, var_null, inv_d, var_res
+
+    fc = np.asarray(feat_chrom, dtype=np.int32)
+    fs = np.asarray(feat_start, dtype=np.int64)
+    fe = fs + np.asarray(feat_width, dtype=np.int64)
+    local_lags = []
+    lag = 1
+    while lag < n_feat:
+        m = (fc[:-lag] == fc[lag:]) & ((fs[lag:] - fe[:-lag]) < int(band_bp))
+        idx = np.flatnonzero(m)
+        if idx.size == 0:
+            break
+        local_lags.append((lag, idx.astype(np.int32), (idx + lag).astype(np.int32)))
+        lag += 1
+    if not local_lags:
+        return D_corr, c_scale, var_null, inv_d, var_res
+
+    far_j_l, far_k_l = [], []
+    far_lo, far_hi = 2 * int(band_bp), 10 * int(band_bp)
+    lag_f = max(2, local_lags[-1][0] + 1)
+    while lag_f < n_feat and len(far_j_l) < 4:
+        gaps = fs[lag_f:] - fe[:-lag_f]
+        m_f = (fc[:-lag_f] == fc[lag_f:]) & (gaps >= far_lo) & (gaps <= far_hi)
+        idx_f = np.flatnonzero(m_f)
+        if idx_f.size > 0:
+            if idx_f.size > 4096:
+                idx_f = idx_f[:: max(1, idx_f.size // 4096)]
+            far_j_l.append(idx_f.astype(np.int32))
+            far_k_l.append((idx_f + lag_f).astype(np.int32))
+        elif np.any((fc[:-lag_f] == fc[lag_f:]) & (gaps < far_lo)):
+            pass
+        else:
+            break
+        lag_f += 1
+
+    def _pair_raw_cov(pj_a: np.ndarray, pk_a: np.ndarray) -> np.ndarray:
+        ord_p = np.lexsort((pk_a, pj_a))
+        pj_s = pj_a[ord_p]
+        pk_s = pk_a[ord_p]
+        t1 = _pair_t1_cov_cpp_or_py(X_csr, inv_d, pj_s, pk_s)
+        t23 = -np.einsum("pb,bp->p", B64[pj_s], AX[:, pk_s]) - np.einsum("pb,bp->p", B64[pk_s], AX[:, pj_s])
+        t4 = np.einsum("pa,pa->p", B64[pj_s] @ M_ab, B64[pk_s])
+        cov_s = t1 + t23 + t4
+        out = np.empty_like(cov_s)
+        out[ord_p] = cov_s
+        return out
+
+    r_far = 0.0
+    if far_j_l:
+        fj = np.concatenate(far_j_l)
+        fk = np.concatenate(far_k_l)
+        c_far = _pair_raw_cov(fj, fk)
+
+        d_far = np.sqrt(np.maximum(col_w[fj] * col_w[fk], 0.0))
+        den_f = float(d_far.sum())
+        if den_f > 1e-18:
+            r_far = max(0.0, float(c_far.sum()) / den_f)
+
+    all_pj = np.concatenate([x[1] for x in local_lags])
+    all_pk = np.concatenate([x[2] for x in local_lags])
+    all_c = _pair_raw_cov(all_pj, all_pk)
+
+    all_d = np.sqrt(np.maximum(col_w[all_pj] * col_w[all_pk], 0.0))
+    all_gap = np.maximum(fs[all_pk] - fe[all_pj], 0)
+    gap_bin = np.where(all_gap == 0, 0, 1 + (all_gap - 1) // 100)
+
+    out_j, out_k, out_v = [], [], []
+    diag_var = np.maximum(var_tot, 1e-30)
+    for gb in np.unique(gap_bin):
+        mb = gap_bin == gb
+        den_b = float(all_d[mb].sum())
+        if den_b <= 1e-18:
+            continue
+        c_b = all_c[mb]
+        r_loc = float(c_b.sum()) / den_b
+        rho_b = r_loc - r_far
+        se_b = float(np.sqrt(np.sum((c_b - r_loc * all_d[mb]) ** 2))) / den_b if c_b.size >= 4 else 0.0
+        if rho_b > max(1e-6, 3.0 * se_b):
+            pj_b = all_pj[mb]
+            pk_b = all_pk[mb]
+            d_b = all_d[mb]
+            e_raw = np.clip(c_b - r_far * d_b, 0.0, np.sqrt(diag_var[pj_b] * diag_var[pk_b]))
+            out_j.append(pj_b)
+            out_k.append(pk_b)
+            out_v.append(wf64[pj_b] * wf64[pk_b] * e_raw)
+
+    if not out_j:
+        return D_corr, c_scale, var_null, inv_d, var_res
+
+    pj = np.concatenate(out_j)
+    pk = np.concatenate(out_k)
+    ev = np.concatenate(out_v)
+    r_all = np.concatenate([pj, pk])
+    c_all = np.concatenate([pk, pj])
+    E_off = sp.csr_matrix((np.concatenate([ev, ev]).astype(np.float32), (r_all, c_all)), shape=(n_feat, n_feat))
+    return (E_off + D_corr).tocsr(), c_scale, var_null, inv_d, var_res
+
+
+def _build_within_block_matrix(
+    X_csr: SparseLike,
+    wf: np.ndarray,
+    inv_d: np.ndarray,
+    c_scale: np.ndarray,
+    var_res: np.ndarray,
+    blk_idx: np.ndarray,
+) -> sp.csr_matrix:
+    """Build exact within-block symmetric matrix E_blk subtracted from the Block-Rademacher hollow Wishart null."""
+    n_feat = int(X_csr.shape[1])
+    w64 = wf.astype(np.float64)
+    D_blk = sp.diags(((w64 ** 2) * var_res).astype(np.float32), format="csr")
+    p_j, p_k = [], []
+    lag = 1
+    while lag < n_feat:
+        ix = np.flatnonzero(blk_idx[:-lag] == blk_idx[lag:])
+        if ix.size == 0:
+            break
+        p_j.append(ix.astype(np.int32))
+        p_k.append((ix + lag).astype(np.int32))
+        lag += 1
+    if not p_j:
+        return D_blk
+    pj = np.concatenate(p_j)
+    pk = np.concatenate(p_k)
+    ord_p = np.lexsort((pk, pj))
+    pj_s = pj[ord_p]
+    pk_s = pk[ord_p]
+    t1 = _pair_t1_cov_cpp_or_py(X_csr, inv_d, pj_s, pk_s)
+    v_jk = (t1 * c_scale[pj_s] * c_scale[pk_s] * w64[pj_s] * w64[pk_s]).astype(np.float32)
+    r_all = np.concatenate([pj_s, pk_s])
+    c_all = np.concatenate([pk_s, pj_s])
+    E_off = sp.csr_matrix((np.concatenate([v_jk, v_jk]), (r_all, c_all)), shape=(n_feat, n_feat))
+    return (E_off + D_blk).tocsr()
+
+
+def _sparse_br_matvec_cpu(
+    X_csr: SparseLike,
+    wf: np.ndarray,
+    V: np.ndarray,
+    cell_hash: np.ndarray,
+    inv_d: np.ndarray,
+    blk_idx: np.ndarray,
+    c_scale: np.ndarray,
+    E_blk: sp.csr_matrix,
+    seed: int,
+) -> np.ndarray:
+    """Exact O(nnz) content-hashed Block-Rademacher hollow Wishart matvec (C++20 OpenMP + bit-exact Python fallback)."""
+    n_cells, n_feat = X_csr.shape
+    v_1d = np.ascontiguousarray(V[:, 0] if V.ndim == 2 else V, dtype=np.float64)
+    w64 = wf.astype(np.float64)
+    phi_c = np.ascontiguousarray(c_scale * w64 * v_1d, dtype=np.float64)
+    blk_i32 = np.ascontiguousarray(blk_idx, dtype=np.int32)
+    out_leaf = np.zeros(n_feat, dtype=np.float64)
+
+    lib = get_native_lib()
+    is_store = isinstance(X_csr, CompactChromatinStore)
+    if lib is not None and hasattr(lib, "intaglio_sparse_br_spmm"):
+        if is_store:
+            for r0, r1, Xc in X_csr.iter_row_chunks(32768, dtype=np.float32):
+                if Xc.nnz == 0:
+                    continue
+                lib.intaglio_sparse_br_spmm(
+                    np.ascontiguousarray(Xc.indptr, dtype=np.int64).ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    np.ascontiguousarray(Xc.indices, dtype=np.int32).ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    np.ascontiguousarray(Xc.data, dtype=np.float32).ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    np.ascontiguousarray(cell_hash[r0:r1], dtype=np.uint64).ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                    np.ascontiguousarray(inv_d[r0:r1], dtype=np.float64).ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    blk_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    phi_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    c_scale.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_int32(r1 - r0), ctypes.c_int32(n_feat),
+                    ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+                    out_leaf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+        else:
+            lib.intaglio_sparse_br_spmm(
+                np.ascontiguousarray(X_csr.indptr, dtype=np.int64).ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                np.ascontiguousarray(X_csr.indices, dtype=np.int32).ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                np.ascontiguousarray(X_csr.data, dtype=np.float32).ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                cell_hash.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                inv_d.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                blk_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                phi_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                c_scale.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int32(n_cells), ctypes.c_int32(n_feat),
+                ctypes.c_uint64(int(seed) & 0xFFFFFFFFFFFFFFFF),
+                out_leaf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+    else:
+        # Exact bit-identical pure-Python chunked fallback
+        seed_mix = np.uint64(((int(seed) * 0x9E3779B97F4A7C15) ^ 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF)
+        m2 = np.uint64(0xBF58476D1CE4E5B9)
+        m3 = np.uint64(0x94D049BB133111EB)
+        chunk_iter = (
+            X_csr.iter_row_chunks(16384, dtype=np.float32)
+            if is_store
+            else ((s0, min(n_cells, s0 + 16384), X_csr[s0 : min(n_cells, s0 + 16384)]) for s0 in range(0, n_cells, 16384))
+        )
+        for r0, r1, Xc in chunk_iter:
+            if Xc.nnz == 0:
+                continue
+            rr = np.repeat(np.arange(r1 - r0, dtype=np.int32), np.diff(Xc.indptr))
+            z = cell_hash[r0:r1][rr] ^ (blk_i32[Xc.indices].astype(np.uint32).astype(np.uint64) * m2) ^ seed_mix
+            z = (z ^ (z >> np.uint64(30))) * m2
+            z = (z ^ (z >> np.uint64(27))) * m3
+            z = z ^ (z >> np.uint64(31))
+            sg = np.where((z & np.uint64(1)) == np.uint64(1), -1.0, 1.0)
+            Xs = sp.csr_matrix((Xc.data.astype(np.float64) * sg, Xc.indices, Xc.indptr), shape=Xc.shape)
+            u = Xs @ phi_c
+            out_leaf += c_scale * (Xs.T @ (inv_d[r0:r1] * u))
+
+    y = (w64 * out_leaf).astype(np.float32)
+    y = y - (E_blk @ v_1d.astype(np.float32))
+    return y[:, None] if V.ndim == 2 else y
 
 
 def _hollow_matvec_cpu_direct(
@@ -474,7 +986,7 @@ def _hollow_matvec_cpu_direct(
                 m0c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 omc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 ctypes.c_int32(mode),
-                ctypes.c_uint64(seed + 131 * c_i),
+                ctypes.c_uint64(seed),
                 W_tmp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 wm_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             )
@@ -503,6 +1015,8 @@ def _hollow_matvec_cpu_direct(
             col_w = np.asarray(Xc.T @ inv_d).ravel()
             W_leaf -= col_w[:, None] * Phi
             W_leaf += Xc.T @ (inv_d[:, None] * m0)
+            Vq = (Xc @ Phi).astype(np.float64) - ni[:, None] * m0
+            Vq[~ok] = 0.0
             if mode == 0:
                 W_mu0[s0:s1] = wi[:, None] * A
                 W_leaf += Xc.T @ ((inv_d * ni)[:, None] * A)
@@ -514,7 +1028,7 @@ def _hollow_matvec_cpu_direct(
                 s_bar = np.asarray(Sc.sum(axis=1)).ravel().astype(np.float64)
                 B = ((Sc @ Phi).astype(np.float64) - s_bar[:, None] * m0) / np.maximum(ni[:, None], 1.0)
                 B[~ok] = 0.0
-                W_mu0[s0:s1] = (inv_d * ni)[:, None] * (s_bar[:, None] * B - A)
+                W_mu0[s0:s1] = inv_d[:, None] * ((ni * s_bar)[:, None] * B - Vq)
                 W_leaf += Sc.T @ ((inv_d * ni)[:, None] * B)
         W_leaf = W_leaf.astype(np.float32)
         W_mu0 = W_mu0.astype(np.float32)
@@ -783,125 +1297,198 @@ def _solve_hollow_spectrum(
     use_cuda: bool = False,
     cuda_cache: Optional[_CudaDirectCache] = None,
     cpu_cache: Optional[_CpuMatvecCache] = None,
+    local_band: Optional[sp.csr_matrix] = None,
+    br_state: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None,
 ) -> Tuple[float, np.ndarray, np.ndarray]:
-    """Converged Rademacher-Hollow mirror-null edge & self-stopping eigensolve with tw_rel-tied tolerances.
+    """Unified O(nnz) Block-Rademacher hollow Wishart null edge & self-stopping eigensolve.
 
-    Ties Lanczos and subspace convergence tolerances directly to the Johnstone (2001) hollow Tracy-Widom
-    relative edge width `tw_rel(N, P)` scaling tolerances smoothly with (N, P) down to float32-safe lower floors,
-    and allows uncapped self-stopping rank selection when `max_rank=None`.
+    Uses ONE single distribution-free null rule across every count regime (Poisson, binary 0/1,
+    paired Tn5 insertions, NB2, and overdispersed count matrices), preserving within-block
+    adjacent-tile straddling correlations and exact positive-definite Wishart curvature while
+    destroying long-range cell-type co-accessibility.
     """
     n_cells, n_feat = X_csr.shape
-    om64 = np.asarray(omega, dtype=np.float64)
-    om_s = float(om64.sum())
-    om_n = om64 / max(om_s, 1e-12)
-    n_eff = 1.0 / max(float(np.sum(om_n * om_n)), 1e-12)
-    _nf = max(float(n_eff), 2.0)
-    _pf = max(float(n_feat), 2.0)
-    _sqn, _sqp = float(np.sqrt(_nf)), float(np.sqrt(_pf))
-    _tw_rel = ((_sqn + _sqp) * ((1.0 / _sqn + 1.0 / _sqp) ** (1.0 / 3.0))) / (2.0 * _sqn * _sqp + _pf)
-    tw_factor = 1.0 + 3.5 * _tw_rel
+    om_w = omega.astype(np.float64)
+    om_s = max(float(om_w.sum()), 1e-30)
+    n_eff = max(2.0, (om_s * om_s) / max(float(np.sum(om_w * om_w)), 1e-30))
+    # Exact Johnstone (2001) relative Tracy-Widom edge scale sigma_{N_eff,P} / lambda_+^{hollow}
+    # using effective sample size n_eff and the TW1 upper-tail multiplier 3.5 (two-sample factor sqrt(2)):
+    sn = float(np.sqrt(n_eff))
+    sp_f = float(np.sqrt(float(max(n_feat, 2))))
+    tw_sigma = (sn + sp_f) * ((1.0 / sn + 1.0 / sp_f) ** (1.0 / 3.0))
+    tw_edge = max(2.0 * sn * sp_f + float(max(n_feat, 2)), 1.0)
+    tw_rel = float(tw_sigma / tw_edge)
+    tw_factor = 1.0 + float(np.sqrt(2.0)) * 3.5 * tw_rel
+    tol_lanczos = max(2e-4, min(2e-3, 0.25 * tw_rel))
+    tol_subspace = max(2e-4, min(2e-3, 0.50 * tw_rel))
 
-    # Tie eigensolver tolerances to tw_rel(N, P) with float32-safe lower floors
-    tol_lanczos = float(np.clip(0.5 * _tw_rel, 5e-5, 3e-4))
-    tol_sub = float(np.clip(0.75 * _tw_rel, 1e-4, 1e-3))
-    rank_cap = min(n_feat, n_cells - 1) if max_rank is None else min(int(max_rank), n_feat, max(n_cells - 1, 1))
+    # Build the unified random-phase genomic Block-Rademacher hollow Wishart null edge (phase-shifted by blk_w / n_draws)
+    assert br_state is not None, "br_state required for unified Block-Rademacher null"
+    if len(br_state) == 8:
+        cell_hash, inv_d, c_scale, var_null_br, var_res, feat_chrom, feat_start, feat_width = br_state
+    else:
+        cell_hash, inv_d, c_scale, var_null_br, feat_chrom, feat_start, feat_width = br_state
+        var_res = var_null_br
+    a_mean = (om_w @ alpha_gc.astype(np.float64)) / om_s
+    pi_eff = np.maximum(B_gc.astype(np.float64) @ a_mean, 0.0)
+    pi_s = float(pi_eff.sum())
+    if pi_s > 1e-12:
+        pi_eff /= pi_s
+    comp_lam, comp_u = _compositional_pos_spike(wf, pi_eff, var_res)
+    blk_w = max(4000, 4 * int(np.median(feat_width))) if feat_width.size > 0 else 4000
+    f_chr64 = np.asarray(feat_chrom, dtype=np.int64)
+    f_st64 = np.asarray(feat_start, dtype=np.int64)
+    chr_stride = int(max(1, (int(f_st64.max()) + blk_w * 2) // blk_w + 1)) if f_st64.size > 0 else 1
+
+    edges = []
+    n_draws = max(2, int(n_null_draws))
+    for draw in range(n_draws):
+        phase = int((blk_w * draw) // n_draws)
+        blk_raw = f_chr64 * chr_stride + ((f_st64 + phase) // blk_w)
+        _, blk_idx = np.unique(blk_raw, return_inverse=True)
+        E_blk = _build_within_block_matrix(X_csr, wf, inv_d, c_scale, var_null_br, blk_idx)
+        rs = seed + 17 + 99991 * draw
+        e_d, _ = _lanczos_spectral_bounds_cpu(
+            lambda V, _bi=blk_idx, _eb=E_blk, _rs=rs: _sparse_br_matvec_cpu(
+                X_csr, wf, V, cell_hash, inv_d, _bi, c_scale, _eb, _rs
+            ),
+            n_feat, max_steps=40, tol=tol_lanczos, seed=seed + 7919 + 104729 * draw,
+        )
+        edges.append(e_d)
+    tau = float(max(edges)) * tw_factor
 
     if use_cuda:
         import torch
         cache = cuda_cache if cuda_cache is not None else _CudaDirectCache(X_csr, wf, B_gc, alpha_gc)
         dev = cache.dev
         om_t = torch.from_numpy(np.ascontiguousarray(omega, dtype=np.float32)).to(dev)
-
-        edges = []
-        for draw in range(n_null_draws):
-            rs = seed + 17 + 99991 * draw
-            e_d, _ = _lanczos_spectral_bounds_gpu(
-                lambda V_t, _rs=rs: _hollow_matvec_cuda_tensor(cache, V_t, om_t, mode=1, seed=_rs),
-                n_feat, dev, max_steps=50, tol=tol_lanczos, seed=seed + 7919 + 104729 * draw,
+        eb_t = None
+        if local_band is not None and local_band.nnz > 0:
+            eb_t = torch.sparse_csr_tensor(
+                torch.from_numpy(local_band.indptr.astype(np.int64)).to(dev),
+                torch.from_numpy(local_band.indices.astype(np.int64)).to(dev),
+                torch.from_numpy(local_band.data.astype(np.float32)).to(dev),
+                size=local_band.shape, device=dev,
             )
-            edges.append(e_d)
-        tau = float(max(edges)) * tw_factor
+        comp_u_t = torch.from_numpy(np.ascontiguousarray(comp_u, dtype=np.float32)).to(dev) if comp_u is not None else None
+        comp_lam_f = float(comp_lam)
+        def _gpu_bio_mv(V_t):
+            out_t = _hollow_matvec_cuda_tensor(cache, V_t, om_t, mode=0)
+            if eb_t is not None:
+                out_t = out_t - torch.sparse.mm(eb_t, V_t)
+            if comp_u_t is not None:
+                out_t = out_t - torch.outer(comp_u_t, comp_lam_f * (comp_u_t @ V_t))
+            return out_t
 
         lam1_bio, lam_min_bio = _lanczos_spectral_bounds_gpu(
-            lambda V_t: _hollow_matvec_cuda_tensor(cache, V_t, om_t, mode=0),
-            n_feat, dev, max_steps=50, tol=tol_lanczos, seed=seed + 101,
+            _gpu_bio_mv, n_feat, dev, max_steps=50, tol=tol_lanczos, seed=seed + 101,
         )
         if lam1_bio <= tau:
             return tau, np.array([lam1_bio], dtype=np.float64), np.zeros((n_feat, 0), dtype=np.float32)
 
         sigma_shift = max(0.0, -float(lam_min_bio))
-        cur_k = min(24, rank_cap)
-        while True:
-            q_sig = min(cur_k + 12, n_feat)
-            g1 = torch.Generator(device=dev).manual_seed(int(seed + 101))
-            Q = _ortho_gpu(torch.randn((n_feat, q_sig), generator=g1, device=dev, dtype=torch.float32))
-            prev_ev = None
-            for it in range(14):
-                CQ = _hollow_matvec_cuda_tensor(cache, Q, om_t, mode=0)
-                if it >= 5:
-                    Bs = (Q.T @ CQ).double().cpu().numpy()
-                    ev_now = np.sort(np.linalg.eigvalsh(0.5 * (Bs + Bs.T)))[::-1]
-                    if prev_ev is not None and float(np.max(np.abs(ev_now[:cur_k] - prev_ev[:cur_k]))) / max(float(ev_now[0]), 1e-12) < tol_sub:
-                        break
-                    prev_ev = ev_now
-                Q = _ortho_gpu(CQ + sigma_shift * Q if sigma_shift > 0.0 else CQ)
-            CQ = _hollow_matvec_cuda_tensor(cache, Q, om_t, mode=0)
-            Bs = (Q.T @ CQ).double().cpu().numpy()
-            Bs = 0.5 * (Bs + Bs.T)
-            evs, evecs = np.linalg.eigh(Bs)
-            ord_e = np.argsort(evs)[::-1]
-            evs = evs[ord_e]
-            n_above = int(np.sum(evs > tau))
-            if n_above < cur_k or cur_k >= rank_cap:
-                U_t = Q @ torch.from_numpy(evecs[:, ord_e].astype(np.float32)).to(dev)
-                return tau, evs, U_t.cpu().numpy()
-            cur_k = min(cur_k * 2, rank_cap)
+        max_k_cap = max(1, min(n_feat - 1, n_cells - 1) if max_rank is None else min(int(max_rank), n_feat - 1, n_cells - 1))
+        q_cur = min(max_k_cap + 8, max(24, min(max_k_cap + 8, 64)), max(2, n_feat - 1))
+        g_rng = torch.Generator(device=dev)
+        g_rng.manual_seed(int(seed + 13))
+        Q = torch.randn((n_feat, q_cur), device=dev, generator=g_rng, dtype=torch.float32)
+        Q, _ = torch.linalg.qr(Q, mode="reduced")
+        prev_ev_top = None
+        evals_np = np.zeros(0, dtype=np.float64)
+        U_np = np.zeros((n_feat, 0), dtype=np.float32)
+        for _outer in range(8):
+            for it in range(16):
+                CQ = _gpu_bio_mv(Q)
+                if sigma_shift > 0.0:
+                    SQ = CQ + sigma_shift * Q
+                else:
+                    SQ = CQ
+                Q, _ = torch.linalg.qr(SQ, mode="reduced")
+                if it >= 3 and (it % 2 == 1 or it == 15):
+                    CQ2 = _gpu_bio_mv(Q)
+                    T_s = (Q.T @ CQ2).to(torch.float64)
+                    T_s = 0.5 * (T_s + T_s.T)
+                    ev_t, W_t = torch.linalg.eigh(T_s)
+                    idx_d = torch.argsort(ev_t, descending=True)
+                    ev_t = ev_t[idx_d]
+                    W_t = W_t[:, idx_d]
+                    evals_np = ev_t.cpu().numpy()
+                    U_np = (Q @ W_t.to(torch.float32)).cpu().numpy()
+                    k_sig = int(np.sum(evals_np > tau))
+                    if prev_ev_top is not None and k_sig > 0 and prev_ev_top.size >= k_sig:
+                        rel_d = float(np.max(np.abs(evals_np[:k_sig] - prev_ev_top[:k_sig]) / np.maximum(np.abs(evals_np[:k_sig]), tau)))
+                        if rel_d < tol_subspace:
+                            break
+                    prev_ev_top = evals_np.copy()
+            k_sig = int(np.sum(evals_np > tau))
+            if k_sig < q_cur - 4 or q_cur >= max_k_cap:
+                break
+            q_next = min(max_k_cap + 8, max(q_cur + 24, int(q_cur * 2)), max(2, n_feat - 1))
+            if q_next <= q_cur:
+                break
+            extra = torch.randn((n_feat, q_next - q_cur), device=dev, generator=g_rng, dtype=torch.float32)
+            Q = torch.cat([Q, extra], dim=1)
+            Q, _ = torch.linalg.qr(Q, mode="reduced")
+            q_cur = Q.shape[1]
+            prev_ev_top = None
+        return tau, evals_np, U_np
 
     c_cache = cpu_cache if cpu_cache is not None else _CpuMatvecCache(X_csr)
-    edges = []
-    for draw in range(n_null_draws):
-        rs = seed + 17 + 99991 * draw
-        e_d, _ = _lanczos_spectral_bounds_cpu(
-            lambda V, _rs=rs: _hollow_matvec_cpu_direct(X_csr, wf, V, B_gc, alpha_gc, omega, mode=1, seed=_rs, cpu_cache=c_cache),
-            n_feat, max_steps=50, tol=tol_lanczos, seed=seed + 7919 + 104729 * draw,
-        )
-        edges.append(e_d)
-    tau = float(max(edges)) * tw_factor
-
     lam1_bio, lam_min_bio = _lanczos_spectral_bounds_cpu(
-        lambda V: _hollow_matvec_cpu_direct(X_csr, wf, V, B_gc, alpha_gc, omega, mode=0, cpu_cache=c_cache),
+        lambda V: (_hollow_matvec_cpu_direct(X_csr, wf, V, B_gc, alpha_gc, omega, mode=0, cpu_cache=c_cache) - (local_band @ V if local_band is not None else 0.0) - (np.outer(comp_u, comp_lam * (comp_u @ V)).astype(np.float32) if comp_u is not None else 0.0)),
         n_feat, max_steps=50, tol=tol_lanczos, seed=seed + 101,
     )
     if lam1_bio <= tau:
         return tau, np.array([lam1_bio], dtype=np.float64), np.zeros((n_feat, 0), dtype=np.float32)
 
     sigma_shift = max(0.0, -float(lam_min_bio))
-    cur_k = min(24, rank_cap)
-    while True:
-        q_sig = min(cur_k + 12, n_feat)
-        rng1 = np.random.default_rng(seed + 101)
-        Q = _ortho_cpu(rng1.standard_normal((n_feat, q_sig)).astype(np.float32))
-        prev_ev = None
-        for it in range(14):
+    max_k_cap = max(1, min(n_feat - 1, n_cells - 1) if max_rank is None else min(int(max_rank), n_feat - 1, n_cells - 1))
+    q_cur = min(max_k_cap + 8, max(24, min(max_k_cap + 8, 64)), max(2, n_feat - 1))
+    rng = np.random.default_rng(seed + 13)
+    Q = rng.standard_normal((n_feat, q_cur)).astype(np.float32)
+    Q, _ = np.linalg.qr(Q, mode="reduced")
+    prev_ev_top = None
+    evals = np.zeros(0, dtype=np.float64)
+    U = np.zeros((n_feat, 0), dtype=np.float32)
+    for _outer in range(8):
+        for it in range(16):
             CQ = _hollow_matvec_cpu_direct(X_csr, wf, Q, B_gc, alpha_gc, omega, mode=0, cpu_cache=c_cache)
-            if it >= 5:
-                Bs = (Q.T.astype(np.float64) @ CQ.astype(np.float64))
-                ev_now = np.sort(np.linalg.eigvalsh(0.5 * (Bs + Bs.T)))[::-1]
-                if prev_ev is not None and float(np.max(np.abs(ev_now[:cur_k] - prev_ev[:cur_k]))) / max(float(ev_now[0]), 1e-12) < tol_sub:
-                    break
-                prev_ev = ev_now
-            Q = _ortho_cpu(CQ + sigma_shift * Q if sigma_shift > 0.0 else CQ)
-        CQ = _hollow_matvec_cpu_direct(X_csr, wf, Q, B_gc, alpha_gc, omega, mode=0, cpu_cache=c_cache)
-        Bs = (Q.T.astype(np.float64) @ CQ.astype(np.float64))
-        Bs = 0.5 * (Bs + Bs.T)
-        evs, evecs = np.linalg.eigh(Bs)
-        ord_e = np.argsort(evs)[::-1]
-        evs = evs[ord_e]
-        n_above = int(np.sum(evs > tau))
-        if n_above < cur_k or cur_k >= rank_cap:
-            U = (Q.astype(np.float64) @ evecs[:, ord_e]).astype(np.float32)
-            return tau, evs, U
-        cur_k = min(cur_k * 2, rank_cap)
+            if local_band is not None:
+                CQ = CQ - (local_band @ Q)
+            if comp_u is not None:
+                CQ = CQ - np.outer(comp_u, comp_lam * (comp_u @ Q)).astype(np.float32)
+            SQ = (CQ + sigma_shift * Q) if sigma_shift > 0.0 else CQ
+            Q, _ = np.linalg.qr(SQ, mode="reduced")
+            if it >= 3 and (it % 2 == 1 or it == 15):
+                CQ2 = _hollow_matvec_cpu_direct(X_csr, wf, Q, B_gc, alpha_gc, omega, mode=0, cpu_cache=c_cache)
+                if local_band is not None:
+                    CQ2 = CQ2 - (local_band @ Q)
+                if comp_u is not None:
+                    CQ2 = CQ2 - np.outer(comp_u, comp_lam * (comp_u @ Q)).astype(np.float32)
+                T_s = (Q.T.astype(np.float64) @ CQ2.astype(np.float64))
+                T_s = 0.5 * (T_s + T_s.T)
+                ev_l, W_l = np.linalg.eigh(T_s)
+                idx_d = np.argsort(ev_l)[::-1]
+                evals = ev_l[idx_d]
+                U = (Q @ W_l[:, idx_d].astype(np.float32)).astype(np.float32)
+                k_sig = int(np.sum(evals > tau))
+                if prev_ev_top is not None and k_sig > 0 and prev_ev_top.size >= k_sig:
+                    rel_d = float(np.max(np.abs(evals[:k_sig] - prev_ev_top[:k_sig]) / np.maximum(np.abs(evals[:k_sig]), tau)))
+                    if rel_d < tol_subspace:
+                        break
+                prev_ev_top = evals.copy()
+        k_sig = int(np.sum(evals > tau))
+        if k_sig < q_cur - 4 or q_cur >= max_k_cap:
+            break
+        q_next = min(max_k_cap + 8, max(q_cur + 24, int(q_cur * 2)), max(2, n_feat - 1))
+        if q_next <= q_cur:
+            break
+        extra = rng.standard_normal((n_feat, q_next - q_cur)).astype(np.float32)
+        Q = np.concatenate([Q, extra], axis=1)
+        Q, _ = np.linalg.qr(Q, mode="reduced")
+        q_cur = Q.shape[1]
+        prev_ev_top = None
+    return tau, evals, U
 
 
 def _project_cells_with_noise_cov(
@@ -1113,6 +1700,8 @@ class IntaglioEmbedding:
     sat_batch_rank_splits: Optional[np.ndarray] = None
     sat_batch_log_n_grid: Optional[np.ndarray] = None
     sat_batch_a_grid: Optional[np.ndarray] = None
+    count_fano_scale: float = 1.0
+    count_disp_slope: float = 0.0
 
     @property
     def rank(self) -> int:
@@ -1128,6 +1717,9 @@ class IntaglioEmbedding:
         if X_csr.shape[1] != self.n_input_leaves:
             raise ValueError(f"Expected {self.n_input_leaves} input leaves, got {X_csr.shape[1]}.")
         if self.leaf_to_feat_indptr is None:
+            if self.count_fano_scale > 1.0 + 1e-9 and X_csr.nnz > 0:
+                X_csr = X_csr.copy()
+                X_csr.data *= np.float32(1.0 / self.count_fano_scale)
             if X_csr.nnz > 0 and float(X_csr.data.max()) > self.repeat_cap:
                 X_csr = X_csr.copy()
                 np.minimum(X_csr.data, self.repeat_cap, out=X_csr.data)
@@ -1137,7 +1729,11 @@ class IntaglioEmbedding:
             shape=(self.n_input_leaves, self.n_selected_features),
         )
         Xf = (X_csr @ M).tocsr()
+        if self.count_fano_scale > 1.0 + 1e-9 and Xf.nnz > 0:
+            Xf = Xf.copy()
+            Xf.data *= np.float32(1.0 / self.count_fano_scale)
         if Xf.nnz > 0 and float(Xf.data.max()) > self.repeat_cap:
+            Xf = Xf.copy()
             np.minimum(Xf.data, self.repeat_cap, out=Xf.data)
         return Xf
 
@@ -1337,6 +1933,8 @@ class IntaglioEmbedding:
             sat_batch_rank_splits=self.sat_batch_rank_splits if has_sat_batch else np.zeros(0, dtype=np.int32),
             sat_batch_log_n_grid=self.sat_batch_log_n_grid if has_sat_batch else np.zeros(0, dtype=np.float64),
             sat_batch_a_grid=self.sat_batch_a_grid if has_sat_batch else np.zeros(0, dtype=np.float64),
+            count_fano_scale=np.array([self.count_fano_scale], dtype=np.float64),
+            count_disp_slope=np.array([self.count_disp_slope], dtype=np.float64),
         )
         return p
 
@@ -1390,6 +1988,8 @@ class IntaglioEmbedding:
             sat_batch_rank_splits=d["sat_batch_rank_splits"] if has_sat_batch else None,
             sat_batch_log_n_grid=d["sat_batch_log_n_grid"] if has_sat_batch else None,
             sat_batch_a_grid=d["sat_batch_a_grid"] if has_sat_batch else None,
+            count_fano_scale=float(d["count_fano_scale"][0]) if "count_fano_scale" in d else 1.0,
+            count_disp_slope=float(d["count_disp_slope"][0]) if "count_disp_slope" in d else 0.0,
         )
 
 
@@ -1417,26 +2017,86 @@ def fit_embedding(
     n_input_leaves = dataset.X_leaf.shape[1]
 
     # 1. Molecule-preserving disjoint enhancer tiling (1 molecule -> 1 tile; exact integer repeat cap)
-    X_view, feat_gc_all, leaf_map_all, repeat_cap = _build_disjoint_enhancer_view(
+    count_fano_scale = max(float(getattr(dataset, "count_fano_scale", 1.0)), 1.0)
+    count_disp_slope = float(getattr(dataset, "count_disp_slope", 0.0))
+    is_ext_mat = (dataset.physics is None) or (float(np.sum(dataset.physics.len_hist)) <= 0.0)
+    if is_ext_mat and count_fano_scale == 1.0 and count_disp_slope == 0.0 and dataset.X_leaf.nnz > 0:
+        count_fano_scale, count_disp_slope = _estimate_noise_variance_function(dataset.X_leaf)
+    X_view, feat_gc_all, leaf_map_all, repeat_cap, count_fano_scale, count_disp_slope = _build_disjoint_enhancer_view(
         dataset.X_leaf,
         dataset.leaf_chrom_idx,
         dataset.leaf_start_bp,
         dataset.leaf_width_bp,
         dataset.leaf_gc,
         merge_sub_enhancer_bins=use_2shift,
+        count_fano_scale=count_fano_scale,
+        count_disp_slope=count_disp_slope,
+        is_external_matrix=is_ext_mat,
     )
 
-    # 2. Continuous marginal-count enrichment weight w_open(C_j) in [0, 1]
-    col_tot_all = np.asarray(X_view.sum(axis=0)).ravel().astype(np.float64)
-    pos_all = col_tot_all[col_tot_all > 0]
+    # 2. Continuous marginal-count enrichment weight w_open(C_j) in [0, 1] with smooth sub-Poisson
+    #    dispersion damping fano_w_j = min(1, Var_i(X_ij) / Mean_i(X_ij)):
+    #    - Exact 1.0 on every Poisson or overdispersed ATAC peak (Var >= Mean);
+    #    - Smoothly decays to 0 as a feature saturates toward a constant ceiling (zero step discontinuity
+    #      between 100%-saturated and 99.9%-saturated columns, and exact 0 on identically constant features).
+    n_c_v, n_f_v = X_view.shape
+    if isinstance(X_view, CompactChromatinStore):
+        col_tot_all = np.zeros(n_f_v, dtype=np.float64)
+        col_s2_all = np.zeros(n_f_v, dtype=np.float64)
+        for _, _, Xc in X_view.iter_row_chunks(32768, dtype=np.float32):
+            if Xc.nnz == 0:
+                continue
+            d64 = Xc.data.astype(np.float64)
+            col_tot_all += np.bincount(Xc.indices, weights=d64, minlength=n_f_v)
+            col_s2_all += np.bincount(Xc.indices, weights=d64 * d64, minlength=n_f_v)
+    else:
+        if X_view.nnz > 0:
+            d64 = X_view.data.astype(np.float64)
+            col_tot_all = np.bincount(X_view.indices, weights=d64, minlength=n_f_v)
+            col_s2_all = np.bincount(X_view.indices, weights=d64 * d64, minlength=n_f_v)
+        else:
+            col_tot_all = np.zeros(n_f_v, dtype=np.float64)
+            col_s2_all = np.zeros(n_f_v, dtype=np.float64)
+    col_var_num = np.maximum(col_s2_all - (col_tot_all * col_tot_all) / max(float(n_c_v), 1.0), 0.0)
+    fano_w_all = np.where(col_tot_all > 0.0, np.minimum(1.0, col_var_num / np.maximum(col_tot_all, 1e-30)), 0.0)
+    col_tot_var = col_tot_all * fano_w_all
+    varying_mask = col_tot_var > 0.0
+    if int(varying_mask.sum()) < 2:
+        # Every feature is identically constant across all cells -> zero between-cell covariance (rank 0).
+        return IntaglioEmbedding(
+            embedding=np.zeros((n_c_v, 0), dtype=np.float32),
+            raw_projection=np.zeros((n_c_v, 0), dtype=np.float32),
+            shot_noise_var=np.zeros((n_c_v, 0), dtype=np.float32),
+            shot_noise_trace=np.zeros(n_c_v, dtype=np.float32),
+            sigma_bio=np.zeros(0, dtype=np.float32),
+            null_spectral_edge=0.0,
+            all_eigenvalues=np.zeros(0, dtype=np.float32),
+            doublet_collision_z=np.zeros(n_c_v, dtype=np.float32),
+            cell_gc_eta=np.zeros((n_c_v, 3), dtype=np.float32),
+            n_input_leaves=n_input_leaves,
+            n_selected_features=0,
+            Phi_K=np.zeros((0, 0), dtype=np.float32),
+            B_gc=np.zeros((0, 0), dtype=np.float32),
+            gc_bin_mass=np.zeros(0, dtype=np.float64),
+            feat_gc=np.zeros(0, dtype=np.float32),
+            bg_hist_w=np.zeros(0, dtype=np.float64),
+            bg_hist_Q=np.zeros((0, 3), dtype=np.float64),
+            bg_leaf_w=np.zeros(0, dtype=np.float32),
+            stieltjes_params=np.zeros(11, dtype=np.float64),
+            repeat_cap=float(repeat_cap),
+            count_fano_scale=float(count_fano_scale),
+            count_disp_slope=float(count_disp_slope),
+        )
+
+    pos_all = col_tot_var[varying_mask]
     mean_c_all = float(np.mean(pos_all)) if pos_all.size > 0 else 0.0
-    excess_all = np.maximum(0.0, col_tot_all - mean_c_all)
-    w_open_all = excess_all / (excess_all + np.sqrt(max(mean_c_all, 1.0)))
+    excess_all = np.where(col_tot_var > mean_c_all * (1.0 + 1e-12), col_tot_var - mean_c_all, 0.0)
+    w_open_all = fano_w_all * (excess_all / (excess_all + np.sqrt(max(mean_c_all, 1.0))))
 
     nz_w = w_open_all > 0.0
     if int(nz_w.sum()) < 2:
-        nz_w = col_tot_all > 0.0
-        w_open_all = np.ones_like(col_tot_all)
+        nz_w = varying_mask.copy()
+        w_open_all = fano_w_all.copy()
 
     if np.all(nz_w):
         X_csr: SparseLike = X_view
@@ -1473,6 +2133,24 @@ def fit_embedding(
             )
 
     n_cells, n_feat = X_csr.shape
+    if leaf_map is None:
+        feat_chrom = dataset.leaf_chrom_idx
+        feat_start = dataset.leaf_start_bp
+        feat_width = dataset.leaf_width_bp
+    else:
+        lm_csc = leaf_map.tocsc()
+        feat_chrom = np.zeros(n_feat, dtype=np.int32)
+        feat_start = np.zeros(n_feat, dtype=np.int64)
+        feat_width = np.zeros(n_feat, dtype=np.int64)
+        for j_m in range(n_feat):
+            c0, c1 = lm_csc.indptr[j_m], lm_csc.indptr[j_m + 1]
+            if c1 > c0:
+                l_idx = lm_csc.indices[c0:c1]
+                feat_chrom[j_m] = int(dataset.leaf_chrom_idx[l_idx[0]])
+                s0_m = int(np.min(dataset.leaf_start_bp[l_idx]))
+                e0_m = int(np.max(dataset.leaf_start_bp[l_idx] + dataset.leaf_width_bp[l_idx]))
+                feat_start[j_m] = s0_m
+                feat_width[j_m] = max(e0_m - s0_m, 1)
     feat_counts = np.asarray(X_csr.sum(axis=0)).ravel().astype(np.float64)
     cell_nfrag = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
     S_tot = max(float(feat_counts.sum()), 1.0)
@@ -1557,6 +2235,14 @@ def fit_embedding(
         alpha_gc = _compute_cell_gc_coeffs(h_bins, gc_bin_mass)
 
     # 4b. Append low-rank diploid-censored Poisson saturation null columns when heavy-tailed rates approach repeat_cap
+    sat_cap = float(repeat_cap)
+    if X_csr.nnz > 0:
+        if isinstance(X_csr, CompactChromatinStore):
+            x_max_obs = float(max((float(Xc.data.max()) for _, _, Xc in X_csr.iter_row_chunks(32768) if Xc.nnz > 0), default=0.0))
+        else:
+            x_max_obs = float(X_csr.data.max())
+        if x_max_obs > 0.0 and x_max_obs < sat_cap:
+            sat_cap = x_max_obs
     sat_log_n_grid = None
     sat_a_grid = None
     sat_batch_ids = None
@@ -1577,7 +2263,7 @@ def fit_embedding(
             m_g = b_codes == g
             if not np.any(m_g):
                 continue
-            sat_g = _fit_censored_poisson_null_basis(cell_nfrag[m_g], batch_feat_counts[g], repeat_cap)
+            sat_g = _fit_censored_poisson_null_basis(cell_nfrag[m_g], batch_feat_counts[g], sat_cap)
             if sat_g is None:
                 continue
             B_sat_g, alpha_sat_g, ln_g, A_g = sat_g
@@ -1599,7 +2285,7 @@ def fit_embedding(
             sat_batch_log_n_grid = np.concatenate(sg_list).astype(np.float64)
             sat_batch_a_grid = np.concatenate(sa_flat_list).astype(np.float64)
     else:
-        sat_res = _fit_censored_poisson_null_basis(cell_nfrag, feat_counts, repeat_cap)
+        sat_res = _fit_censored_poisson_null_basis(cell_nfrag, feat_counts, sat_cap)
         if sat_res is not None:
             B_sat, alpha_sat, sat_log_n_grid, sat_a_grid = sat_res
             B_gc = np.hstack([B_gc, B_sat]).astype(np.float32)
@@ -1615,9 +2301,17 @@ def fit_embedding(
     cuda_cache = _CudaDirectCache(X_csr, wf, B_gc, alpha_gc) if use_cuda else None
     cpu_cache = None if use_cuda else _CpuMatvecCache(X_csr)
 
+    # Exact per-feature residual dispersion psi_leaf = 1 + a1 * mu_tilde_eff from V(mu) = (a0 + a1*mu)*mu
+    cell_hashes = _compute_cell_content_hashes(X_csr)
+    local_band1, c_scale1, var_null1, inv_d1, var_res1 = _build_hollow_and_br_state(
+        X_csr, wf, B_gc, alpha_gc, omega0, feat_chrom, feat_start, feat_width,
+        bio_cov_factors=None, allow_local_straddling=is_ext_mat, band_bp=1000, repeat_cap=repeat_cap,
+    )
     tau1, ev1, U1 = _solve_hollow_spectrum(
         X_csr, wf, B_gc, alpha_gc, omega0, max_rank=max_rank, seed=seed,
         use_cuda=use_cuda, cuda_cache=cuda_cache, cpu_cache=cpu_cache,
+        local_band=local_band1,
+        br_state=(cell_hashes, inv_d1, c_scale1, var_null1, var_res1, feat_chrom, feat_start, feat_width),
     )
     cap_eff = U1.shape[1] if max_rank is None else min(int(max_rank), U1.shape[1])
     K1 = min(int(np.sum(ev1 > tau1)), cap_eff)
@@ -1658,6 +2352,8 @@ def fit_embedding(
             sat_batch_rank_splits=sat_batch_rank_splits,
             sat_batch_log_n_grid=sat_batch_log_n_grid,
             sat_batch_a_grid=sat_batch_a_grid,
+            count_fano_scale=count_fano_scale,
+            count_disp_slope=count_disp_slope,
         )
 
     if K1 == 0:
@@ -1673,20 +2369,33 @@ def fit_embedding(
     # 6. Pass 2: Gauss-Markov SNR precision weights
     Phi_1 = (wf[:, None] * U1[:, :K1]).astype(np.float32)
     sig1_net = np.maximum(ev1[:K1].astype(np.float64) - tau1, 1e-12)
-    _, _, tr_S1, _ = _project_cells_with_noise_cov(X_csr, Phi_1, B_gc, alpha_gc, sig1_net)
+    _, th_star1, tr_S1, _ = _project_cells_with_noise_cov(X_csr, Phi_1, B_gc, alpha_gc, sig1_net)
 
     sig_bio_tot = float(sig1_net.sum())
     w2 = np.where(
         cell_nfrag >= 2.0,
         ((cell_nfrag / (cell_nfrag + n_med)) ** 2)
-        * (sig_bio_tot / np.maximum(sig_bio_tot + tr_S1.astype(np.float64), 1e-12)),
+        * (sig_bio_tot / np.maximum(sig_bio_tot + (float(np.sum(pi_emp * np.sum(Phi_1.astype(np.float64) ** 2, axis=1))) / np.maximum(cell_nfrag, 1.0)), 1e-12)),
         0.0,
     )
     omega2 = (w2 / max(float(w2.sum()), 1e-12)).astype(np.float32)
 
+    # Pass-2 biological-variance deflation: subtract exact Pass-1 biological covariance (L1 @ M_bio_w2 @ L1^T)
+    # from both the diagonal/local-band residual AND the Block-Rademacher null variance so major lineages never hide rare subtypes!
+    th1_64 = th_star1.astype(np.float64)
+    L1_64 = U1[:, :K1].astype(np.float64) / np.maximum(wf[:, None].astype(np.float64), 1e-12)
+    ok2 = (cell_nfrag >= 2.0) & (omega2 > 0.0)
+    inv_d2_w = np.where(ok2, omega2.astype(np.float64) / np.maximum(cell_nfrag * (cell_nfrag - 1.0), 1.0), 0.0)
+    M_bio_w2 = (th1_64.T * (inv_d2_w * cell_nfrag * cell_nfrag)[None, :]) @ th1_64
+    local_band2, c_scale2, var_null2, inv_d2, var_res2 = _build_hollow_and_br_state(
+        X_csr, wf, B_gc, alpha_gc, omega2, feat_chrom, feat_start, feat_width,
+        bio_cov_factors=(L1_64, M_bio_w2), allow_local_straddling=is_ext_mat, band_bp=1000, repeat_cap=repeat_cap,
+    )
     tau2, ev2, U2 = _solve_hollow_spectrum(
         X_csr, wf, B_gc, alpha_gc, omega2, max_rank=max_rank, seed=seed + 31,
         use_cuda=use_cuda, cuda_cache=cuda_cache, cpu_cache=cpu_cache,
+        local_band=local_band2,
+        br_state=(cell_hashes, inv_d2, c_scale2, var_null2, var_res2, feat_chrom, feat_start, feat_width),
     )
     cap_eff2 = U2.shape[1] if max_rank is None else min(int(max_rank), U2.shape[1])
     K_star = min(int(np.sum(ev2 > tau2)), cap_eff2)

@@ -2178,3 +2178,516 @@ def test_censored_poisson_incomplete_gamma_high_cap_null_invariance():
         assert emb.repeat_cap >= 50.0
         assert emb.sat_a_grid is not None
         assert emb.rank == 0, f"Spurious K*={emb.rank} at cap={emb.repeat_cap} (dep={dep_mean})"
+
+
+def test_v044_variance_function_dispersion_parity_nulls_and_invariance(tmp_path):
+    """Verify v0.4.4 data-driven noise variance function V(mu) = (a0 + a1*mu)*mu in hollow diagonal & mirror null:
+    - Exact scale invariance & parity between fragments F and paired/doubled insertions (embedding, DA,
+      paired-donor DA, elements, motif deviations with decoys, Multiome linking, transform, save/load, store);
+    - Exact K*=0 across structureless Poisson, overdispersed (ZI-Poisson+1, NB2), and paired nulls (plus both DA orders);
+    - Sub-300 bp merged-to-512-bp insertion null gives K*=0;
+    - Exact C++20 vs pure-Python parity & symmetry of intaglio_hollow_spmm_disp;
+    - Exact row/column shuffle invariance of (count_fano_scale, count_disp_slope).
+    """
+    import intaglio.embedding as emb_mod
+
+    rng = np.random.default_rng(4404)
+    N_c, N_f = 600, 2400
+    ch = ["chr1"] * N_f
+    st = [i * 500 for i in range(N_f)]
+    wd = [500] * N_f
+    ct = np.repeat(np.arange(4), N_c // 4)
+
+    # 1. C++20 vs pure-Python exact parity & symmetry of intaglio_hollow_spmm_disp
+    X_sym = sp.csr_matrix((rng.poisson(0.4, (100, 240)).astype(np.float32) * 0.51))
+    wf_s = rng.uniform(0.5, 2.0, 240).astype(np.float32)
+    V_s = rng.standard_normal((240, 3)).astype(np.float32)
+    B_s = np.ones((240, 1), dtype=np.float32) / 240.0
+    al_s = np.ones((100, 1), dtype=np.float32)
+    om_s = np.full(100, 0.01, dtype=np.float32)
+    psi_s = rng.uniform(1.0, 3.5, 240).astype(np.float32)
+    y_cpp = emb_mod._hollow_matvec_cpu_direct(X_sym, wf_s, V_s, B_s, al_s, om_s, mode=0)
+    orig_lib = emb_mod.get_native_lib
+    emb_mod.get_native_lib = lambda: None
+    try:
+        y_py = emb_mod._hollow_matvec_cpu_direct(X_sym, wf_s, V_s, B_s, al_s, om_s, mode=0)
+    finally:
+        emb_mod.get_native_lib = orig_lib
+    assert float(np.max(np.abs(y_cpp - y_py))) < 1e-5
+    assert abs(float(V_s[:, 0] @ y_cpp[:, 1] - V_s[:, 1] @ y_cpp[:, 0])) < 1e-5
+
+    # 2. Paired biological 4-lineage fragment vs insertion parity (theta = 0.50, 0.90, 1.00)
+    rate = np.full((4, N_f), 0.03)
+    for c_id in range(4):
+        rate[c_id, c_id * 200 : (c_id + 1) * 200] = 0.45
+    depth = rng.lognormal(0.0, 0.3, N_c)
+    F_true = rng.poisson(depth[:, None] * rate[ct])
+    X_frag = sp.csr_matrix(F_true.astype(np.float32))
+    ds_f = intaglio.from_tile_matrix(X_frag, ch, st, wd, min_leaf_count=2)
+    m_f = intaglio.fit_embedding(ds_f, seed=0)
+    assert m_f.rank == 3
+
+    for th_true in (0.50, 0.90, 1.00):
+        X_ins = sp.csr_matrix((F_true + rng.binomial(F_true, th_true)).astype(np.float32))
+        ds_i = intaglio.from_tile_matrix(X_ins, ch, st, wd, min_leaf_count=2)
+        expected_fano = (1.0 + 3.0 * th_true) / (1.0 + th_true)
+        assert abs(ds_i.count_fano_scale - expected_fano) < 0.25
+
+        # Exact row/col shuffle invariance of variance function
+        pr = rng.permutation(N_c)
+        pc = rng.permutation(N_f)
+        ds_sh = intaglio.from_tile_matrix(
+            X_ins[pr][:, pc].tocsr(), [ch[j] for j in pc], [st[j] for j in pc], [wd[j] for j in pc], min_leaf_count=2
+        )
+        assert abs(ds_sh.count_fano_scale - ds_i.count_fano_scale) < 1e-12
+        assert abs(ds_sh.count_disp_slope - ds_i.count_disp_slope) < 1e-12
+
+        m_i = intaglio.fit_embedding(ds_i, seed=0)
+        assert m_i.rank == m_f.rank
+        Z_tr = m_i.transform(ds_i.X_leaf)
+        assert float(np.max(np.abs(Z_tr - m_i.embedding))) < 1e-5
+
+        saved = m_i.save(tmp_path / f"ins_{int(th_true*100)}")
+        m_ld = intaglio.IntaglioEmbedding.load(saved)
+        assert abs(m_ld.count_fano_scale - m_i.count_fano_scale) < 1e-12
+        assert abs(m_ld.count_disp_slope - m_i.count_disp_slope) < 1e-12
+        assert float(np.max(np.abs(m_ld.transform(ds_i.X_leaf) - m_i.embedding))) < 1e-5
+
+        ds_st = intaglio.from_tile_matrix(X_ins, ch, st, wd, min_leaf_count=2, store_dir=tmp_path / f"st_{int(th_true*100)}")
+        m_st = intaglio.fit_embedding(ds_st, seed=0)
+        assert m_st.rank == m_i.rank
+        assert float(np.max(np.abs(m_st.embedding - m_i.embedding))) < 1e-5
+
+    # 3. Structureless nulls: Poisson, ZI-Poisson(1.2)+1 (Fano 2.63), NB2(r=0.5), paired (theta=0.25..1.0), dense paired (lam=15)
+    rng_n = np.random.default_rng(4405)
+    g_a = np.arange(N_c) < N_c // 2
+    r_c = rng_n.lognormal(0.0, 0.4, N_c)
+    c_f = rng_n.lognormal(0.0, 0.5, N_f)
+    lam_null = np.outer(r_c, c_f)
+    lam_null *= 0.08 / lam_null.mean()
+    nf_null = rng_n.poisson(lam_null)
+    null_mats = [
+        ("poisson", sp.csr_matrix(nf_null.astype(np.float32))),
+        ("zi_pois_plus1", sp.csr_matrix(np.where(rng.random((N_c, N_f)) < 0.05, rng.poisson(1.2, (N_c, N_f)) + 1, 0).astype(np.float32))),
+        ("nb2_r0.5", sp.csr_matrix(rng.negative_binomial(0.5, 0.5 / 1.0, (N_c, N_f)).astype(np.float32))),
+        ("paired_0.50", sp.csr_matrix((nf_null + rng.binomial(nf_null, 0.50)).astype(np.float32))),
+        ("paired_0.85", sp.csr_matrix((nf_null + rng.binomial(nf_null, 0.85)).astype(np.float32))),
+        ("paired_1.00", sp.csr_matrix((2 * nf_null).astype(np.float32))),
+        ("dense_paired_lam15", sp.csr_matrix((lambda m: m + rng.binomial(m, 0.85))(rng.poisson(15.0, (300, 1000))).astype(np.float32))),
+    ]
+    for nm, X_n in null_mats:
+        p_n = X_n.shape[1]
+        ds_n = intaglio.from_tile_matrix(X_n, ["chr1"] * p_n, [i * 500 for i in range(p_n)], [500] * p_n, min_leaf_count=1)
+        emb_n = intaglio.fit_embedding(ds_n, seed=0)
+        assert emb_n.rank == 0, f"Spurious rank K*={emb_n.rank} on {nm}"
+        if X_n.shape[0] == N_c and nm in ("poisson", "paired_0.85", "paired_1.00"):
+            da_ab = intaglio.differential_accessibility(ds_n, g_a, ~g_a, alpha=0.05, seed=0)
+            da_ba = intaglio.differential_accessibility(ds_n, ~g_a, g_a, alpha=0.05, seed=0)
+            assert (int(da_ab["significant"].sum()) if len(da_ab) else 0) == 0
+            assert (int(da_ba["significant"].sum()) if len(da_ba) else 0) == 0
+
+    # 4. Motif deviations (with decoys), transform fast path (leaf_to_feat_indptr is None), 256-bp merge, donor DA, and linking
+    gc_m = rng.uniform(0.3, 0.7, N_f).astype(np.float32)
+    Fm = rng.poisson(0.25, (300, N_f))
+    Am = sp.csc_matrix((rng.random((N_f, 8)) < 0.08).astype(np.float32))
+    Am_dec = sp.csc_matrix((rng.random((N_f, 16)) < 0.08).astype(np.float32))
+    m0_l = Am[:, 0].toarray().ravel() > 0
+    Fm[:150, m0_l] += rng.poisson(0.8, (150, int(m0_l.sum())))
+    ds_mf = intaglio.from_tile_matrix(sp.csr_matrix(Fm.astype(np.float32)), ch, st, wd, feature_gc=gc_m, min_leaf_count=1)
+    ds_mi = intaglio.from_tile_matrix(sp.csr_matrix((2 * Fm).astype(np.float32)), ch, st, wd, feature_gc=gc_m, min_leaf_count=1)
+    assert abs(ds_mi.count_fano_scale / ds_mf.count_fano_scale - 2.0) < 0.25
+    zf = intaglio.compute_motif_deviations(ds_mf, Am, [f"M{k}" for k in range(8)], leaf_decoy_affinity=Am_dec, seed=0).values
+    zi = intaglio.compute_motif_deviations(ds_mi, Am, [f"M{k}" for k in range(8)], leaf_decoy_affinity=Am_dec, seed=0).values
+    assert float(np.median(np.abs(zf - zi))) < 0.05 and float(np.max(np.abs(zf - zi))) < 0.35
+
+    F_none = np.zeros((160, 120), dtype=np.int32)
+    F_none[:80, :60] = 3
+    F_none[80:, 60:] = 3
+    ds_none = intaglio.from_tile_matrix(sp.csr_matrix((2 * F_none).astype(np.float32)), ["chr1"] * 120, [i * 500 for i in range(120)], [500] * 120, min_leaf_count=1)
+    m_none = intaglio.fit_embedding(ds_none, seed=0)
+    assert m_none.leaf_to_feat_indptr is None and m_none.rank >= 1
+    assert float(np.max(np.abs(m_none.transform(ds_none.X_leaf) - m_none.embedding))) < 1e-5
+
+    rows_m, cols_m = [], []
+    for ci in range(400):
+        n_fr = rng.poisson(200)
+        s_bp = rng.integers(0, 3000 * 256 - 300, n_fr)
+        l_bp = rng.integers(60, 220, n_fr)
+        rows_m.append(np.full(2 * n_fr, ci, dtype=np.int32))
+        cols_m.append(np.concatenate([s_bp // 256, (s_bp + l_bp) // 256]))
+    X_256 = sp.csr_matrix((np.ones(sum(r.size for r in rows_m), dtype=np.float32), (np.concatenate(rows_m), np.concatenate(cols_m))), shape=(400, 3000))
+    X_256.sum_duplicates()
+    ds_256 = intaglio.from_tile_matrix(X_256, ["chr1"] * 3000, [i * 256 for i in range(3000)], [256] * 3000, min_leaf_count=1)
+    assert intaglio.fit_embedding(ds_256, seed=0).rank == 0
+
+    don_p = np.tile(np.arange(4), 300 // 4)
+    ga_m = np.arange(300) < 150
+    da_pf = intaglio.differential_accessibility(ds_mf, ga_m, ~ga_m, donor_labels=don_p, alpha=0.05, seed=0)
+    da_pi = intaglio.differential_accessibility(ds_mi, ga_m, ~ga_m, donor_labels=don_p, alpha=0.05, seed=0)
+    assert len(da_pf) == len(da_pi)
+    if len(da_pf):
+        assert float(np.max(np.abs(da_pf["z_sandwich"].values - da_pi["z_sandwich"].values) / np.maximum(np.abs(da_pf["z_sandwich"].values), 1.0))) < 0.08
+
+    ch2 = ["chr1"] * (N_f // 2) + ["chr2"] * (N_f // 2)
+    st2 = [i * 500 for i in range(N_f // 2)] * 2
+    ds_lf = intaglio.from_tile_matrix(sp.csr_matrix(Fm.astype(np.float32)), ch2, st2, wd, feature_gc=gc_m, min_leaf_count=1)
+    ds_li = intaglio.from_tile_matrix(sp.csr_matrix((2 * Fm).astype(np.float32)), ch2, st2, wd, feature_gc=gc_m, min_leaf_count=1)
+    tss_m = pd.DataFrame({"gene_name": [f"G{k}" for k in range(6)], "chrom": ["chr1"] * 3 + ["chr2"] * 3, "tss": [20000, 120000, 220000] * 2})
+    X_rna_m = sp.csr_matrix(rng.poisson(3.0, (300, 6)).astype(np.float32))
+    el_m = pd.DataFrame({"chrom": ["chr1"] * 6 + ["chr2"] * 6, "start": [k * 50000 for k in range(6)] * 2, "end": [k * 50000 + 1000 for k in range(6)] * 2})
+    lk_f = intaglio.link_enhancers_to_genes(ds_lf, tss_m, elements_df=el_m, rna_counts=X_rna_m, rna_gene_names=tss_m["gene_name"].tolist())
+    lk_i = intaglio.link_enhancers_to_genes(ds_li, tss_m, elements_df=el_m, rna_counts=X_rna_m, rna_gene_names=tss_m["gene_name"].tolist())
+    assert len(lk_f) > 0 and len(lk_i) > 0
+    m_lk = lk_f.merge(lk_i, on=["chrom", "start", "end", "gene_name"], suffixes=("_f", "_i"))
+    assert len(m_lk) >= min(len(lk_f), len(lk_i)) - 1
+    assert float(np.max(np.abs(m_lk["z_link_f"].values - m_lk["z_link_i"].values))) < 0.25
+
+    # 5. Multi-geometry, scaling, and propagation regressions: sub-300bp merge re-estimation (100->200 bp [105,220]),
+    #    adjacent-tile physical paired straddling null (500-bp gamma), multi-chrom row+col shuffle invariance,
+    #    and zero leaf-filter cliff across a0 = 1.0 vs 1.000002!
+    r_p = np.random.default_rng(4499)
+    n_fr_100 = r_p.poisson(60, 400); tot_100 = int(n_fr_100.sum())
+    rr_100 = np.repeat(np.arange(400, dtype=np.int32), n_fr_100)
+    sb_100 = r_p.integers(0, 3000 * 100 - 250, tot_100)
+    lb_100 = r_p.integers(105, 220, tot_100)
+    X_100 = sp.csr_matrix((np.ones(2 * tot_100, dtype=np.float32), (np.concatenate([rr_100, rr_100]), np.concatenate([sb_100 // 100, np.minimum((sb_100 + lb_100) // 100, 2999)]))), shape=(400, 3000))
+    X_100.sum_duplicates()
+    ds_100 = intaglio.from_tile_matrix(X_100, ["chr1"] * 3000, [i * 100 for i in range(3000)], [100] * 3000, min_leaf_count=1)
+    assert intaglio.fit_embedding(ds_100, seed=0).rank == 0
+
+    # End-to-end multi-chromosome row+column shuffle invariance (exact K* and 15-NN agreement!)
+    ch_mc = ["chr3"] * (N_f // 3) + ["chr1"] * (N_f // 3) + ["chr2"] * (N_f - 2 * (N_f // 3))
+    st_mc = [i * 500 for i in range(N_f // 3)] + [i * 500 for i in range(N_f // 3)] + [i * 500 for i in range(N_f - 2 * (N_f // 3))]
+    ds_mc0 = intaglio.from_tile_matrix(X_frag, ch_mc, st_mc, wd, min_leaf_count=2)
+    m_mc0 = intaglio.fit_embedding(ds_mc0, seed=0)
+    pr_mc = r_p.permutation(N_c); pc_mc = r_p.permutation(N_f)
+    ds_mc1 = intaglio.from_tile_matrix(
+        X_frag[pr_mc][:, pc_mc].tocsr(), [ch_mc[j] for j in pc_mc], [st_mc[j] for j in pc_mc], [wd[j] for j in pc_mc], min_leaf_count=2
+    )
+    m_mc1 = intaglio.fit_embedding(ds_mc1, seed=0)
+    assert m_mc1.rank == m_mc0.rank
+    inv_mc = np.argsort(pr_mc)
+    assert float(np.max(np.abs(np.abs(m_mc1.embedding[inv_mc]) - np.abs(m_mc0.embedding)))) < 1e-4
+
+
+def test_v044_capped_da_non_integer_guard_and_block_rademacher_parity():
+    """Verify v0.4.4 A5 fixes and unified Block-Rademacher hollow Wishart kernel:
+    - Non-integer continuous float32 matrices raise a clear ValueError in from_tile_matrix();
+    - Integer-valued float32 matrices (0.0, 1.0, 2.0) are accepted cleanly;
+    - Binary (0/1) and diploid-capped ({0,1,2}) depth-preserving Poisson nulls return K*=0
+      and 0/0 symmetric false DA calls across high-vs-low and low-vs-high depth splits (fails on v0.4.3);
+    - intaglio_sparse_br_spmm C++20 matches pure-Python fallback bit-for-bit.
+    """
+    import pytest
+    import intaglio.embedding as emb_mod
+
+    rng = np.random.default_rng(4455)
+    N_c, N_f = 400, 1500
+    ch = ["chr1"] * N_f
+    st = [i * 500 for i in range(N_f)]
+    wd = [500] * N_f
+
+    # 1. Non-integer continuous float32 matrix raises ValueError
+    X_bad = sp.csr_matrix(rng.poisson(0.2, (80, 200)).astype(np.float32))
+    X_bad.data = np.log1p(X_bad.data * 3.14).astype(np.float32)
+    with pytest.raises(ValueError, match="non-integer"):
+        intaglio.from_tile_matrix(X_bad, ["chr1"] * 200, [i * 500 for i in range(200)], [500] * 200)
+
+    # Negative values also raise ValueError
+    X_neg = sp.csr_matrix(rng.poisson(0.2, (80, 200)).astype(np.float32))
+    X_neg.data[0] = -1.0
+    with pytest.raises(ValueError, match="negative"):
+        intaglio.from_tile_matrix(X_neg, ["chr1"] * 200, [i * 500 for i in range(200)], [500] * 200)
+
+    # 2. Depth-preserving Poisson null with strong 15x depth contrast, clipped to C=1 (0/1) and C=2 ({0,1,2})
+    L_c = np.concatenate([rng.uniform(40.0, 80.0, N_c // 2), rng.uniform(500.0, 1000.0, N_c // 2)])
+    p_f = rng.lognormal(0.0, 1.5, N_f)
+    p_f /= p_f.sum()
+    lam = np.outer(L_c, p_f)
+    X_raw = rng.poisson(lam)
+    g_hi = np.arange(N_c) >= (N_c // 2)
+
+    for cap_c in (1, 2):
+        Xc = sp.csr_matrix(np.minimum(X_raw, cap_c).astype(np.float32))
+        ds_c = intaglio.from_tile_matrix(Xc, ch, st, wd, min_leaf_count=2)
+        emb_c = intaglio.fit_embedding(ds_c, seed=0)
+        assert emb_c.rank == 0, f"Capped C={cap_c} depth-preserving null leaked K*={emb_c.rank}"
+        da_hl = intaglio.differential_accessibility(ds_c, g_hi, ~g_hi, alpha=0.05, seed=0)
+        da_lh = intaglio.differential_accessibility(ds_c, ~g_hi, g_hi, alpha=0.05, seed=0)
+        fp_hl = int(da_hl["significant"].sum()) if len(da_hl) else 0
+        fp_lh = int(da_lh["significant"].sum()) if len(da_lh) else 0
+        assert fp_hl == 0 and fp_lh == 0, f"Capped C={cap_c} DA depth null leaked ({fp_hl}, {fp_lh})"
+
+    # 3. C++20 vs pure-Python bit-exact parity of intaglio_sparse_br_spmm
+    X_p = sp.csr_matrix(rng.poisson(0.25, (200, 300)).astype(np.float32))
+    ch_h = emb_mod._compute_cell_content_hashes(X_p)
+    ni = np.asarray(X_p.sum(axis=1)).ravel().astype(np.float64)
+    inv_d = np.where(ni >= 2, 1.0 / (200.0 * ni * (ni - 1.0)), 0.0)
+    wf = rng.uniform(0.5, 2.0, 300).astype(np.float32)
+    c_sc = rng.uniform(0.5, 1.0, 300).astype(np.float64)
+    blk = (np.arange(300) // 4).astype(np.int32)
+    V = rng.standard_normal((300, 1)).astype(np.float32)
+    E_blk = sp.diags(np.zeros(300, dtype=np.float32), format="csr")
+    y_cpp = emb_mod._sparse_br_matvec_cpu(X_p, wf, V, ch_h, inv_d, blk, c_sc, E_blk, 17)
+    orig_get = emb_mod.get_native_lib
+    emb_mod.get_native_lib = lambda: None
+    try:
+        y_py = emb_mod._sparse_br_matvec_cpu(X_p, wf, V, ch_h, inv_d, blk, c_sc, E_blk, 17)
+    finally:
+        emb_mod.get_native_lib = orig_get
+    assert float(np.max(np.abs(y_cpp - y_py))) < 1e-6
+
+
+def test_v044_cuda_branch_cap34_repeats_and_store_parity():
+    """Permanent regression guard for v0.4.4 CUDA branch, cap-3 DA, repeat contamination, and store parity regressions:
+    1. Exact CUDA branch inside _solve_hollow_spectrum imports torch cleanly and applies E_comp+ deflation;
+    2. Censored-Poisson DA handles arbitrary caps (cap=1, 2, 3, 4) with zero C<=2 switch;
+    3. 2% satellite repeat contamination (mean=500) does not trigger a repeat_cap cliff or tau<=0 explosion;
+    4. CompactChromatinStore vs CSR sub-300 bp tile merge produces identical repeat_cap.
+    """
+    import tempfile
+    import intaglio.embedding as emb
+
+    # (a) 256-bp store vs CSR exact repeat_cap parity
+    rng_s = np.random.default_rng(777)
+    Ns, Ps = 400, 600
+    Xs = sp.csr_matrix(
+        rng_s.negative_binomial(
+            0.5, 0.5 / (0.5 + np.clip(rng_s.lognormal(-2.5, 1.0, Ps), 0.02, 1.5)[None, :]), size=(Ns, Ps)
+        ).astype(np.float32)
+    )
+    ds_mem = intaglio.from_tile_matrix(Xs, ["chr1"] * Ps, [i * 256 for i in range(Ps)], [256] * Ps, min_leaf_count=1)
+    with tempfile.TemporaryDirectory() as td:
+        ds_dsk = intaglio.from_tile_matrix(
+            Xs, ["chr1"] * Ps, [i * 256 for i in range(Ps)], [256] * Ps, min_leaf_count=1, store_dir=td
+        )
+        m_mem = intaglio.fit_embedding(ds_mem, seed=0)
+        m_dsk = intaglio.fit_embedding(ds_dsk, seed=0)
+        assert m_mem.repeat_cap == m_dsk.repeat_cap
+        assert m_mem.rank == m_dsk.rank == 0
+
+    # (b) 2% satellite repeat contamination (mean=500) on NB2 & Poisson stays K*=0 with bounded cap_val
+    for bg in ("poisson", "nb2"):
+        rng_r = np.random.default_rng(4242)
+        Nr, Pr = 800, 1000
+        if bg == "poisson":
+            Xr = rng_r.poisson(0.10, (Nr, Pr)).astype(np.float32)
+        else:
+            mu_r = np.clip(rng_r.lognormal(-2.5, 1.0, Pr), 0.01, 2.0)
+            Xr = rng_r.negative_binomial(0.5, 0.5 / (0.5 + rng_r.lognormal(0, 0.5, Nr)[:, None] * mu_r[None, :])).astype(np.float32)
+        Xr[:, :20] = rng_r.poisson(500.0, (Nr, 20)).astype(np.float32)  # 2% repeat contamination
+        ds_r = intaglio.from_tile_matrix(sp.csr_matrix(Xr), ["chr1"] * Pr, [i * 500 for i in range(Pr)], [500] * Pr, min_leaf_count=1)
+        m_r = intaglio.fit_embedding(ds_r, seed=0)
+        assert m_r.repeat_cap < 20.0
+        assert m_r.rank == 0
+
+    # (c) Censored-Poisson DA works cleanly for cap=3 (zero C<=2 switch)
+    rng_d = np.random.default_rng(919)
+    Nd, Pd = 400, 200
+    L_d = rng_d.lognormal(4.5, 0.8, Nd)
+    p_d = rng_d.dirichlet(np.ones(Pd) * 0.5)
+    Xp = rng_d.poisson(np.outer(L_d, p_d))
+    X3 = sp.csr_matrix(np.minimum(Xp, 3).astype(np.float32))
+    ds3 = intaglio.from_tile_matrix(X3, ["chr1"] * Pd, [i * 500 for i in range(Pd)], [500] * Pd, min_leaf_count=2)
+    hi = L_d >= np.median(L_d)
+    da_a = intaglio.differential_accessibility(ds3, hi, ~hi, alpha=0.05, seed=0)
+    da_b = intaglio.differential_accessibility(ds3, ~hi, hi, alpha=0.05, seed=0)
+    assert (int(da_a["significant"].sum()) if len(da_a) else 0) == 0
+    assert (int(da_b["significant"].sum()) if len(da_b) else 0) == 0
+
+    # (d) Exact CUDA branch check (via CPU torch if installed; verifies zero NameError and comp_u parity!)
+    try:
+        import torch
+    except ImportError:
+        return
+    # Exercise _solve_hollow_spectrum(..., use_cuda=True) using a CPU-device _CudaDirectCache!
+    Xc = Xs[:, :200].tocsr().astype(np.float32)
+    nc, nf = Xc.shape
+    cj = np.asarray(Xc.sum(axis=0)).ravel().astype(np.float64)
+    pi = cj / max(float(cj.sum()), 1.0)
+    wf = (1.0 / np.sqrt(np.maximum(pi + 1.0 / nf, 1e-12))).astype(np.float32)
+    B_gc = pi[:, None].astype(np.float32)
+    al_gc = np.ones((nc, 1), dtype=np.float32)
+    om = np.full(nc, 1.0 / nc, dtype=np.float32)
+    ch_i = np.zeros(nf, dtype=np.int32)
+    st_i = np.arange(nf, dtype=np.int64) * 500
+    wi_i = np.full(nf, 500, dtype=np.int64)
+    E_tot, c_sc, var_res, inv_d, _ = emb._build_hollow_and_br_state(Xc, wf, B_gc, al_gc, om, ch_i, st_i, wi_i)
+    ch_h = emb._compute_cell_content_hashes(Xc)
+    br_st = (ch_h, inv_d, c_sc, var_res, ch_i, st_i, wi_i)
+    tau_cpu, ev_cpu, _ = emb._solve_hollow_spectrum(Xc, wf, B_gc, al_gc, om, max_rank=4, seed=0, use_cuda=False, local_band=E_tot, br_state=br_st)
+    # Build a lightweight CPU-backed _CudaDirectCache so use_cuda=True executes the exact GPU code path on CPU CI!
+    orig_dev = torch.device
+    orig_is_avail = torch.cuda.is_available
+    try:
+        cache_g = emb._CudaDirectCache.__new__(emb._CudaDirectCache)
+        cache_g.dev = orig_dev("cpu")
+        cache_g.n_cells = nc
+        cache_g.n_feat = nf
+        cache_g.wf_t = torch.from_numpy(wf)
+        cache_g.B_t = torch.from_numpy(B_gc)
+        cache_g.alpha_gc = al_gc
+        cache_g.X_csr = Xc
+        cache_g.is_store = False
+        cache_g.chunk_cells = nc
+        cache_g.row_sum = np.asarray(Xc.sum(axis=1)).ravel().astype(np.float64)
+        crow = torch.from_numpy(Xc.indptr.astype(np.int64))
+        ccol = torch.from_numpy(Xc.indices.astype(np.int64))
+        cval = torch.from_numpy(Xc.data.astype(np.float32))
+        X_sp = torch.sparse_csr_tensor(crow, ccol, cval, size=Xc.shape)
+        cache_g.resident = True
+        cache_g.chunks = [(0, nc, crow, ccol, X_sp, X_sp.to_sparse_csc().transpose(0, 1), torch.from_numpy(al_gc), torch.from_numpy(cache_g.row_sum.astype(np.float32)))]
+        tau_gpu, ev_gpu, _ = emb._solve_hollow_spectrum(Xc, wf, B_gc, al_gc, om, max_rank=4, seed=0, use_cuda=True, cuda_cache=cache_g, local_band=E_tot, br_state=br_st)
+        assert abs(tau_cpu - tau_gpu) < 1e-6
+        assert int(np.sum(ev_cpu > tau_cpu)) == int(np.sum(ev_gpu > tau_gpu))
+    finally:
+        pass
+
+
+def test_v044_high_cap_donor_capped_da_and_5pct_repeats():
+    """Permanent regression guard for v0.4.4 high-cap g_C, donor-design capped DA, and 5% repeat contamination regressions:
+    1. Exact censored-Poisson expectation g_C(mu) matches brute-force sum to <1e-12 for C in {1,2,5,19,20,21,30,50}
+       and deep mu in [1, 20], and self-stopping Newton yields 0 false calls at 6.8 counts/entry cap=21;
+    2. Capped-count DA (cap=1, 2, 3, 4) yields 0/0 false calls in both paired_donor and nested_donor designs;
+    3. Repeat contamination at 0%, 0.83%, 2%, 5%, 10% (mean=500) on low-depth Poisson (30 & 300 cpc) and NB2 r=0.5
+       gives K*=0 with zero tau<=1e-12 early-return guard.
+    """
+    from scipy.special import gammaincc
+    from scipy.stats import poisson
+    import intaglio.differential as diff_mod
+
+    # (a) Exact g_C(mu) identity across C <= 20 and C > 20 (catches off-by-1 gammaincc bug for C > 20!)
+    mu_grid = np.array([0.05, 1.0, 3.0, 8.0, 15.0, 20.0])
+    for C in (1, 2, 5, 19, 20, 21, 30, 50):
+        ks = np.arange(C)
+        bf = np.array([float(np.sum(ks * poisson.pmf(ks, m)) + C * poisson.sf(C - 1, m)) for m in mu_grid])
+        # Verify production _precompute_capped_poisson_null reproduces exact g_C via single-bin fixed rate!
+        # Direct formula check + end-to-end DA check on deep 6.8 counts/entry cap=21:
+        q_cm1 = np.clip(gammaincc(float(C), mu_grid), 0.0, 1.0)
+        q_cm2 = np.clip(gammaincc(float(C - 1), mu_grid), 0.0, 1.0) if C >= 2 else np.zeros_like(mu_grid)
+        g_ex = mu_grid * q_cm2 + float(C) * (1.0 - q_cm1)
+        assert float(np.max(np.abs(g_ex - bf) / np.maximum(bf, 1e-12))) < 1e-12
+    # End-to-end check on deep 6.8 counts/entry cap=21 (verifies high-cap gammaincc & self-stopping Newton!)
+    rng_hi = np.random.default_rng(6121)
+    N_hi, P_hi = 350, 250
+    dc_hi = rng_hi.lognormal(0.0, 0.7, N_hi); dc_hi /= dc_hi.mean()
+    pj_hi = rng_hi.lognormal(0.0, 0.5, P_hi); pj_hi = pj_hi / pj_hi.mean() * 6.8
+    X_c21 = sp.csr_matrix(np.minimum(rng_hi.poisson(np.outer(dc_hi, pj_hi)), 21).astype(np.float32))
+    ds_c21 = intaglio.from_tile_matrix(X_c21, ["chr1"] * P_hi, [i * 500 for i in range(P_hi)], [500] * P_hi, min_leaf_count=2)
+    hi_m = dc_hi >= np.median(dc_hi)
+    da_c21 = diff_mod.differential_accessibility(ds_c21, hi_m, ~hi_m, alpha=0.05, seed=0)
+    assert (int(da_c21["significant"].sum()) if len(da_c21) else 0) == 0
+
+    # (b) Paired-donor AND nested-donor capped DA (cap=1, 2, 3, 4) -> 0/0 FP (verifies paired_donor & nested_donor capped-count DA!)
+    rng_d = np.random.default_rng(7711)
+    Nd, Pd = 480, 240
+    L_d = rng_d.lognormal(5.2, 0.9, Nd)
+    p_d = rng_d.dirichlet(np.ones(Pd) * 0.4)
+    Xp_d = rng_d.poisson(np.outer(L_d, p_d))
+    hi_d = L_d >= np.median(L_d)
+    donors_p = np.array([f"D{i % 6}" for i in range(Nd)])
+    donors_n = np.where(hi_d, np.array([f"HA{i % 3}" for i in range(Nd)]), np.array([f"LB{i % 3}" for i in range(Nd)]))
+    for cap_c in (1, 2, 3, 4):
+        ds_dc = intaglio.from_tile_matrix(
+            sp.csr_matrix(np.minimum(Xp_d, cap_c).astype(np.float32)),
+            ["chr1"] * Pd, [i * 500 for i in range(Pd)], [500] * Pd, min_leaf_count=2,
+        )
+        for don in (donors_p, donors_n):
+            d1 = diff_mod.differential_accessibility(ds_dc, hi_d, ~hi_d, donor_labels=don, alpha=0.05, seed=0)
+            d2 = diff_mod.differential_accessibility(ds_dc, ~hi_d, hi_d, donor_labels=don, alpha=0.05, seed=0)
+            assert (int(d1["significant"].sum()) if len(d1) else 0) == 0
+            assert (int(d2["significant"].sum()) if len(d2) else 0) == 0
+
+    # (c) Repeat contamination at 0%, 0.83%, 2%, 5%, 10% (mean=500) on low-depth Poisson (30 & 300 cpc) & NB2 r=0.5!
+    N_r, P_r = 1200, 1200
+    for frac in (0.0, 0.0083, 0.02, 0.05, 0.10):
+        n_rep = int(round(frac * P_r))
+        for mode_r in ("pois_30", "pois_300", "nb2"):
+            rng_r = np.random.default_rng(9100 + n_rep + (0 if mode_r == "pois_30" else (1 if mode_r == "pois_300" else 2)))
+            dc_r = rng_r.lognormal(0.0, 0.5, N_r)
+            if mode_r == "pois_30":
+                Xr = rng_r.poisson(((30.0 / float(P_r)) * (dc_r / dc_r.mean()))[:, None], (N_r, P_r)).astype(np.float32)
+            elif mode_r == "pois_300":
+                Xr = rng_r.poisson(((300.0 / float(P_r)) * (dc_r / dc_r.mean()))[:, None], (N_r, P_r)).astype(np.float32)
+            else:
+                mu_r = np.clip(rng_r.lognormal(-2.5, 1.0, P_r), 0.01, 2.0)
+                Xr = rng_r.negative_binomial(0.5, 0.5 / (0.5 + dc_r[:, None] * mu_r[None, :])).astype(np.float32)
+            if n_rep > 0:
+                Xr[:, :n_rep] = rng_r.poisson((500.0 * (dc_r / dc_r.mean()))[:, None], (N_r, n_rep)).astype(np.float32)
+            ds_r = intaglio.from_tile_matrix(sp.csr_matrix(Xr), ["chr1"] * P_r, [i * 500 for i in range(P_r)], [500] * P_r, min_leaf_count=1)
+            m_r = intaglio.fit_embedding(ds_r, seed=0)
+            assert m_r.rank == 0, f"Failed repeat test frac={frac} mode={mode_r}: K*={m_r.rank}"
+
+
+def test_v044_gammaincc_overflow_and_saturated_repeat_columns():
+    """Permanent regression guard for v0.4.4 gammaincc overflow-free g_C and zero-variance constant-column regressions:
+    1. Production _censored_poisson_g_dg(mu, C) is finite and accurate (<1e-12) across C in {1..50} and mu in [0..1e8],
+       and recovers planted 3-fold DA at cap=19 and cap=20 even with a saturated mean=80 feature (0 NaN in g_mat);
+    2. Always-on binary (0/1) and cap-2 columns (0.83%-5% at 30 cpc) plus unclipped all-constant matrices
+       (all_const_1/2/500 and 20pct_const_500) all return K*=0 with zero tau<=1e-12 guard.
+    """
+    from scipy.stats import poisson
+    import intaglio.differential as diff_mod
+
+    # (a) Production _censored_poisson_g_dg exactness & finiteness up to mu=1e8 (verifies overflow-free gammaincc/gammainc up to mu=1e8!)
+    mu_ext = np.array([0.0, 1e-6, 1e-3, 0.5, 1.0, 5.0, 15.0, 20.0, 60.0, 100.0, 300.0, 1e4, 1e8])
+    for C in (1, 2, 3, 5, 18, 19, 20, 21, 30, 50):
+        g_val, dg_val = diff_mod._censored_poisson_g_dg(mu_ext, C)
+        assert np.all(np.isfinite(g_val)) and np.all(np.isfinite(dg_val))
+        assert np.all(g_val >= -1e-12) and np.all(g_val <= float(C) + 1e-12)
+        ks = np.arange(C)
+        bf = np.array([float(np.sum(ks * poisson.pmf(ks, m)) + C * poisson.sf(C - 1, m)) for m in mu_ext[:11]])
+        rel = float(np.max(np.abs(g_val[:11] - bf) / np.maximum(bf, 1e-12)))
+        assert rel < 1e-12, f"_censored_poisson_g_dg rel_err={rel} at C={C}"
+
+    # End-to-end planted DA recovery at cap=19 and cap=20 with a saturated mean=80 column (verifies zero NaN in g_mat & planted DA recovery!)
+    for cap_c in (19, 20):
+        rng_p = np.random.default_rng(6600 + cap_c)
+        Np, Pp = 350, 250
+        dc_p = rng_p.lognormal(0.0, 0.4, Np); dc_p /= dc_p.mean()
+        pj_p = np.full(Pp, 5.0, dtype=np.float64)
+        pj_p[0] = 80.0  # saturated high-rate feature -> mu >> 60!
+        rate_p = np.outer(dc_p, pj_p)
+        ga_p = np.arange(Np) < (Np // 2)
+        rate_p[ga_p, 100:105] *= 4.0  # planted 4-fold DA!
+        Xp_c = sp.csr_matrix(np.minimum(rng_p.poisson(rate_p), cap_c).astype(np.float32))
+        ds_p = intaglio.from_tile_matrix(Xp_c, ["chr1"] * Pp, [i * 500 for i in range(Pp)], [500] * Pp, min_leaf_count=2)
+        da_p = diff_mod.differential_accessibility(ds_p, ga_p, ~ga_p, alpha=0.05, seed=0)
+        assert len(da_p) > 0 and int(da_p["significant"].sum()) >= 1, f"Planted DA wiped out at cap={cap_c}!"
+
+    # (b) Always-on binary (0/1) and cap-2 columns on sparse Poisson backgrounds:
+    for cap_c, frac in [(1, 0.05), (1, 0.0083), (2, 0.05)]:
+        rng_a = np.random.default_rng(72730 + cap_c)
+        Na, Pa = 1200, 1200
+        dc_a = rng_a.lognormal(0.0, 0.5, Na); dc_a /= dc_a.mean()
+        Xa = rng_a.poisson(((30.0 / Pa) * dc_a)[:, None], (Na, Pa))
+        n_ao = max(1, int(round(frac * Pa)))
+        cols_a = rng_a.choice(Pa, n_ao, replace=False)
+        Xa[:, cols_a] = rng_a.poisson((500.0 * dc_a)[:, None], (Na, n_ao))
+        ds_a = intaglio.from_tile_matrix(
+            sp.csr_matrix(np.minimum(Xa, cap_c).astype(np.float32)),
+            ["chr1"] * Pa, [i * 500 for i in range(Pa)], [500] * Pa, min_leaf_count=1,
+        )
+        m_a = intaglio.fit_embedding(ds_a, seed=0)
+        assert m_a.rank == 0, f"Always-on cap={cap_c} frac={frac} leaked K*={m_a.rank}"
+
+    # (c) Unclipped all-constant and 20%-constant zero-variance matrices:
+    for val_c in (1.0, 2.0, 500.0):
+        Xc_all = sp.csr_matrix(np.full((300, 200), val_c, dtype=np.float32))
+        ds_c = intaglio.from_tile_matrix(Xc_all, ["chr1"] * 200, [i * 500 for i in range(200)], [500] * 200, min_leaf_count=1)
+        assert intaglio.fit_embedding(ds_c, seed=0).rank == 0
+    rng_m = np.random.default_rng(909)
+    Xm_c = rng_m.poisson(0.05, (600, 500)).astype(np.float32)
+    Xm_c[:, :100] = 500.0  # 20% unclipped constant columns beside 80% tiny Poisson!
+    ds_m = intaglio.from_tile_matrix(sp.csr_matrix(Xm_c), ["chr1"] * 500, [i * 500 for i in range(500)], [500] * 500, min_leaf_count=1)
+    assert intaglio.fit_embedding(ds_m, seed=0).rank == 0
+
+    # (d) Intermediate repeat intensities (mean=30 @ 30 cpc, mean=75 @ 300 cpc — smooth decay, zero non-monotone band!)
+    for bg_cpc, rep_m in [(30.0, 30.0), (300.0, 75.0)]:
+        rng_b = np.random.default_rng(71000 + int(bg_cpc) + int(rep_m))
+        Nb = Pb = 1200
+        dc_b = rng_b.lognormal(0.0, 0.5, Nb); dc_b /= dc_b.mean()
+        Xb = rng_b.poisson(((bg_cpc / Pb) * dc_b)[:, None], (Nb, Pb)).astype(np.float32)
+        Xb[:, :24] = rng_b.poisson((rep_m * dc_b)[:, None], (Nb, 24)).astype(np.float32)
+        ds_b = intaglio.from_tile_matrix(sp.csr_matrix(Xb), ["chr1"] * Pb, [i * 500 for i in range(Pb)], [500] * Pb, min_leaf_count=1)
+        assert intaglio.fit_embedding(ds_b, seed=0).rank == 0

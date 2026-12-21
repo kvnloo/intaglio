@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import gzip
+import math
 import os
 import re
 import shutil
@@ -53,6 +54,8 @@ class ChromatinDataset:
     shard_dir: Optional[str] = None          # binary per-chrom shards for 1bp footprinting / Tn5 bias
     fasta_path: Optional[str] = None
     sample_labels: Optional[np.ndarray] = None  # (n_cells,) sample/batch labels from multi-sample ingest
+    count_fano_scale: float = 1.0  # data-driven baseline Fano factor a0 >= 1.0 from V(mu) = (a0 + a1*mu)*mu
+    count_disp_slope: float = 0.0  # data-driven quadratic overdispersion slope a1 >= 0.0 from V(mu) = (a0 + a1*mu)*mu
     _temp_shard_owned: bool = False
 
     def __post_init__(self) -> None:
@@ -675,6 +678,119 @@ def ingest_samples(
     return ds_out
 
 
+
+def _estimate_noise_variance_function(
+    X_csr: sp.csr_matrix,
+    bio_var_j: Optional[np.ndarray] = None,
+) -> Tuple[float, float]:
+    """Estimate the empirical count noise variance function V(mu) = (a0 + a1 * mu) * mu in O(nnz).
+
+    Computes Bessel-corrected per-feature residual variance var_j = (N/(N-1)) * sum_i (X_ij - mu_ij)^2
+    and effective rate mu_tilde_j = sum_i mu_ij^2 / sum_i mu_ij across active features (nnz_j >= 2).
+    Stratifies features into quantile bins of mu_tilde_j, computes the exact unbiased count-weighted
+    pooled Fano ratio sum(var_j) / sum(c_j) and weighted rate in each bin (avoiding small-n median
+    downward bias on skewed chi-squared ratios), and fits phi(mu) = a0 + a1 * mu (a0 >= 1, a1 >= 0)
+    via robust Theil-Sen median pairwise slope.
+
+    Scale-equivariant for overdispersed/paired matrices (a0 > 1; floored at a0 >= 1 for unit/sub-Poisson
+    inputs), with zero even-parity branch, zero rank cap, and exact CSR / CompactChromatinStore parity.
+    """
+    n_cells, n_feat = X_csr.shape
+    if n_cells < 4 or n_feat < 4 or X_csr.nnz < 20:
+        return 1.0, 0.0
+    ni = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
+    cj = np.asarray(X_csr.sum(axis=0)).ravel().astype(np.float64)
+    S = float(cj.sum())
+    if S <= 0.0:
+        return 1.0, 0.0
+    pi = cj / S
+    if isinstance(X_csr, CompactChromatinStore):
+        s_x2 = np.zeros(n_feat, dtype=np.float64)
+        s_nx = np.zeros(n_feat, dtype=np.float64)
+        nnz_j = np.zeros(n_feat, dtype=np.int64)
+        for r0, r1, Xc in X_csr.iter_row_chunks(32768, dtype=np.float32):
+            if Xc.nnz == 0:
+                continue
+            X2c = Xc.copy()
+            X2c.data = X2c.data.astype(np.float64) ** 2
+            s_x2 += np.asarray(X2c.sum(axis=0)).ravel()
+            s_nx += np.asarray(ni[r0:r1] @ Xc).ravel()
+            nnz_j += np.bincount(Xc.indices, minlength=n_feat)
+        s_xmu = pi * s_nx
+    else:
+        X2 = X_csr.copy()
+        X2.data = X2.data.astype(np.float64) ** 2
+        s_x2 = np.asarray(X2.sum(axis=0)).ravel()
+        s_xmu = pi * np.asarray(ni @ X_csr).ravel()
+        nnz_j = np.bincount(X_csr.indices, minlength=n_feat)
+    sum_n2 = float(np.sum(ni * ni))
+    bessel = float(n_cells) / max(float(n_cells - 1), 1.0)
+    var_j = np.maximum(s_x2 - 2.0 * s_xmu + (pi * pi) * sum_n2, 0.0) * bessel
+    if bio_var_j is not None:
+        var_j = np.maximum(var_j - np.asarray(bio_var_j, dtype=np.float64) * bessel, 0.0)
+    mu_t = pi * (sum_n2 / S)
+
+    ok = (nnz_j >= 2) & (cj > 0.0)
+    if int(ok.sum()) < 5:
+        return 1.0, 0.0
+    x = mu_t[ok]
+    vj = var_j[ok]
+    c_ok = cj[ok]
+
+    n_bins = min(16, max(1, int(x.size // 40)))
+    if n_bins == 1:
+        return max(1.0, float(vj.sum() / max(float(c_ok.sum()), 1e-30))), 0.0
+    edges = np.unique(np.quantile(x, np.linspace(0.0, 1.0, n_bins + 1)))
+    if edges.size < 3:
+        return max(1.0, float(vj.sum() / max(float(c_ok.sum()), 1e-30))), 0.0
+
+    def _wmed(vals: np.ndarray, weights: np.ndarray) -> float:
+        o = np.argsort(vals)
+        v = vals[o]
+        w = np.maximum(weights[o], 0.0)
+        tot_w = float(w.sum())
+        if tot_w <= 0.0:
+            return float(np.median(v))
+        cw = np.cumsum(w)
+        return float(v[min(int(np.searchsorted(cw, 0.5 * tot_w)), v.size - 1)])
+
+    bx_l, by_l, bw_l = [], [], []
+    for b in range(edges.size - 1):
+        m = (x >= edges[b]) & (x <= edges[b + 1] if b == edges.size - 2 else x < edges[b + 1])
+        if int(m.sum()) >= 5:
+            c_m = float(np.sum(c_ok[m]))
+            if c_m > 0.0:
+                bx_l.append(float(np.sum(c_ok[m] * x[m]) / c_m))
+                by_l.append(float(np.sum(vj[m]) / c_m))
+                bw_l.append(c_m)
+    if len(bx_l) == 0:
+        return max(1.0, float(vj.sum() / max(float(c_ok.sum()), 1e-30))), 0.0
+    bx = np.asarray(bx_l, dtype=np.float64)
+    by = np.asarray(by_l, dtype=np.float64)
+    bw = np.asarray(bw_l, dtype=np.float64)
+    if bx.size < 2 or float(bx.max() - bx.min()) < 1e-9:
+        return max(1.0, _wmed(by, bw)), 0.0
+
+    # Lever-arm weighted Theil-Sen median pairwise slope: weight pair (i,j) by |dx_ij| * sqrt(bw_i * bw_j)
+    # so clustered tiny-dx bins never amplify noise over full-span rate differences (exact on NB2 & constant-Fano!).
+    dx = bx[None, :] - bx[:, None]
+    dy = by[None, :] - by[:, None]
+    iu, ju = np.triu_indices(bx.size, k=1)
+    d_pair = dx[iu, ju]
+    valid_p = d_pair > 1e-9
+    if np.any(valid_p):
+        slopes = dy[iu, ju][valid_p] / d_pair[valid_p]
+        pw = d_pair[valid_p] * np.sqrt(bw[iu][valid_p] * bw[ju][valid_p])
+        a1 = max(0.0, _wmed(slopes, pw))
+    else:
+        a1 = 0.0
+    a0 = _wmed(by - a1 * bx, bw)
+    if a0 < 1.0:
+        a0 = 1.0
+        a1 = max(0.0, _wmed((by - 1.0) / np.maximum(bx, 1e-12), bx * bw))
+    return float(a0), float(a1)
+
+
 def from_tile_matrix(
     X: sp.spmatrix,
     chroms_per_feature: Sequence[str],
@@ -687,9 +803,25 @@ def from_tile_matrix(
     store_dir: Optional[str | Path] = None,
 ) -> ChromatinDataset:
     """Wrap any sparse cell x tile/region matrix directly into INTAGLIO's peak-free ChromatinDataset."""
-    X_csr = X.tocsr() if not sp.isspmatrix_csr(X) else X
+    X_csr = X.tocsr() if not sp.isspmatrix_csr(X) else X.copy()
     if X_csr.dtype != np.float32:
         X_csr = X_csr.astype(np.float32)
+    if not X_csr.has_canonical_format:
+        X_csr.sum_duplicates()
+        X_csr.sort_indices()
+    if X_csr.nnz > 0:
+        d_raw = X_csr.data
+        if (not np.all(np.isfinite(d_raw))) or bool(np.any(d_raw < 0.0)):
+            raise ValueError(
+                "INTAGLIO requires raw non-negative count (fragment, insertion, or binary 0/1) matrices; "
+                "received negative or non-finite values. Pass raw counts instead."
+            )
+        if bool(np.any(np.abs(d_raw.astype(np.float64) - np.rint(d_raw.astype(np.float64))) > 1e-4)):
+            raise ValueError(
+                "INTAGLIO requires raw non-negative count (fragment, insertion, or binary 0/1) matrices; "
+                "received non-integer continuous float values (such as log1p-normalized or TF-IDF entries). "
+                "Pass raw integer counts instead."
+            )
     n_cells, n_feat = X_csr.shape
     bc_arr = np.array([f"cell_{i}" for i in range(n_cells)], dtype=str) if barcodes is None else np.asarray(barcodes, dtype=str)
 
@@ -697,6 +829,9 @@ def from_tile_matrix(
     st_arr = np.asarray(starts_per_feature, dtype=np.int64)
     wd_arr = np.asarray(widths_per_feature, dtype=np.int32)
     gc_arr = np.full(n_feat, 0.5, dtype=np.float32) if feature_gc is None else np.asarray(feature_gc, dtype=np.float32)
+
+    count_fano, count_disp_slope = _estimate_noise_variance_function(X_csr)
+    inv_fano = 1.0 / count_fano
 
     col_tot = np.asarray(X_csr.sum(axis=0)).ravel()
     keep = col_tot >= min_leaf_count
@@ -709,11 +844,11 @@ def from_tile_matrix(
     wd_arr = wd_arr[keep]
     gc_arr = gc_arr[keep]
 
-    uniq_chroms = list(dict.fromkeys(chr_arr.tolist()))
+    uniq_chroms = sorted(set(chr_arr.tolist()), key=lambda s: tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"(\d+)", s)))
     chr_to_id = {c: i for i, c in enumerate(uniq_chroms)}
     cid_arr = np.array([chr_to_id[c] for c in chr_arr], dtype=np.int32)
 
-    order = np.lexsort((st_arr, cid_arr))
+    order = np.lexsort((wd_arr, st_arr, cid_arr))
     X_csr = X_csr[:, order].tocsr()
     cid_arr = cid_arr[order]
     st_arr = st_arr[order].astype(np.int64)
@@ -725,7 +860,7 @@ def from_tile_matrix(
         m = cid_arr == i
         chrom_lengths[c] = int((st_arr[m] + wd_arr[m].astype(np.int64)).max()) if np.any(m) else 0
 
-    cell_nfrag = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
+    cell_nfrag = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64) * inv_fano
     x_gc = 2.0 * gc_arr.astype(np.float64) - 1.0
     P_gc = np.column_stack([
         np.ones_like(x_gc),
@@ -733,7 +868,7 @@ def from_tile_matrix(
         0.5 * (3.0 * x_gc ** 2 - 1.0),
         0.5 * (5.0 * x_gc ** 3 - 3.0 * x_gc),
     ])
-    cell_gc_moments = np.asarray(X_csr @ P_gc, dtype=np.float64)
+    cell_gc_moments = np.asarray(X_csr @ P_gc, dtype=np.float64) * inv_fano
 
     med_w = int(np.median(wd_arr)) if wd_arr.size > 0 else 256
     physics = FragmentPhysics(
@@ -761,6 +896,8 @@ def from_tile_matrix(
         shard_dir=None,
         fasta_path=None,
         sample_labels=np.asarray(sample_labels, dtype=str) if sample_labels is not None else None,
+        count_fano_scale=float(count_fano),
+        count_disp_slope=float(count_disp_slope),
     )
     if store_dir is not None:
         ds.to_compact_store(store_dir=store_dir, build_csc=True)

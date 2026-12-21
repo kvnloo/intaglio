@@ -49,7 +49,8 @@ def link_enhancers_to_genes(
 
     # 1. Fit per-cell Stieltjes degree-3 GC tilts in ONE consistent coordinate basis
     eta, _, _, _, st_params = fit_cell_gc_tilts(dataset, use_huber_background=True)
-    cell_depth_full = np.asarray(X_in.sum(axis=1)).ravel().astype(np.float64)
+    inv_fano_lk = 1.0 / max(float(getattr(dataset, "count_fano_scale", 1.0)), 1.0)
+    cell_depth_full = np.asarray(X_in.sum(axis=1)).ravel().astype(np.float64) * inv_fano_lk
     tot_depth_full = max(float(cell_depth_full.sum()), 1.0)
 
     # 2. Build element matrix X_el (either user elements_df or active genomic leaves)
@@ -87,7 +88,7 @@ def link_enhancers_to_genes(
         if not el_cids:
             return pd.DataFrame(columns=_EMPTY_LINK_COLS)
         M_el = sp.csc_matrix(
-            (np.ones(sum(r.size for r in rows_m), dtype=np.float32), (np.concatenate(rows_m), np.concatenate(cols_m))),
+            (np.full(sum(r.size for r in rows_m), np.float32(inv_fano_lk), dtype=np.float32), (np.concatenate(rows_m), np.concatenate(cols_m))),
             shape=(n_leaves, len(el_cids)),
         )
         if is_store:
@@ -99,14 +100,17 @@ def link_enhancers_to_genes(
         el_en = np.array(el_en, dtype=np.int64)
         el_gc = np.array(el_gc_list, dtype=np.float64)
     else:
-        col_tot = np.asarray(X_in.sum(axis=0)).ravel()
+        col_tot = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64) * inv_fano_lk
         active = col_tot >= max(5.0, float(np.median(col_tot[col_tot > 0])) if np.any(col_tot > 0) else 5.0)
         if not np.any(active):
             active = col_tot > 0
         sel = np.flatnonzero(active)
         if sel.size == 0:
             return pd.DataFrame(columns=_EMPTY_LINK_COLS)
-        X_el = X_in.tocsc_cols(sel) if is_store else X_in[:, sel].tocsc()
+        X_el = (X_in.tocsc_cols(sel) if is_store else X_in[:, sel].tocsc()).astype(np.float32)
+        if inv_fano_lk < 1.0 - 1e-9 and X_el.nnz > 0:
+            X_el = X_el.copy()
+            X_el.data *= np.float32(inv_fano_lk)
         el_cids = dataset.leaf_chrom_idx[sel].astype(np.int32)
         el_st = dataset.leaf_start_bp[sel].astype(np.int64)
         el_en = el_st + dataset.leaf_width_bp[sel].astype(np.int64)
@@ -209,7 +213,7 @@ def link_enhancers_to_genes(
         if not cand_genes:
             return pd.DataFrame(columns=_EMPTY_LINK_COLS)
         M_tss = sp.csc_matrix(
-            (np.ones(sum(r.size for r in rows_t), dtype=np.float32), (np.concatenate(rows_t), np.concatenate(cols_t))),
+            (np.full(sum(r.size for r in rows_t), np.float32(inv_fano_lk), dtype=np.float32), (np.concatenate(rows_t), np.concatenate(cols_t))),
             shape=(n_leaves, len(cand_genes)),
             dtype=np.float32,
         )

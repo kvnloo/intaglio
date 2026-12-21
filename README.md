@@ -1,4 +1,4 @@
-# INTAGLIO v0.4.0
+# INTAGLIO v0.4.4
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -10,23 +10,35 @@ https://github.com/user-attachments/assets/49beee65-f606-451d-a81a-c7f1ca1f0741
 
 INTAGLIO (`intaglio-atac`) combines peak-free element calling, chromatin embedding, footprinting, and motif scoring into one inhomogeneous Poisson point-process model (an alternative to MACS2/3, Signac/ArchR/SnapATAC2, and chromVAR — on embedding purity, replacing SnapATAC2 holds on the internal table below, not on the independent 13-dataset set; see Known issues and Independent Open Benchmark).
 
-It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse **fragment-count** tile matrices, with zero tuning knobs (for matrices storing 2 Tn5 insertions per fragment, see Known issues below).
+It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse fragment-, insertion-, and overdispersed count matrices, with zero tuning knobs.
 
 ![INTAGLIO embedding and 10x depth invariance](figures/fig1_embedding_depth_invariance.png)
 
 
-## Known issues (0.4.3)
+## What's new in v0.4.4
 
-- **Binary (0/1) and normalized matrices:** `differential_accessibility()` assumes linear counts and produces false calls from sequencing depth alone when given a binary (0 or 1) matrix: on Buenrostro 2018 (2,034 cells × 465,536 peaks raw; default `from_tile_matrix` `min_leaf_count=2`), 115 of 405,743 features falsely called in both comparison orders on a depth-preserving Poisson null, 3 of 420,926 in both orders on 10x rising-depth thinned real data, and 5 of 373,720 in one order (0 in the other) on 50/50 25%-thinned real data (while `fit_embedding()` remains at rank 0 on those binary nulls). `from_tile_matrix()` also accepts non-integer `log1p`-normalized floats silently with no warning or error (giving 2 false calls in both orders on the depth-preserving null, and 0 and 1 on the 10x thinned null). Use raw integer counts; fixes (accounting for the saturation cap in differential accessibility and rejecting non-integer continuous floats with a clear error) are going into 0.4.4.
-- **Tn5 insertion-count matrices (2 per fragment) cause rank explosion:** INTAGLIO's hollow Poisson diagonal subtraction assumes unit-dispersion **fragment** counts. Many public GEO/10x/Signac/SnapATAC2 peak and window matrices store **Tn5 insertion counts** (2 cuts per fragment: 82–95% of nonzero entries are even, 61–79% equal to 2). On those matrices, uncapped `K*` explodes (1,026 on *Arabidopsis*, 1,158 on `BMMC s1d1` 6k, 2,248 on BMMC 4-batch 23k, 2,856 on *Drosophila* 23k), dropping 15-NN purity by 7 to 23 pp and timing out past 3,600 s on `BMMC 69k` (31.8 GB RSS) and `Cusanovich 45k` (51.3 GB RSS). Until fixed, check the fraction of even nonzeros and pass fragment-rounded counts `ceil(X / 2)` (see the diagnostic table below) or use raw fragment files:
-  ```python
-  import numpy as np
-  nnz = X.data  # for scipy.sparse CSR/CSC
-  print('frac even:', np.mean((nnz % 2) == 0))  # ~0.82-0.95 -> insertion counts; pass (X / 2).ceil()
-  ```
-- **Conservative `link_genes()` and slow deep DA:** On unseen `pbmc_unsorted_3k` (3.39M pairs, smallest q = 0.057, 122 at q <= 0.10) and `BMMC s1d1` (125,872 pairs), `link_genes()` returns 0 significant links at q <= 0.05 (with 0 null false links on a trans-chromosomal null). On deep Chromium X PBMC 10k (~3M leaves), `differential_accessibility()` exceeded 1,470 s wall time.
-- **Ultra-low coverage and rank jitter:** On Chen 2019 ultra-low coverage (250 and 1,000 fragments/cell, 6 classes), INTAGLIO under-selects rank (`K*` = 2 and 3), trailing SnapATAC2 ARI by −23.8 pp (0.2207 vs. 0.4584) and −25.7 pp (0.6869 vs. 0.9441). Across 5 seeds (0, 1, 2, 7, 42), purity is tight (±0.0003–0.0027) while `K*` shifts slightly (14 to 13 on PBMC 3k; 85 to 89 on Buenrostro 2018; 15-NN Jaccard 0.489–0.647).
-- **Overdispersed noise and element breadth:** On synthetic overdispersed IID integer noise (Poisson(1.2) + 1, Fano 2.63, 1,000 × 36,601), `K*` explodes to 759 (vs. `K*` = 0 in 0.41 s on unit-dispersion Poisson). On real full-hg38 naked DNA (`GSE92674`/`SRR5123141`, chr19–22), INTAGLIO calls 260 significant elements (0.32 Mb; 129 on chr20, ~2× density) vs. 2,999 MACS3 false peaks (11.5× fewer by count, 2.9× by bp).
+- **Unified Block-Rademacher hollow Wishart null:** Adds an empirical variance function, rank-1 compositional deflation, smooth `min(1, Var/Mean)` dispersion damping, Johnstone (2001) Tracy–Widom scaling, and one O(nnz) Block-Rademacher null (`intaglio_sparse_br_spmm`). Handles fragments, binary 0/1, insertions, and NB2 counts in one equation.
+- **Capped-count DA & input validation:** `differential_accessibility()` fits the exact censored-Poisson saturation expectation for active integer caps across cell and donor designs (binary 0/1 and cap-2 through cap-4 give 0 / 0 false calls vs. 115 / 115 cell, 58 / 58 paired-donor, and 102 / 102 nested-donor in v0.4.3). `from_tile_matrix()` rejects non-integer floats with `ValueError`.
+- **Resolves v0.4.3 insertion-count & overdispersed rank explosions and timeouts (8-thread CPU on 16-vCPU containers):**
+
+| Dataset | v0.4.3 Purity (Wall) | v0.4.4 Purity (Wall) |
+|---|---:|---:|
+| Buenrostro 2018 (2k) | 0.7158 (23.9 s) | **0.7300** (26.6 s) |
+| Arabidopsis root (5k) | 0.6045 (106.7 s) | **0.7037** (16.1 s) |
+| Zebrafish embryo (23k) | 0.8203 (83.2 s) | **0.8401** (58.8 s) |
+| Drosophila embryo (23k) | TIMEOUT (>1,800 s)* | **0.8677** (146.0 s) |
+| BMMC Multiome (69k) | TIMEOUT (>1,800 s) | **0.8101** (272.4 s) |
+| Cusanovich atlas (45k) | TIMEOUT (>1,800 s) | **0.8517** (675.8 s) |
+| PBMC 3k Multiome (raw) | 0.7161 (45.0 s) | **0.7173** (91.6 s) |
+
+  *In the earlier audited 3,600 s-cap run, v0.4.3 finished Drosophila in 1,482.5 s at purity 0.7996. Across all 12 open-tier datasets, v0.4.4 reaches 0.8168 mean 15-NN purity (within 1.74 pp of SnapATAC2 0.8342; 2W/3T/7L; 33.8 GB peak RSS vs. >51 GB timeouts in v0.4.3) and 0.5591 PBMC 3k element F1.
+- **Null, shuffle, GPU & store parity:** K* = 0 at seed 0 on all 32 structureless nulls from 1k to 60k cells (incl. 5% depth-proportional repeats, 0/0/0 on 3-seed Arabidopsis Poisson, and 0/49 always-on/constant controls). Row+column shuffle 15-NN flip is 0.0000 on Buenrostro and < 0.0001 on Arabidopsis, with verified CUDA, `transform()`, `save()`/`load()`, and store parity.
+
+## Known issues (0.4.4)
+
+- **Seed-to-seed neighbor jitter on real data:** Across 5 seeds (0, 1, 2, 7, 42), 15-NN purity SD is 0.00005 to 0.00095, while 15-NN neighbor flip is 0.0040 on Arabidopsis, 0.0456 on Zebrafish, 0.1803 on Buenrostro (down from 0.3505 in v0.4.3), and 0.2665 on Chen cov1000. Deterministic Lanczos is scheduled for v0.5.0.
+- **Ultra-low coverage, peak weighting & >1 kb straddling:** On Chen cov250/cov1000, INTAGLIO under-selects rank (K* = 2 and 3). On peak matrices, open-chromatin weighting drops 69%–80% of lower-coverage peaks (continuous weighting planned for v0.5.0). Local straddling covers pairs within 1,000 bp (>1.2 kb paired-cut nulls can exceed that horizon).
+- **Conservative `link_genes()`, slow deep DA & element breadth:** `link_genes()` returns 0 links at q <= 0.05 on PBMC 3k and BMMC s1d1 (0 trans-chromosomal false links). On deep PBMC 10k (~3M leaves), DA exceeded 1,470 s. On hg38 naked DNA (chr19–22), INTAGLIO calls 260 elements vs. 2,999 MACS3 false peaks while trailing MACS3 F1 on open benchmarks.
 
 ## What's new in v0.4.0
 
@@ -228,11 +240,12 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
 |---|---|---|
 | Tn5 steric kernel and shift guard | 4.5 bp; chi-square(27) 5σ KL guard | Half-width of the 9-bp Tn5 homodimer; unbiased cuts keep `(0, 0)` |
 | Tn5 Gamma–Poisson EB bounds | `alpha in [0.25, 1000]` | Marginal-likelihood bounds for k-mer and dinucleotide shrinkage |
-| Diploid repeat ceiling and saturation null | `max(2, ceil(20 * mean_per_bin))`; 64 × 64 log-quantile Sinkhorn (`max_iter = 32`, `tol = 1e-6`, step clip `[0.2, 5]`); rank ≤ 4 SVD (`s > 1e-4 * s_0`; active when `lam_ub >= 0.05 * c`, `1 - m_c/lam >= 1e-3`, `c < 50`) | Diploid ploidy plus a low-rank censored-Poisson residual null |
+| Empirical noise variance function & straddling band | 16 rate-quantile bins (`nnz_j >= 2`), Bessel pooled Fano, Theil–Sen slope; 1,000-bp same-chrom excess straddling band (`> 3 SE`); sub-Poisson variance damping `min(1, Var/Mean)` & clipped-entry restoration `max(var_res, col_w_clip)` | Estimates V(μ) = (a₀ + a₁ μ) μ (a₀ ≥ 1, a₁ ≥ 0), adjacent-tile straddling, and rank-1 compositional heteroskedasticity deflation |
+| Robust repeat ceiling and saturation null | `max(2, ceil(20 * mean_trimmed + 45 * a1 * mu_q90))` (`20 * mu_q90` trim); observed ceiling `min(repeat_cap, x_max_obs)`; 64 × 64 Sinkhorn + rank ≤ 4 SVD | Caps satellite repeats below 10% contamination while preserving NB2 tails and censored-Poisson saturation null |
 | Embedding GC partition | 16 quantiles, degree 3 | Orthonormal cubic basis over empirical GC bins |
 | Motif-deviation quadrature | 8 log-accessibility strata × 16 GC bins, degree 3 | Per-cell conditioning (`lam_eb = 0.25`, logits ±12, step ±1.5, decoy target ≥ 16, chunk 16,384 cells) |
-| Mirror-null draws, TW margin and solver tolerances | 4 draws; `1 + 3.5 * tw_rel(N, P)`; `tol_lanczos = clip(0.5*tw_rel, 5e-5, 3e-4)` (`max_steps = 50`); `tol_sub = clip(0.75*tw_rel, 1e-4, 1e-3)` (14 iterations) | Tolerances tied to the hollow Tracy–Widom edge width; rank is uncapped (`max_rank = None`) |
-| DA permutation mirrors and widths | `n_mirrors = max(20, ceil(1 / alpha) - 1)`; `max_width_bp = None`; Westfall–Young floor when `1 / (M + 1) <= alpha` | Mirror count scales with α; scan reaches full chromosome length |
+| Block-Rademacher null, TW margin and solver tolerances | 4 random-phase draws (`blk_w = max(4000, 4*med_w)`); `1 + sqrt(2) * 3.5 * tw_rel(N_eff, P)` (Johnstone 2001); `tol_lanczos = clip(0.25*tw_rel, 2e-4, 2e-3)` | Distribution-free hollow Wishart edge with uncapped rank (`max_rank = None`) |
+| DA mirrors, widths and capped-count expectation | `n_mirrors = max(20, ceil(1 / alpha) - 1)`; `max_width_bp = None`; 32 depth bins, self-stopping Newton (`tol = 1e-10`), `P(Pois(mu_top) > C) > 1e-3` trigger | Mirror count scales with α; exact censored-Poisson expectation in cell, paired-donor, and nested-donor designs |
 | One-sample element background | Iterative `mu + 4*sqrt(max(mu, 1))` trim; 10-kb non-outlier window; `C_pois = 1000`; `max_width_bp = None` | Width-ascending scan, adjacent merge and residual rescan |
 | Differential footprinting variance | Paired-end factor 2.0; `d0 = 10`; `df = max(2, 0.5*(TA+TB) - 2)` | Two-cuts-per-fragment bound, dispersion floor and fragment-df Student-t |
 | Footprinting KDE and decoy null | 512 points on `[q0.1%, q99.9%]`; `s_scale >= 0.5`; `bw >= 0.30`; `n_strata = min(10, max(1, n_dec // 200))` (≥ 50 decoys per stratum, MAD floor 0.5) | KDE calibrated on openness-stratified shuffled decoys; falls back to `N(0, 1 + bw^2)` below 50 decoys |
@@ -250,7 +263,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.4.0},
+  version = {0.4.4},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

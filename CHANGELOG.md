@@ -1,6 +1,10 @@
 # Changelog
 
-All notable changes to INTAGLIO (`intaglio-atac`).
+## v0.4.4 — 2026-12-20
+
+- **Unified Block-Rademacher hollow Wishart null & compositional calibration:** Added an empirical count variance function V(mu) = (a0 + a1*mu)*mu, exact closed-form rank-1 positive compositional heteroskedasticity deflation on both CPU and CUDA paths, exact Johnstone (2001) two-sample hollow-Wishart Tracy-Widom scaling using effective sample size n_eff, expected-variance Pass-2 cell weighting (eliminating Pass-2 noise self-amplification), a robust q90 dispersion-aware repeat ceiling with exact CompactChromatinStore parity, smooth sub-Poisson dispersion damping `min(1, Var/Mean)` with observed-ceiling Poisson variance restoration, and a unified O(nnz) C++20/OpenMP random-phase genomic Block-Rademacher hollow Wishart null (`intaglio_sparse_br_spmm`, 4-kb/4-tile blocks). Eliminates v0.4.3 insertion-count and overdispersed rank explosions and >1,800 s timeouts on Drosophila 23k (0.8677 in 146.0 s), BMMC 69k (0.8101 in 272.4 s), and Cusanovich 45k (0.8517 in 675.8 s), while achieving K*=0 across all 32 structureless nulls through 60,000 cells (including 5% depth-proportional repeat contamination via clipped-entry Poisson variance restoration).
+- **Capped-count differential accessibility & non-integer input validation:** `differential_accessibility()` applies the exact censored-Poisson saturation expectation g_C(mu) for active integer caps across cell, paired-donor, and nested-donor designs (exact gammaincc(C-1, mu) expectation and self-stopping tol=1e-10 Newton solver; Buenrostro depth nulls drop from 115/115 cell, 58/58 paired-donor, and 102/102 nested-donor on binary 0/1 and 26/26, 30/30, 19/19 on cap-2 to 0/0 across cap = 1..4 in both orders). `from_tile_matrix()` raises a clear `ValueError` on non-integer continuous float matrices while accepting integer-valued float arrays.
+- **Exact row+column shuffle invariance:** Canonical natural genomic chromosome ordering and content-hashed per-cell Rademacher streams give 0.0000 15-NN flip rate under simultaneous row+column permutation on Buenrostro 2018 and Arabidopsis.
 
 ## v0.4.2 — 2026-12-18
 

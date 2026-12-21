@@ -674,7 +674,8 @@ def fit_cell_gc_tilts(
     """Zero-copy per-cell Empirical-Bayes Stieltjes orthonormal degree-3 GC tilts eta_i in R^3."""
     n_cells = dataset.X_leaf.shape[0]
     gc = dataset.leaf_gc.astype(np.float64)
-    col_tot = np.asarray(dataset.X_leaf.sum(axis=0)).ravel().astype(np.float64)
+    inv_fano = 1.0 / max(float(getattr(dataset, "count_fano_scale", 1.0)), 1.0)
+    col_tot = np.asarray(dataset.X_leaf.sum(axis=0)).ravel().astype(np.float64) * inv_fano
 
     if use_huber_background and col_tot.size > 0:
         pos = col_tot[col_tot > 0]
@@ -692,8 +693,8 @@ def fit_cell_gc_tilts(
         Q = _eval_stieltjes_deg2(gc, st_params)
         # Zero-copy weighted projections: X @ (w * Q) instead of X.multiply(w) @ Q!
         w_f = bg_leaf_w.astype(np.float64)
-        n_bg = np.asarray(dataset.X_leaf @ w_f).ravel().astype(np.float64)
-        cell_Q = np.asarray(dataset.X_leaf @ (w_f[:, None] * Q), dtype=np.float64)
+        n_bg = np.asarray(dataset.X_leaf @ w_f).ravel().astype(np.float64) * inv_fano
+        cell_Q = np.asarray(dataset.X_leaf @ (w_f[:, None] * Q), dtype=np.float64) * inv_fano
         cell_mean = cell_Q / np.maximum(n_bg[:, None], 1.0)
         eta = _solve_exp_family_gc_mle(cell_mean, n_bg, hist_w, hist_Q, apply_js_shrinkage=True)
 

@@ -1814,6 +1814,172 @@ int32_t intaglio_scan_pwm_one(
 //    Supports uint8 (data_is_u8=1) OR float32 (data_is_u8=0) counts with ZERO
 //    omp atomic contention and ZERO 1.5 GB thread-local feature buffer!
 // ---------------------------------------------------------------------------
+
+// Exact O(nnz) same-cell local-band co-occurrence accumulator for paired-end fragment straddling & within-block null:
+// Accumulates out_t1[pair_idx] += inv_d[i] * data[p] * data[q] for every pair (j=indices[p], k=indices[q])
+// listed in pair_indptr[j]..pair_indptr[j+1] (sorted ascending in pair_k).
+void intaglio_local_band_cov(
+    const int64_t* indptr,       // [n_cells + 1]
+    const int32_t* indices,      // [nnz] sorted ascending within each row
+    const float* data,           // [nnz]
+    const double* inv_d,         // [n_cells]
+    int32_t n_cells,
+    int32_t n_leaves,
+    const int64_t* pair_indptr,  // [n_leaves + 1]
+    const int32_t* pair_k,       // [n_pairs] sorted ascending per j
+    int64_t n_pairs,
+    double* out_t1               // [n_pairs] accumulated (caller zeroes before streaming chunks)
+) {
+    if (n_pairs <= 0 || n_cells <= 0 || n_leaves <= 0) return;
+    int n_threads = 1;
+#ifdef _OPENMP
+    n_threads = std::max(1, omp_get_max_threads());
+#endif
+    bool use_tl = (static_cast<size_t>(n_pairs) * sizeof(double) * static_cast<size_t>(n_threads) <= 256ULL * 1024ULL * 1024ULL);
+    std::vector<std::vector<double>> tl_out;
+    if (use_tl) {
+        tl_out.assign(n_threads, std::vector<double>(static_cast<size_t>(n_pairs), 0.0));
+    }
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(n_threads)
+#endif
+    {
+        int tid = 0;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+#endif
+        double* dst = use_tl ? tl_out[tid].data() : out_t1;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int32_t i = 0; i < n_cells; ++i) {
+            double w = inv_d[i];
+            if (w <= 0.0) continue;
+            int64_t r0 = indptr[i], r1 = indptr[i + 1];
+            for (int64_t p = r0; p < r1; ++p) {
+                int32_t j = indices[p];
+                if (j < 0 || j >= n_leaves) continue;
+                int64_t b0 = pair_indptr[j], b1 = pair_indptr[j + 1];
+                if (b0 >= b1) continue;
+                int32_t k_max = pair_k[b1 - 1];
+                double wxp = w * static_cast<double>(data[p]);
+                int64_t b = b0;
+                for (int64_t q = p + 1; q < r1; ++q) {
+                    int32_t k = indices[q];
+                    if (k > k_max) break;
+                    while (b < b1 && pair_k[b] < k) ++b;
+                    if (b < b1 && pair_k[b] == k) {
+                        double val = wxp * static_cast<double>(data[q]);
+                        if (use_tl) {
+                            dst[b] += val;
+                        } else {
+#ifdef _OPENMP
+                            #pragma omp atomic
+#endif
+                            dst[b] += val;
+                        }
+                        ++b;
+                    }
+                    if (b >= b1) break;
+                }
+            }
+        }
+    }
+    if (use_tl) {
+        for (int t = 0; t < n_threads; ++t) {
+            const double* src = tl_out[t].data();
+            for (int64_t b = 0; b < n_pairs; ++b) out_t1[b] += src[b];
+        }
+    }
+}
+
+// Exact O(nnz) content-hashed sparse Block-Rademacher hollow Wishart matvec (q == 1 Lanczos vector):
+//   For each cell i (with content hash cell_hash[i]) and genomic block b = blk_id[j]:
+//     sg(i, b) = +-1 from 3-round SplitMix64(cell_hash[i], b, seed) (row-shuffle & chunk invariant!)
+//     u_i      = sum_{p in row i} sg(i, blk[j_p]) * (c_scale[j_p] * data[p]) * Phi[j_p]
+//     out[j]  += inv_d[i] * sg(i, blk[j]) * (c_scale[j] * data[p]) * u_i
+//   Strictly O(nnz), exact symmetric positive-definite Wishart operator, zero extra CSR copy!
+static inline double intaglio_br_sign_sm64(uint64_t cell_h, int32_t blk, uint64_t seed_mix) {
+    uint64_t z = cell_h ^ (static_cast<uint64_t>(static_cast<uint32_t>(blk)) * 0xBF58476D1CE4E5B9ULL) ^ seed_mix;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return (z & 1ULL) ? -1.0 : 1.0;
+}
+
+void intaglio_sparse_br_spmm(
+    const int64_t* indptr,       // [n_cells + 1]
+    const int32_t* indices,      // [nnz]
+    const float* data,           // [nnz]
+    const uint64_t* cell_hash,   // [n_cells] content-derived cell hash
+    const double* inv_d,         // [n_cells]
+    const int32_t* blk_id,       // [n_leaves]
+    const double* phi_c,         // [n_leaves] = c_scale[j] * wf[j] * V[j]
+    const double* c_scale,       // [n_leaves] = sqrt(var_res_j / s_x2_j)
+    int32_t n_cells,
+    int32_t n_leaves,
+    uint64_t seed,
+    double* out_leaf             // [n_leaves] accumulated (caller multiplies by wf and subtracts E_blk @ V)
+) {
+    if (n_cells <= 0 || n_leaves <= 0) return;
+    const uint64_t seed_mix = (seed * 0x9E3779B97F4A7C15ULL) ^ 0xBF58476D1CE4E5B9ULL;
+    int n_threads = 1;
+#ifdef _OPENMP
+    n_threads = std::max(1, omp_get_max_threads());
+#endif
+    bool use_tl = (static_cast<size_t>(n_leaves) * sizeof(double) * static_cast<size_t>(n_threads) <= 256ULL * 1024ULL * 1024ULL);
+    std::vector<std::vector<double>> tl_out;
+    if (use_tl) {
+        tl_out.assign(n_threads, std::vector<double>(static_cast<size_t>(n_leaves), 0.0));
+    }
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(n_threads)
+#endif
+    {
+        int tid = 0;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+#endif
+        double* dst = use_tl ? tl_out[tid].data() : out_leaf;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int32_t i = 0; i < n_cells; ++i) {
+            double w = inv_d[i];
+            if (w <= 0.0) continue;
+            uint64_t ch = cell_hash[i];
+            int64_t r0 = indptr[i], r1 = indptr[i + 1];
+            double u = 0.0;
+            for (int64_t p = r0; p < r1; ++p) {
+                int32_t j = indices[p];
+                double sg = intaglio_br_sign_sm64(ch, blk_id[j], seed_mix);
+                u += sg * static_cast<double>(data[p]) * phi_c[j];
+            }
+            double uw = w * u;
+            if (uw == 0.0) continue;
+            for (int64_t p = r0; p < r1; ++p) {
+                int32_t j = indices[p];
+                double sg = intaglio_br_sign_sm64(ch, blk_id[j], seed_mix);
+                double val = uw * sg * static_cast<double>(data[p]) * c_scale[j];
+                if (use_tl) {
+                    dst[j] += val;
+                } else {
+#ifdef _OPENMP
+                    #pragma omp atomic
+#endif
+                    dst[j] += val;
+                }
+            }
+        }
+    }
+    if (use_tl) {
+        for (int t = 0; t < n_threads; ++t) {
+            const double* src = tl_out[t].data();
+            for (int32_t j = 0; j < n_leaves; ++j) out_leaf[j] += src[j];
+        }
+    }
+}
+
 void intaglio_hollow_spmm_csr_csc(
     const int64_t* csr_indptr,
     const int32_t* csr_indices,
