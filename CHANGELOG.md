@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.1 (2026-12-21)
+
+### Changed
+- **Lower-RAM zero-CSC batched `differential_accessibility()` (`src/intaglio/differential.py`):** Removes the 24-chromosome `X_csc_ab` allocation and batches all chromosome candidate intervals per contrast into one streaming `X_csr_ref @ M_iv` pass (`chunk_sz = 4096`) with a `min(4)` concurrency cap (`INFRA/TILE`) to prevent OpenMP oversubscription. Cuts 8-thread PBMC 10k raw DA peak RAM from `18.73 GB -> 10.70 GB` (`-8.03 GB`; wall `36.51 -> 59.85 s`, still `11.6x` faster than v0.5.0's `694.81 s`) and PBMC 3k from `4.07 GB -> 2.96 GB` (`-1.12 GB`; wall `9.20 -> 11.52 s`), with bit-exact `n_sig` (`5,722` / `1,847`) and `sum_z` (`6646.15427` / `-7023.641135`) and `0 / 16` capped-DA depth-null false calls.
+- **Full closed-chromatin footprinting centering (`src/intaglio/footprinting.py`):** Relaxes closed-chromatin control selection for per-motif centering `rho_m` from `T_m >= 5.0` to `T_m >= 1.0` (zero new constants), cutting K562 CTCF `chr1–22` vs. `chr19–22` max `|Δz_fp|` from `1.714 -> 0.347` (`4.94x` tighter) and max `|Δp_bind|` from `0.623 -> 0.224` (`2.79x` tighter) while raising both call counts and ChIP precision on K562 (`fp_significant` `928 -> 1,064`, precision `55.5% -> 59.6%`; `p_bind >= 0.5` `323 -> 382`, precision `54.5% -> 60.5%`) and GM12878 (`fp_significant` `22,279 -> 24,275`, precision `53.2% -> 53.7%`; `p_bind >= 0.5` `12,541 -> 13,718`, precision `59.1% -> 59.9%`) (open-tier ENCODE calibration; `chr1–22` vs. `chr19–22` `fp_significant` flips move `11 -> 38 / 3,965` sites from BY site-count scaling while `z_fp` tightens `4.94x`) at `0 / 44,622` real hg38 naked-DNA calls.
+- **Zero-copy CSR pass-through guards (`src/intaglio/embedding.py`, `src/intaglio/footprinting.py`, `src/intaglio/fragments.py`):** Avoids redundant full-matrix copies when a row chunk spans all `n_cells`, all columns are kept, or column order is already sorted (`0.0` numerical change).
+- **Docs polish (`README.md`):** Updated two stale constants-table rows to match the shipped 64-bp fragment element caller and Sellke–Bayarri–Berger footprinting calibration.
+
 ## v0.6.0 (2026-12-21)
 
 ### Added

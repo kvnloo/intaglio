@@ -2933,3 +2933,81 @@ def test_v060_opk_transform_fast_bgzf_and_scale_invariant_linking(tmp_path):
     m_sh = lk1.merge(lk2, on=["chrom", "start", "end", "gene_name"], suffixes=("_1", "_2"))
     assert len(m_sh) == len(lk1) == len(lk2) and len(m_sh) > 0
     assert float(np.max(np.abs(m_sh["z_link_1"].to_numpy() - m_sh["z_link_2"].to_numpy()))) == 0.0
+
+
+def test_v061_low_cov_closed_fp_controls_and_batched_da_parity():
+    """Verify v0.6.1 T_m >= 1.0 closed footprint controls and zero-CSC all-chrom batched DA."""
+    import gzip
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    import scipy.sparse as sp
+    import intaglio
+
+    # (a) Synthetic low-coverage closed motif sites (T_m in [1, 4]!) must calibrate rho_m cleanly
+    #     and keep unbound closed/open sites at 0 false fp_significant calls.
+    rng = np.random.default_rng(6101)
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        # 2 chroms of 120 kb containing 60 copies of a 12-bp motif "ACGTACGTACGT"
+        motif_seq = "ACGTACGTACGT"
+        bases = np.array(list("ACGT"))
+        fa_p = td_p / "syn.fa"
+        cs = {"chr1": 120_000, "chr2": 120_000}
+        with open(fa_p, "w") as f:
+            for ch in ("chr1", "chr2"):
+                arr = rng.choice(bases, size=120_000)
+                for k in range(35):
+                    pos = 3000 + k * 3000
+                    arr[pos : pos + 12] = list(motif_seq)
+                f.write(f">{ch}\n" + "".join(arr) + "\n")
+        # Plant low-coverage uniform cuts (1-3 cuts per closed motif window!) so T_m in [1, 4]
+        frag_p = td_p / "frags.tsv.gz"
+        with gzip.open(frag_p, "wt") as f:
+            for ch in ("chr1", "chr2"):
+                for pos in range(500, 119_000, 120):
+                    fl = int(rng.integers(60, 140))
+                    f.write(f"{ch}\t{pos}\t{pos + fl}\tC0\t1\n")
+        ds = intaglio.ingest_fragments(frag_p, barcodes=["C0"], chrom_sizes=cs, fasta_path=fa_p, min_leaf_count=1)
+        tn5 = intaglio.fit_tn5_bias_model(ds)
+        prob = np.zeros((12, 4), dtype=np.float64)
+        b2i = {"A": 0, "C": 1, "G": 2, "T": 3}
+        for i_b, ch_b in enumerate(motif_seq):
+            prob[i_b, :] = 0.01
+            prob[i_b, b2i[ch_b]] = 0.97
+        m_obj = intaglio.MotifPWM(
+            motif_id="SYN61", tf_name="SYN61", prob=prob,
+            log_odds=np.log2(prob / 0.25), ic=np.full(12, 1.8, dtype=np.float64),
+            threshold=float(12 * np.log2(0.97 / 0.25) - 2.0),
+            max_score=float(12 * np.log2(0.97 / 0.25)),
+        )
+        sites, _ = intaglio.footprint_tfs(ds, tn5, [m_obj])
+        assert len(sites) >= 40
+        low_c = sites["is_closed_ctrl"] & (sites["total_cuts"] >= 1) & (sites["total_cuts"] < 5)
+        assert int(low_c.sum()) >= 20
+        assert int(sites["fp_significant"].sum()) == 0
+        assert int((sites["p_bind"] >= 0.5).sum()) == 0
+
+    # (b) Multi-chrom zero-CSC batched cell DA deterministic parity (OMP=1 vs OMP=4) & planted signal recovery
+    n_c, n_l = 160, 400
+    ch_d = ["chr1"] * 200 + ["chr2"] * 200
+    st_d = [i * 512 for i in range(200)] * 2
+    wd_d = [256] * n_l
+    lam = np.full((n_c, n_l), 0.25, dtype=np.float64)
+    lam[:80, 40:48] = 2.8
+    lam[80:, 260:268] = 2.8
+    X_da = sp.csr_matrix(rng.poisson(lam).astype(np.float32))
+    ds_da = intaglio.from_tile_matrix(X_da, ch_d, st_d, wd_d, min_leaf_count=1)
+    gA = np.zeros(n_c, dtype=bool); gA[:80] = True
+    import os
+    old_omp = os.environ.get("OMP_NUM_THREADS")
+    try:
+        os.environ["OMP_NUM_THREADS"] = "1"
+        r1 = intaglio.differential_accessibility(ds_da, gA, ~gA, alpha=0.05, seed=0)
+        os.environ["OMP_NUM_THREADS"] = "4"
+        r4 = intaglio.differential_accessibility(ds_da, gA, ~gA, alpha=0.05, seed=0)
+    finally:
+        if old_omp is None: os.environ.pop("OMP_NUM_THREADS", None)
+        else: os.environ["OMP_NUM_THREADS"] = old_omp
+    assert len(r1) == len(r4) and int(r1["significant"].sum()) >= 2
+    assert float(np.max(np.abs(r1["z_sandwich"].to_numpy() - r4["z_sandwich"].to_numpy()))) == 0.0

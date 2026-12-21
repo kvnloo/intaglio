@@ -589,7 +589,7 @@ def footprint_tfs(
         T_m = T_all[idx_arr]
         U_m = U_all[idx_arr]
         V_m = V_frag_all[idx_arr]
-        ctrl_m = is_closed_all[idx_arr] & (T_m >= 5.0) & (V_m > 1e-12)
+        ctrl_m = is_closed_all[idx_arr] & (T_m >= 1.0) & (V_m > 1e-12)
         # Strictly closed-chromatin per-motif background centering (rho_m, zero open-site leakage!)
         # with exact paired-end Campbell variance V_frag (never pooled across motifs -> 0.0 cross-motif shift!).
         # Down-weight high-T closed insulator outliers via median-T cap so bound closed CTCF sites cannot bias rho_m.
@@ -907,7 +907,7 @@ def compute_motif_deviations(
         X_csr = X_in if (sp.isspmatrix_csr(X_in) and X_in.dtype == np.float32) else X_in.tocsr().astype(np.float32)
         for r0 in range(0, n_cells, chunk_cells):
             r1 = min(n_cells, r0 + chunk_cells)
-            prod = X_csr[r0:r1] @ S_2d_w
+            prod = (X_csr if (r0 == 0 and r1 == n_cells) else X_csr[r0:r1]) @ S_2d_w
             N_i2d[r0:r1] = prod.toarray() if sp.issparse(prod) else prod
 
     N_iag = N_i2d.reshape(n_cells, n_a, n_g)
@@ -971,7 +971,7 @@ def compute_motif_deviations(
         Z_out = np.zeros((n_cells, n_m), dtype=np.float32)
         for r0 in range(0, n_cells, chunk_cells):
             r1 = min(n_cells, r0 + chunk_cells)
-            Xc = X_in.row_chunk_csr(r0, r1, dtype=np.float32) if is_store else X_csr[r0:r1]
+            Xc = X_in.row_chunk_csr(r0, r1, dtype=np.float32) if is_store else (X_csr if (r0 == 0 and r1 == n_cells) else X_csr[r0:r1])
             OM = Xc @ M_w_full
             O_c = np.asarray(OM.toarray() if sp.issparse(OM) else OM, dtype=np.float64) * inv_fano_m
 

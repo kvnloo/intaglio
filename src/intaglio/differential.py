@@ -527,7 +527,6 @@ def differential_accessibility(
 
     cap_cache = None
     X_csr_ref = None if is_store else (X_in if (sp.isspmatrix_csr(X_in) and X_in.dtype == np.float32) else X_in.tocsr().astype(np.float32))
-    X_csc_ab = None if (is_store or design != "cell") else X_csr_ref[i_ab].tocsc()
     ab_depth = n_frag[i_ab]
     if cap_C_active > 0:
         ind_ab = np.zeros(n_cells, dtype=np.float64)
@@ -575,8 +574,7 @@ def differential_accessibility(
         return cnt_a, cnt_b, float(ab_depth[c_is_a].sum()), float(ab_depth[~c_is_a].sum())
 
     def _cell_interval_fano_batched(
-        lidx: np.ndarray,
-        intervals: list,
+        iv_items: List[Tuple[np.ndarray, float, float]],
         c_is_a: np.ndarray,
         w_A_full: np.ndarray,
         w_B_full: np.ndarray,
@@ -585,20 +583,27 @@ def differential_accessibility(
         is_a_full: np.ndarray,
         is_b_full: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Compute exact Stage-2 cell-level Fano overdispersion (phi_A, phi_B) for ALL intervals on a chrom
-        in ONE chunked sparse product X_chunk @ M_int (zero per-interval CSC slicing, bounded RAM!)."""
-        n_iv = len(intervals)
+        """Compute exact per-interval cell-level Fano factors across all chroms in ONE streaming pass."""
+        n_iv = len(iv_items)
+        if n_iv == 0:
+            return np.ones(0, dtype=np.float64), np.ones(0, dtype=np.float64)
+
         rows_m, cols_m = [], []
         k_A_arr = np.empty(n_iv, dtype=np.float64)
         k_B_arr = np.empty(n_iv, dtype=np.float64)
-        for iv_i, (l0, l1, kA, kB) in enumerate(intervals):
-            rows_m.append(lidx[l0:l1].astype(np.int32))
-            cols_m.append(np.full(l1 - l0, iv_i, dtype=np.int32))
-            k_A_arr[iv_i] = kA
-            k_B_arr[iv_i] = kB
+        for j_iv, (iv_leaves, k_A, k_B) in enumerate(iv_items):
+            k_A_arr[j_iv] = k_A
+            k_B_arr[j_iv] = k_B
+            rows_m.append(iv_leaves.astype(np.int32, copy=False))
+            cols_m.append(np.full(iv_leaves.size, j_iv, dtype=np.int32))
         all_rows_m = np.concatenate(rows_m)
         all_cols_m = np.concatenate(cols_m)
-        # Expand sum((y - k*w)^2) = sum(y^2) - 2*k*sum(y*w) + k^2*sum(w^2)
+        M_iv = sp.csc_matrix(
+            (np.full(all_rows_m.size, np.float32(inv_fano), dtype=np.float32), (all_rows_m, all_cols_m)),
+            shape=(n_leaves, n_iv),
+            dtype=np.float32,
+        )
+
         sum_y2_A = np.zeros(n_iv, dtype=np.float64)
         sum_yw_A = np.zeros(n_iv, dtype=np.float64)
         sum_y2_B = np.zeros(n_iv, dtype=np.float64)
@@ -606,55 +611,35 @@ def differential_accessibility(
         sum_w2_A = float(np.sum(w_A_full * w_A_full))
         sum_w2_B = float(np.sum(w_B_full * w_B_full))
 
-        if not is_store and X_csc_ab is not None:
-            # Fast O(nnz_in_intervals) CSC column-slice path (50x-500x fewer nonzeros than streaming all chroms!)
-            u_leaves, inv_u = np.unique(all_rows_m, return_inverse=True)
-            M_sub = sp.csc_matrix(
-                (np.full(all_rows_m.size, np.float32(inv_fano), dtype=np.float32), (inv_u.astype(np.int32), all_cols_m)),
-                shape=(u_leaves.size, n_iv),
-                dtype=np.float32,
-            )
-            Y_ab = (X_csc_ab[:, u_leaves] @ M_sub).tocsr()
-            wA_ab = w_A_full[i_ab]
-            wB_ab = w_B_full[i_ab]
-            if np.any(c_is_a):
-                Ya = Y_ab[c_is_a]
-                Ya2 = Ya.astype(np.float64); Ya2.data = Ya2.data ** 2
-                sum_y2_A = np.asarray(Ya2.sum(axis=0)).ravel()
-                sum_yw_A = np.asarray(wA_ab[c_is_a] @ Ya).ravel()
-            if np.any(~c_is_a):
-                Yb = Y_ab[~c_is_a]
-                Yb2 = Yb.astype(np.float64); Yb2.data = Yb2.data ** 2
-                sum_y2_B = np.asarray(Yb2.sum(axis=0)).ravel()
-                sum_yw_B = np.asarray(wB_ab[~c_is_a] @ Yb).ravel()
+        chunk_sz = 4096
+        if is_store:
+            chunk_iter = X_in.iter_row_chunks(chunk_sz, dtype=np.float32)
         else:
-            M_int = sp.csc_matrix(
-                (np.full(all_rows_m.size, np.float32(inv_fano), dtype=np.float32), (all_rows_m, all_cols_m)),
-                shape=(n_leaves, n_iv),
-                dtype=np.float32,
+            chunk_iter = (
+                (s0, min(n_cells, s0 + chunk_sz), X_csr_ref if (s0 == 0 and n_cells <= chunk_sz) else X_csr_ref[s0 : min(n_cells, s0 + chunk_sz)])
+                for s0 in range(0, n_cells, chunk_sz)
             )
-            chunk_sz = 16384
-            for r0, r1, Xc in X_in.iter_row_chunks(chunk_sz, dtype=np.float32):
-                ma = is_a_full[r0:r1]
-                mb = is_b_full[r0:r1]
-                if not (np.any(ma) or np.any(mb)):
-                    continue
-                Y_c = Xc @ M_int
-                if np.any(ma):
-                    Ya = Y_c[ma]
-                    Ya2 = Ya.astype(np.float64); Ya2.data = Ya2.data ** 2
-                    sum_y2_A += np.asarray(Ya2.sum(axis=0)).ravel()
-                    sum_yw_A += np.asarray(w_A_full[r0:r1][ma] @ Ya).ravel()
-                if np.any(mb):
-                    Yb = Y_c[mb]
-                    Yb2 = Yb.astype(np.float64); Yb2.data = Yb2.data ** 2
-                    sum_y2_B += np.asarray(Yb2.sum(axis=0)).ravel()
-                    sum_yw_B += np.asarray(w_B_full[r0:r1][mb] @ Yb).ravel()
+        for s0, s1, Xc in chunk_iter:
+            ma = is_a_full[s0:s1]
+            mb = is_b_full[s0:s1]
+            if not (np.any(ma) or np.any(mb)):
+                continue
+            Yc = (Xc @ M_iv).tocsr()
+            if np.any(ma):
+                Ya = Yc[ma]
+                Ya2 = Ya.astype(np.float64); Ya2.data = Ya2.data ** 2
+                sum_y2_A += np.asarray(Ya2.sum(axis=0)).ravel()
+                sum_yw_A += np.asarray(w_A_full[s0:s1][ma] @ Ya).ravel()
+            if np.any(mb):
+                Yb = Yc[mb]
+                Yb2 = Yb.astype(np.float64); Yb2.data = Yb2.data ** 2
+                sum_y2_B += np.asarray(Yb2.sum(axis=0)).ravel()
+                sum_yw_B += np.asarray(w_B_full[s0:s1][mb] @ Yb).ravel()
 
-        rss_A = np.maximum(0.0, sum_y2_A - 2.0 * k_A_arr * sum_yw_A + (k_A_arr * k_A_arr) * sum_w2_A)
-        rss_B = np.maximum(0.0, sum_y2_B - 2.0 * k_B_arr * sum_yw_B + (k_B_arr * k_B_arr) * sum_w2_B)
-        phi_A = np.where(k_A_arr >= 1.0, bess_A * rss_A / np.maximum(k_A_arr, 1.0), 1.0)
-        phi_B = np.where(k_B_arr >= 1.0, bess_B * rss_B / np.maximum(k_B_arr, 1.0), 1.0)
+        num_A = np.maximum(0.0, sum_y2_A - 2.0 * k_A_arr * sum_yw_A + (k_A_arr ** 2) * sum_w2_A)
+        num_B = np.maximum(0.0, sum_y2_B - 2.0 * k_B_arr * sum_yw_B + (k_B_arr ** 2) * sum_w2_B)
+        phi_A = np.where(k_A_arr >= 1.0, bess_A * num_A / np.maximum(k_A_arr, 1.0), 1.0)
+        phi_B = np.where(k_B_arr >= 1.0, bess_B * num_B / np.maximum(k_B_arr, 1.0), 1.0)
         return phi_A, phi_B
 
     def _run_one_contrast(contrast_spec):
@@ -769,6 +754,7 @@ def differential_accessibility(
                     p0_leaf[nz_cap] = np.clip(eA_c / np.maximum(eA_c + eB_c, 1e-15), 1e-12, 1.0 - 1e-12)
 
         records = []
+        cell_pending = []
         for cid, cname, lidx, st, en, pref_max_en, gb_rel, g_min, n_grid in chr_meta:
             cA = cnt_A_leaf[lidx]
             cAB = cnt_AB_leaf[lidx]
@@ -817,21 +803,8 @@ def differential_accessibility(
                 continue
 
             if design == "cell":
-                phi_A_all, phi_B_all = _cell_interval_fano_batched(
-                    lidx, [(x[3], x[4], x[5], x[6]) for x in valid_ivs],
-                    c_is_a, w_A_full, w_B_full, bess_A_c, bess_B_c, is_a_full, is_b_full,
-                )
-                for idx_v, (st_bp, en_bp, width_bp, l0, l1, k_A, k_B, m_AB, p0_I, gz) in enumerate(valid_ivs):
-                    phi_eff = max(1.0, (1.0 - p0_I) * float(phi_A_all[idx_v]) + p0_I * float(phi_B_all[idx_v]))
-                    z_sand = gz / np.sqrt(phi_eff)
-                    pen = float(np.sqrt(2.0 * np.log(max(np.e, np.e * L_eff_bp / float(width_bp)))))
-                    t_final = (z_sand - pen) if z_sand >= 0.0 else (z_sand + pen)
-                    if (z_sand >= 0.0 and t_final <= 0.0) or (z_sand < 0.0 and t_final >= 0.0):
-                        continue
-                    rate_a = (k_A + 0.5) / max(m_AB * p0_I + 0.5, 1e-12)
-                    rate_b = (k_B + 0.5) / max(m_AB * (1.0 - p0_I) + 0.5, 1e-12)
-                    l2fc = float(np.log2(max(rate_a, 1e-12) / max(rate_b, 1e-12)))
-                    records.append((cname, st_bp, en_bp, width_bp, l2fc, k_A, k_B, t_final, z_sand))
+                for st_bp, en_bp, width_bp, l0, l1, k_A, k_B, m_AB, p0_I, gz in valid_ivs:
+                    cell_pending.append((cname, st_bp, en_bp, width_bp, lidx[l0:l1], k_A, k_B, m_AB, p0_I, gz))
                 continue
 
             if design == "paired_donor":
@@ -921,6 +894,22 @@ def differential_accessibility(
                     l2fc = float(np.log2(max(rate_a, 1e-12) / max(rate_b, 1e-12)))
                 records.append((cname, st_bp, en_bp, width_bp, l2fc, k_A, k_B, t_final, z_sand))
 
+        if design == "cell" and cell_pending:
+            phi_A_all, phi_B_all = _cell_interval_fano_batched(
+                [(x[4], x[5], x[6]) for x in cell_pending],
+                c_is_a, w_A_full, w_B_full, bess_A_c, bess_B_c, is_a_full, is_b_full,
+            )
+            for idx_v, (cname, st_bp, en_bp, width_bp, _iv_l, k_A, k_B, m_AB, p0_I, gz) in enumerate(cell_pending):
+                phi_eff = max(1.0, (1.0 - p0_I) * float(phi_A_all[idx_v]) + p0_I * float(phi_B_all[idx_v]))
+                z_sand = gz / np.sqrt(phi_eff)
+                pen = float(np.sqrt(2.0 * np.log(max(np.e, np.e * L_eff_bp / float(width_bp)))))
+                t_final = (z_sand - pen) if z_sand >= 0.0 else (z_sand + pen)
+                if (z_sand >= 0.0 and t_final <= 0.0) or (z_sand < 0.0 and t_final >= 0.0):
+                    continue
+                rate_a = (k_A + 0.5) / max(m_AB * p0_I + 0.5, 1e-12)
+                rate_b = (k_B + 0.5) / max(m_AB * (1.0 - p0_I) + 0.5, 1e-12)
+                l2fc = float(np.log2(max(rate_a, 1e-12) / max(rate_b, 1e-12)))
+                records.append((cname, st_bp, en_bp, width_bp, l2fc, k_A, k_B, t_final, z_sand))
         return records
 
     obs_spec = unit_is_a_obs if design == "nested_donor" else is_a_ab
@@ -972,8 +961,10 @@ def differential_accessibility(
     # GIL-releasing C++20 Rivera-Walther scans and SciPy sparse matvecs with bit-exact deterministic ordering.
     import os as _os_da
     from concurrent.futures import ThreadPoolExecutor as _TPE_da
+    # INFRA/TILE concurrency cap: cap parallel mirror workers at 4 to avoid OpenMP thread
+    # oversubscription and bound concurrent streaming matvec scratch buffers on deep datasets.
     _omp_t = int(_os_da.environ.get("OMP_NUM_THREADS", "0") or 0)
-    _n_w = min(len(mirror_specs), _omp_t if _omp_t > 0 else min(_os_da.cpu_count() or 1, 8))
+    _n_w = min(len(mirror_specs), 4, _omp_t if _omp_t > 0 else min(_os_da.cpu_count() or 1, 4))
     if _n_w > 1 and not is_store:
         with _TPE_da(max_workers=_n_w) as _ex:
             mirror_results = list(_ex.map(_run_one_contrast, mirror_specs))

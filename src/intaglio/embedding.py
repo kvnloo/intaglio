@@ -551,7 +551,7 @@ def _pair_t1_cov_cpp_or_py(
         chunk_iter = (
             X_csr.iter_row_chunks(8192, dtype=np.float32)
             if is_store
-            else ((s0, min(n_cells, s0 + 8192), X_csr[s0 : min(n_cells, s0 + 8192)]) for s0 in range(0, n_cells, 8192))
+            else ((s0, min(n_cells, s0 + 8192), X_csr if (s0 == 0 and n_cells <= 8192) else X_csr[s0 : min(n_cells, s0 + 8192)]) for s0 in range(0, n_cells, 8192))
         )
         for r0, r1, Xc in chunk_iter:
             if Xc.nnz == 0:
@@ -880,7 +880,7 @@ def _sparse_br_matvec_cpu(
         chunk_iter = (
             X_csr.iter_row_chunks(16384, dtype=np.float32)
             if is_store
-            else ((s0, min(n_cells, s0 + 16384), X_csr[s0 : min(n_cells, s0 + 16384)]) for s0 in range(0, n_cells, 16384))
+            else ((s0, min(n_cells, s0 + 16384), X_csr if (s0 == 0 and n_cells <= 16384) else X_csr[s0 : min(n_cells, s0 + 16384)]) for s0 in range(0, n_cells, 16384))
         )
         for r0, r1, Xc in chunk_iter:
             if Xc.nnz == 0:
@@ -1000,7 +1000,7 @@ def _hollow_matvec_cpu_direct(
         chunk_iter = (
             X_csr.iter_row_chunks(4096, dtype=np.float32)
             if cache.is_store
-            else ((s0, min(n_cells, s0 + 4096), X_csr[s0 : min(n_cells, s0 + 4096)]) for s0 in range(0, n_cells, 4096))
+            else ((s0, min(n_cells, s0 + 4096), X_csr if (s0 == 0 and n_cells <= 4096) else X_csr[s0 : min(n_cells, s0 + 4096)]) for s0 in range(0, n_cells, 4096))
         )
         for s0, s1, Xc in chunk_iter:
             ni = row_sum[s0:s1]
@@ -1083,7 +1083,7 @@ class _CudaDirectCache:
         else:
             for s0 in range(0, self.n_cells, self.chunk_cells):
                 s1 = min(self.n_cells, s0 + self.chunk_cells)
-                yield s0, s1, self.X_csr[s0:s1]
+                yield s0, s1, (self.X_csr if (s0 == 0 and s1 == self.n_cells) else self.X_csr[s0:s1])
 
     def iter_chunks(self):
         import torch
@@ -1551,7 +1551,7 @@ def _project_cells_with_noise_cov(
     chunk_iter = (
         X_csr.iter_row_chunks(chunk_cells, dtype=np.float32)
         if is_store
-        else ((s0, min(n_cells, s0 + chunk_cells), X_csr[s0 : min(n_cells, s0 + chunk_cells)]) for s0 in range(0, n_cells, chunk_cells))
+        else ((s0, min(n_cells, s0 + chunk_cells), X_csr if (s0 == 0 and n_cells <= chunk_cells) else X_csr[s0 : min(n_cells, s0 + chunk_cells)]) for s0 in range(0, n_cells, chunk_cells))
     )
     for s0, s1, Xc in chunk_iter:
         ni = row_sum[s0:s1]
@@ -1899,7 +1899,7 @@ class IntaglioEmbedding:
             ch_iter = (
                 X_new.iter_row_chunks(chunk_sz, dtype=np.float32)
                 if is_st_q
-                else ((s0, min(n_new, s0 + chunk_sz), X_csr[s0 : min(n_new, s0 + chunk_sz)]) for s0 in range(0, n_new, chunk_sz))
+                else ((s0, min(n_new, s0 + chunk_sz), X_csr if (s0 == 0 and n_new <= chunk_sz) else X_csr[s0 : min(n_new, s0 + chunk_sz)]) for s0 in range(0, n_new, chunk_sz))
             )
             for s0, s1, Xc in ch_iter:
                 Xc64 = Xc.astype(np.float64)

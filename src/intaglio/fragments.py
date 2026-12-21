@@ -892,7 +892,8 @@ def from_tile_matrix(
     if not np.any(keep):
         keep = col_tot > 0
 
-    X_csr = X_csr[:, keep].tocsr()
+    if not bool(np.all(keep)):
+        X_csr = X_csr[:, keep].tocsr()
     chr_arr = chr_arr[keep]
     st_arr = st_arr[keep]
     wd_arr = wd_arr[keep]
@@ -904,7 +905,8 @@ def from_tile_matrix(
 
     order = np.lexsort((wd_arr, st_arr, cid_arr))
     source_col_idx = np.flatnonzero(keep)[order].astype(np.int32)
-    X_csr = X_csr[:, order].tocsr()
+    if order.size > 1 and not bool(np.all(order[:-1] <= order[1:])):
+        X_csr = X_csr[:, order].tocsr()
     cid_arr = cid_arr[order]
     st_arr = st_arr[order].astype(np.int64)
     wd_arr = wd_arr[order].astype(np.int32)

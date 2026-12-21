@@ -1,4 +1,4 @@
-# INTAGLIO v0.6.0
+# INTAGLIO v0.6.1
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -14,6 +14,24 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 ![INTAGLIO embedding and 10x depth invariance](figures/fig1_embedding_depth_invariance.png)
 
+
+## What's new in v0.6.1
+
+- **Lower DA peak RAM without losing bit-exact parity (-8.03 GB on PBMC 10k):** Replaces the 24-chromosome `X_csc_ab` copy in `differential_accessibility()` with one zero-CSC batched streaming pass per contrast plus a `min(4)` concurrency cap, cutting PBMC 10k peak RAM from 18.73 GB to 10.70 GB (59.85 s, 11.6x faster than v0.5.0) and PBMC 3k from 4.07 GB to 2.96 GB (11.52 vs. 9.20 s).
+- **Tighter footprinting calibration (`T_m >= 1` closed controls):** Includes low-coverage (1–4 cuts) closed-chromatin motif sites when estimating per-motif centering `rho_m` (zero new constants), cutting K562 `chr1–22` vs. `chr19–22` `|Δz_fp|` 4.94x (1.71 -> 0.35) and `|Δp_bind|` 2.79x (0.62 -> 0.22) lifting open-tier K562/GM12878 calls & ChIP precision at 0 / 44,622 naked-DNA calls.
+- **Zero-copy CSR pass-through guards:** Skips redundant full-matrix copies when `X_csr[0:n_cells]`, `keep.all()`, or already-sorted columns match the whole input across `embedding.py`, `footprinting.py`, and `fragments.py` (0.0 change to all outputs).
+
+| Benchmark | v0.6.0 | v0.6.1 | Notes |
+|---|---:|---:|---|
+| PBMC 10k raw DA peak RAM (8.28M leaves) | 18730.87 MB | **10698.65 MB** | -8.03 GB (59.85 s, bit-exact 1,847) |
+| PBMC 3k raw DA peak RAM (2.38M leaves) | 4070.65 MB | **2955.27 MB** | -1.12 GB (11.52 s, bit-exact 5,722) |
+| K562 CTCF chr1–22 vs. chr19–22 max delta z_fp | 1.7136 | **0.3466** | 4.94x tighter (same Tn5 model) |
+| K562 CTCF chr1–22 vs. chr19–22 max delta p_bind | 0.6230 | **0.2236** | 2.79x tighter (same Tn5 model) |
+| K562 open-tier `fp_significant` (23 TFs) | 928 | **1064** | +4.1 pp ChIP precision (59.6%) |
+| K562 open-tier `p_bind >= 0.5` (23 TFs) | 323 | **382** | +6.0 pp ChIP precision (60.5%) |
+| GM12878 open-tier `fp_significant` (22 TFs) | 22279 | **24275** | +0.5 pp ChIP precision (53.7%) |
+| GM12878 open-tier `p_bind >= 0.5` (22 TFs) | 12541 | **13718** | +0.8 pp ChIP precision (59.9%) |
+| Real hg38 naked DNA `fp_significant` (22 TFs) | 0 | **0** | 0 / 44,622 sites (`p_bind >= 0.5`: 0) |
 
 ## What's new in v0.6.0
 
@@ -37,12 +55,12 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 | PBMC 3k Multiome `link_genes()` (q <= 0.05) | 0 | **23** | 0.0 TSS/gene-shuf; 0 trans FPs |
 | BMMC s1d1 Multiome `link_genes()` (q <= 0.05) | 74 | **131** | 0.0 TSS/gene-shuf; 0 trans FPs |
 
-## Known issues (0.6.0)
+## Known issues (0.6.1)
 
 - **Out-of-sample `transform(X_ref)` vs. `emb.embedding`:** Because v0.6.0 `transform()` uses LOO-calibrated projection over all features to remove overfitting, re-projecting fitted training cells differs from `emb.embedding` (Chen 1k max |Δ| 0.84, PBMC 3k 0.31; use `emb.embedding` for fitted reference cells and `transform()` for unseen queries, where query drift is 0.0).
 - **Seed-to-seed, linking seeds & GPU float32 variance:** Across 5 CPU seeds, embedding flip is 0.0028 (Arabidopsis), 0.0951 (Buenrostro), and 0.1157 (Chen 1k); `link_genes()` 5-seed flip is 0.180 (PBMC 3k, 21–25 links) and 0.127 (BMMC s1d1, down from 0.244). On T4 CUDA, 3 Buenrostro repeats give identical rank (36) and purity (0.7300) with max |ΔZ| <= 6.7e-6.
 - **Footprinting scores, open constants & v0.7.0 ceilings:** `p_bind` is the binding posterior while `occupancy_score` equals `z_fp`. Five open non-flat constants remain (doublet 3.0 + 4 element constants; 6 with nucleosome gate). Conservative Chen rank (2, 3), 69%–80% peak drop, 1,000-bp straddling, and 69/576 hot-column raw Poisson draws are queued for v0.7.0.
-- **Memory & linking count tradeoffs:** Fast DA builds a CSC column view (PBMC 10k peak 19.01 vs. 6.14 GB). `from_fragments_fast()` buffers compressed BGZF + triplets in RAM (PBMC 10k 7.23 vs. 6.10 GB) and leaves `cell_collisions = 0`. On PBMC 10k Multiome, `link_genes()` calls 526 links (vs. 581 in v0.5.0) at tighter distance (14.3 vs. 17.2 kb) with 0 shuffle FPs.
+- **Memory & linking count tradeoffs:** Zero-CSC batched DA lowers PBMC 10k peak RAM to 10.70 GB (59.85 vs. 36.51 s; still 11.6x faster than v0.5.0) and PBMC 3k to 2.96 GB (11.52 vs. 9.20 s). `from_fragments_fast()` buffers BGZF + triplets (7.23 GB) with `cell_collisions = 0`. PBMC 10k `link_genes()` calls 526 links (vs. 581 in v0.5.0) with 0 shuffle FPs.
 
 ## What's new in v0.5.0
 
@@ -273,9 +291,9 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
 | Motif-deviation quadrature | 8 log-accessibility strata × 16 GC bins, degree 3 | Per-cell conditioning (`lam_eb = 0.25`, logits ±12, step ±1.5, decoy target ≥ 16, chunk 16,384 cells) |
 | Block-Rademacher null, TW margin and solver tolerances | 4 random-phase draws (`blk_w = max(4000, 4*med_w)`); `1 + sqrt(2) * 3.5 * tw_rel(N_eff, P)` (Johnstone 2001); `tol_lanczos = clip(0.25*tw_rel, 2e-4, 2e-3)` | Distribution-free hollow Wishart edge with uncapped rank (`max_rank = None`) |
 | DA mirrors, widths and capped-count expectation | `n_mirrors = max(20, ceil(1 / alpha) - 1)`; `max_width_bp = None`; 32 depth bins, self-stopping Newton (`tol = 1e-10`), `P(Pois(mu_top) > C) > 1e-3` trigger | Mirror count scales with α; exact censored-Poisson expectation in cell, paired-donor, and nested-donor designs |
-| One-sample element background | Iterative `mu + 4*sqrt(max(mu, 1))` trim; 10-kb non-outlier window; `C_pois = 1000`; `max_width_bp = None` | Width-ascending scan, adjacent merge and residual rescan |
+| One-sample element background | Fragment path: 64-bp sub-bins, 96-bit dedup, `2*nfr_upper` window, unmasked 10/100 kb + global bg, `f_pair`, BY FDR; tile fallback: `mu+4*sqrt(mu)` trim, `C_pois=1000` | Peak-free element calling with BY FDR control |
 | Differential footprinting variance | Paired-end factor 2.0; `d0 = 10`; `df = max(2, 0.5*(TA+TB) - 2)` | Two-cuts-per-fragment bound, dispersion floor and fragment-df Student-t |
-| Footprinting KDE and decoy null | 512 points on `[q0.1%, q99.9%]`; `s_scale >= 0.5`; `bw >= 0.30`; `n_strata = min(10, max(1, n_dec // 200))` (≥ 50 decoys per stratum, MAD floor 0.5) | KDE calibrated on openness-stratified shuffled decoys; falls back to `N(0, 1 + bw^2)` below 50 decoys |
+| Footprinting centering and `p_bind` | Closed-chromatin `rho_m` (`T_m >= 1`, >=30 controls, median-T weights, 50 pseudo-count), tested `T_m >= 5`, per-motif BY `fp_qvalue`, Sellke–Bayarri–Berger `B(q)` | Strictly per-motif calibration; zero cross-motif pooling |
 | Nucleosome periodicity | > 1.15× both valleys; z ≥ 5.0 | Two-sided Poisson prominence test |
 | Linking null, sandwich and lfdr | `n_trans_per_gene = 5000`; 12 distance bins; −2·SE excess shrink; `eps = 0.01`; 256-point KDE (`bw >= 0.25`, ≥ 100 candidates / ≥ 200 tested per bin); `to_nomos_prior(min_p_link = 0.50)` | Poisson sandwich variance with distance-weighted BH and empirical `p_link = 1 - f_0(z) / f_d(z)` |
 | Genome-GC PWM thresholds | 0.01-bit DP ceiling; `p = 1e-4` (`footprint_tfs`); `motif_pvalue = 5e-4` (`build_leaf_motif_matrices`) | `5e-4` was chosen empirically on PBMC 10k (`1e-4`: 0.866, `2.5e-4`: 0.874, `5e-4`: 0.880) |
@@ -290,7 +308,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.6.0},
+  version = {0.6.1},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }
