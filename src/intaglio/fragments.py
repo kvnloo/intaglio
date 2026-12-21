@@ -13,7 +13,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -791,19 +791,36 @@ def _estimate_noise_variance_function(
     return float(a0), float(a1)
 
 
-def _coerce_to_csr(X) -> sp.csr_matrix:
-    """Convert in-memory sparse/dense matrices or backed AnnData/HDF5 datasets to CSR."""
+def _coerce_to_csr(X: Any, *, copy: bool = True, chunk_rows: int = 4096) -> sp.csr_matrix:
+    """Convert in-memory sparse/dense matrices or backed AnnData/HDF5 datasets to CSR.
+
+    Backed sparse inputs (e.g. AnnData ``CSRDataset``/``CSCDataset``) are materialized into an
+    in-memory CSR matrix via ``.to_memory()`` rather than streamed out-of-core. Backed dense
+    datasets are read in row chunks directly into CSR and stacked to avoid full dense allocation.
+    """
     if hasattr(X, "to_memory") and callable(X.to_memory):
         X = X.to_memory()
     if sp.issparse(X):
-        return X.copy() if sp.isspmatrix_csr(X) else sp.csr_matrix(X)
+        if sp.isspmatrix_csr(X):
+            return X.copy() if copy else X
+        return sp.csr_matrix(X)
     if not isinstance(X, np.ndarray) and hasattr(X, "__getitem__") and hasattr(X, "shape") and hasattr(X, "dtype"):
+        if len(X.shape) == 2:
+            n_rows, n_cols = int(X.shape[0]), int(X.shape[1])
+            if n_rows == 0:
+                return sp.csr_matrix((0, n_cols), dtype=X.dtype)
+            step = max(int(chunk_rows), 1)
+            blocks = [
+                sp.csr_matrix(np.asarray(X[start:min(start + step, n_rows)]))
+                for start in range(0, n_rows, step)
+            ]
+            return blocks[0] if len(blocks) == 1 else sp.vstack(blocks, format="csr")
         X = X[:]
     return sp.csr_matrix(X)
 
 
 def from_tile_matrix(
-    X: sp.spmatrix,
+    X: Any,
     chroms_per_feature: Sequence[str],
     starts_per_feature: Sequence[int],
     widths_per_feature: Sequence[int],
@@ -813,8 +830,12 @@ def from_tile_matrix(
     min_leaf_count: int = 2,
     store_dir: Optional[str | Path] = None,
 ) -> ChromatinDataset:
-    """Wrap any sparse or dense cell x tile/region matrix directly into INTAGLIO's peak-free ChromatinDataset."""
-    X_csr = _coerce_to_csr(X)
+    """Wrap any sparse, dense, or backed AnnData/HDF5 cell x tile/region matrix into a ChromatinDataset.
+
+    Backed sparse inputs are materialized into an in-memory CSR matrix via ``.to_memory()``
+    rather than streamed out-of-core; backed dense datasets are read in row chunks into CSR.
+    """
+    X_csr = _coerce_to_csr(X, copy=True)
     if X_csr.dtype != np.float32:
         X_csr = X_csr.astype(np.float32)
     if not X_csr.has_canonical_format:
