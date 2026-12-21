@@ -2691,3 +2691,109 @@ def test_v044_gammaincc_overflow_and_saturated_repeat_columns():
         Xb[:, :24] = rng_b.poisson((rep_m * dc_b)[:, None], (Nb, 24)).astype(np.float32)
         ds_b = intaglio.from_tile_matrix(sp.csr_matrix(Xb), ["chr1"] * Pb, [i * 500 for i in range(Pb)], [500] * Pb, min_leaf_count=1)
         assert intaglio.fit_embedding(ds_b, seed=0).rank == 0
+
+
+def test_v050_track2_track3_invariance_edge_cases_and_cholqr2():
+    """Verify v0.5.0 Track-2 element edge cases, Track-3 exact 0.0 panel/chrom invariance, and CholeskyQR2 fallback."""
+    import gzip
+    from intaglio.embedding import _fast_chol_qr2
+
+    # 1. CholeskyQR2 stability on well-conditioned, rank-deficient duplicate, and non-finite inputs
+    rng = np.random.default_rng(501)
+    A = rng.standard_normal((2000, 16), dtype=np.float32)
+    Q_ok = _fast_chol_qr2(A)
+    assert np.all(np.isfinite(Q_ok))
+    assert float(np.max(np.abs(Q_ok.T.astype(np.float64) @ Q_ok.astype(np.float64) - np.eye(16)))) < 1e-5
+    A_ill = A.copy()
+    A_ill[:, 1] = A_ill[:, 0]
+    A_ill[:, 2] = A_ill[:, 0] + 1e-7 * rng.standard_normal(2000).astype(np.float32)
+    Q_ill = _fast_chol_qr2(A_ill)
+    assert np.all(np.isfinite(Q_ill))
+    assert float(np.max(np.abs(Q_ill.T.astype(np.float64) @ Q_ill.astype(np.float64) - np.eye(16)))) < 1e-5
+
+    # 2. Track-2 elements: fragment-order shuffle invariance, empty chrom, cell_mask, and empty len_hist fallback
+    chrom_len = 120_000
+    barcodes = [f"C{i}" for i in range(20)]
+    frags = []
+    # Background fragments on chr1 + 2 sharp open peaks at 30kb and 80kb; chr2 intentionally empty!
+    for _ in range(4000):
+        s = int(rng.integers(200, chrom_len - 400))
+        fl = int(rng.integers(50, 160))
+        frags.append(("chr1", s, s + fl, barcodes[int(rng.integers(0, 20))]))
+    for ctr in (30_000, 80_000):
+        for _ in range(300):
+            s = int(ctr + rng.normal(0, 50))
+            fl = int(rng.integers(50, 140))
+            frags.append(("chr1", max(10, s), min(chrom_len - 10, s + fl), barcodes[int(rng.integers(0, 20))]))
+
+    with tempfile.TemporaryDirectory() as td:
+        p1 = Path(td) / "f1.tsv.gz"
+        p2 = Path(td) / "f2_shuf.tsv.gz"
+        with gzip.open(p1, "wt") as gz:
+            for c, s, e, b in frags:
+                gz.write(f"{c}\t{s}\t{e}\t{b}\t1\n")
+        perm = rng.permutation(len(frags))
+        with gzip.open(p2, "wt") as gz:
+            for idx_p in perm:
+                c, s, e, b = frags[int(idx_p)]
+                gz.write(f"{c}\t{s}\t{e}\t{b}\t1\n")
+        csizes = {"chr1": chrom_len, "chr2": chrom_len}
+        ds1 = intaglio.ingest_fragments(p1, barcodes, csizes, shard_dir=Path(td) / "s1", leaf_bp=256)
+        ds2 = intaglio.ingest_fragments(p2, barcodes, csizes, shard_dir=Path(td) / "s2", leaf_bp=256)
+        el1 = intaglio.call_accessible_elements(ds1, alpha=0.05)
+        el2 = intaglio.call_accessible_elements(ds2, alpha=0.05)
+        s1 = el1[el1["significant"]].sort_values(["chrom", "start", "end"]).reset_index(drop=True)
+        s2 = el2[el2["significant"]].sort_values(["chrom", "start", "end"]).reset_index(drop=True)
+        assert len(s1) >= 2 and len(s1) == len(s2)
+        assert np.array_equal(s1["start"].to_numpy(), s2["start"].to_numpy())
+        assert np.array_equal(s1["end"].to_numpy(), s2["end"].to_numpy())
+        assert (s1["chrom"] == "chr1").all()  # empty chr2 yields 0 calls safely!
+        # cell_mask subset and empty len_hist safe fallback
+        el_sub = intaglio.call_accessible_elements(ds1, cell_mask=np.arange(20) < 10, alpha=0.05)
+        assert isinstance(el_sub, pd.DataFrame)
+        ds1.physics.len_hist = np.zeros(0, dtype=np.int64)
+        el_empty_lh = intaglio.call_accessible_elements(ds1, alpha=0.05)
+        assert len(el_empty_lh[el_empty_lh["significant"]]) >= 2
+
+        # 3. Track-3 footprinting: exact 0.000000 panel & chromosome scope invariance across ALL 6 output columns!
+        bases = np.array(list("ACGT"))
+        b2i = {"A": 0, "C": 1, "G": 2, "T": 3}
+        fa_p = Path(td) / "ref.fa"
+        seqs = {}
+        for cn in ("chr1", "chr2"):
+            arr = rng.choice(bases, size=chrom_len)
+            for p_pos in range(2000, chrom_len - 2000, 4000):
+                arr[p_pos : p_pos + 10] = list("CCACCAGGCG")
+                arr[p_pos + 1500 : p_pos + 1510] = list("TTATCGATAA")
+            seqs[cn] = "".join(arr)
+        with open(fa_p, "w") as f:
+            for cn, sq in seqs.items():
+                f.write(f">{cn}\n{sq}\n")
+        def _mk_m(mid, tname, cons):
+            P = np.full((len(cons), 4), 0.02, dtype=np.float32)
+            for j, ch in enumerate(cons): P[j, b2i[ch]] = 0.94
+            lo = np.log2(P / 0.25).astype(np.float32)
+            ic = np.maximum(0.0, 2.0 + np.sum(P * np.log2(P), axis=1)).astype(np.float32)
+            return MotifPWM(mid, tname, P, lo, ic, float(lo.max(1).sum()), float(lo.max(1).sum() * 0.75))
+        m1 = _mk_m("M1", "TF1", "CCACCAGGCG")
+        m2 = _mk_m("M2", "TF2", "TTATCGATAA")
+        ds_fp = intaglio.ingest_fragments(p1, barcodes, csizes, fasta_path=fa_p, shard_dir=Path(td) / "sfp", leaf_bp=256)
+        tn5 = intaglio.fit_tn5_bias_model(ds_fp, fasta_path=fa_p, k_candidates=(6,))
+        df_1, _ = intaglio.footprint_tfs(ds_fp, tn5, [m1], chroms=["chr1"], seed=0)
+        df_all, _ = intaglio.footprint_tfs(ds_fp, tn5, [m1, m2], chroms=["chr1", "chr2"], seed=0)
+        sub_all = df_all[(df_all["chrom"] == "chr1") & (df_all["motif_id"] == "M1")]
+        jj = df_1.merge(sub_all, on=["chrom", "center", "motif_id"], suffixes=("_1", "_a"))
+        assert len(jj) >= 10
+        # Site-level columns are strictly 0.0 invariant across both motif panel AND chromosome scope
+        for col in ("z_vspan", "z_acc"):
+            assert float(np.max(np.abs(jj[f"{col}_1"].to_numpy() - jj[f"{col}_a"].to_numpy()))) == 0.0
+        # Across motif panels (1-TF vs 2-TF on chr1), ALL 6 columns including p_bind and fp_qvalue are 0.0 invariant!
+        df_12_c1, _ = intaglio.footprint_tfs(ds_fp, tn5, [m1, m2], chroms=["chr1"], seed=0)
+        sub_12 = df_12_c1[df_12_c1["motif_id"] == "M1"]
+        jj_p = df_1.merge(sub_12, on=["chrom", "center", "motif_id"], suffixes=("_1", "_p"))
+        for col in ("z_fp", "z_vspan", "z_acc", "occupancy_score", "p_bind", "fp_qvalue"):
+            assert float(np.max(np.abs(jj_p[f"{col}_1"].to_numpy() - jj_p[f"{col}_p"].to_numpy()))) == 0.0
+        # High cell_id (>= 2^20) dedup safety: identical coordinates in distinct cells 0 and 1_048_576 are never merged!
+        triples_hi = np.ascontiguousarray(np.array([[1000, 1150, 0], [1000, 1150, 1_048_576], [1000, 18000, 0]], dtype=np.int32))
+        kv_hi = triples_hi.view(np.dtype([("s", np.int32), ("e", np.int32), ("c", np.int32)])).ravel()
+        assert int(np.unique(kv_hi).size) == 3

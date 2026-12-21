@@ -1,4 +1,4 @@
-# INTAGLIO v0.4.4
+# INTAGLIO v0.5.0
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -10,35 +10,40 @@ https://github.com/user-attachments/assets/49beee65-f606-451d-a81a-c7f1ca1f0741
 
 INTAGLIO (`intaglio-atac`) combines peak-free element calling, chromatin embedding, footprinting, and motif scoring into one inhomogeneous Poisson point-process model (an alternative to MACS2/3, Signac/ArchR/SnapATAC2, and chromVAR — on embedding purity, replacing SnapATAC2 holds on the internal table below, not on the independent 13-dataset set; see Known issues and Independent Open Benchmark).
 
-It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse fragment-, insertion-, and overdispersed count matrices, with zero tuning knobs.
+It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse, dense, and disk-backed AnnData fragment-, insertion-, and overdispersed count matrices, with zero tuning knobs.
 
 ![INTAGLIO embedding and 10x depth invariance](figures/fig1_embedding_depth_invariance.png)
 
 
-## What's new in v0.4.4
+## What's new in v0.5.0
 
-- **Unified Block-Rademacher hollow Wishart null:** Adds an empirical variance function, rank-1 compositional deflation, smooth `min(1, Var/Mean)` dispersion damping, Johnstone (2001) Tracy–Widom scaling, and one O(nnz) Block-Rademacher null (`intaglio_sparse_br_spmm`). Handles fragments, binary 0/1, insertions, and NB2 counts in one equation.
-- **Capped-count DA & input validation:** `differential_accessibility()` fits the exact censored-Poisson saturation expectation for active integer caps across cell and donor designs (binary 0/1 and cap-2 through cap-4 give 0 / 0 false calls vs. 115 / 115 cell, 58 / 58 paired-donor, and 102 / 102 nested-donor in v0.4.3). `from_tile_matrix()` rejects non-integer floats with `ValueError`.
-- **Resolves v0.4.3 insertion-count & overdispersed rank explosions and timeouts (8-thread CPU on 16-vCPU containers):**
+- **Local-background element calling (4W/0L vs. MACS3):** On fragment shards, `call_accessible_elements()` deduplicates exact 96-bit `(start, end, cell_id)` stacks, projects cuts onto 64-bp sub-bins with an NFR-derived window, uses unmasked 10 kb / 100 kb / global background with paired-end upper-bound dispersion `f_pair`, and controls FDR via Benjamini–Yekutieli.
+- **Panel-invariant, zero-cap TF footprinting:** `footprint_tfs()` calibrates per-motif closed-chromatin centering `rho_m` and true per-motif BY `fp_qvalue` (`max |Δ| = 0.0000` for 1-TF vs. 22-TF across all 6 columns), and combines local NFR enrichment `z_nfr` with Sellke–Bayarri–Berger steric calibration in `p_bind` (0 / 42,048 real naked-DNA calls).
+- **CPU embedding speedup & backed/dense AnnData support:** CholeskyQR2 with automatic QR fallback and subspace matvec reuse accelerate CPU embeddings 1.09×–2.14× across all 12 open benchmarks with identical rank and 15-NN purity (coordinate differences <= 7.2e-6), alongside backed AnnData (`backed='r'`) and dense `ndarray` support (#7).
 
-| Dataset | v0.4.3 Purity (Wall) | v0.4.4 Purity (Wall) |
-|---|---:|---:|
-| Buenrostro 2018 (2k) | 0.7158 (23.9 s) | **0.7300** (26.6 s) |
-| Arabidopsis root (5k) | 0.6045 (106.7 s) | **0.7037** (16.1 s) |
-| Zebrafish embryo (23k) | 0.8203 (83.2 s) | **0.8401** (58.8 s) |
-| Drosophila embryo (23k) | TIMEOUT (>1,800 s)* | **0.8677** (146.0 s) |
-| BMMC Multiome (69k) | TIMEOUT (>1,800 s) | **0.8101** (272.4 s) |
-| Cusanovich atlas (45k) | TIMEOUT (>1,800 s) | **0.8517** (675.8 s) |
-| PBMC 3k Multiome (raw) | 0.7161 (45.0 s) | **0.7173** (91.6 s) |
+| Benchmark | v0.4.4 | v0.5.0 | Reference |
+|---|---:|---:|---:|
+| PBMC 3k elements (bp-F1) | 0.5591 | **0.6607** | 0.6010 (MACS3) |
+| PBMC 10k elements (bp-F1) | 0.3661 | **0.6835** | 0.6480 (MACS3) |
+| K562 bulk elements (bp-F1) | 0.5573 | **0.6469** | 0.5835 (MACS3) |
+| GM12878 bulk elements (bp-F1) | 0.6735 | **0.8267** | 0.7715 (MACS3) |
+| Real hg38 naked DNA elements (chr19–22) | 260 | **195** | 2,999 (MACS3) |
+| K562 chr1–22 `p_bind` macro-AUROC (19 TFs) | 0.5760 | **0.7114** | 0.7052 (TOBIAS) |
+| K562 chr1–22 `acc+PWM+p_bind` (19 TFs) | 0.7057 | **0.7487** | 0.7219 (`acc+PWM`) |
+| GM12878 chr1–22 `p_bind` macro-AUROC (18 TFs) | 0.5965 | **0.7275** | 0.7472 (TOBIAS) |
+| GM12878 chr1–22 `acc+PWM+p_bind` (18 TFs) | 0.7097 | **0.7561** | 0.7168 (`acc+PWM`) |
+| Buenrostro 2018 embedding wall (5-rep med) | 28.41 s | **21.27 s** | 1.34× faster |
+| PBMC 3k raw embedding wall (5-rep med) | 103.56 s | **78.06 s** | 1.33× faster |
+| Cusanovich 45k embedding wall | 666.28 s | **550.12 s** | 1.21× faster |
 
-  *In the earlier audited 3,600 s-cap run, v0.4.3 finished Drosophila in 1,482.5 s at purity 0.7996. Across all 12 open-tier datasets, v0.4.4 reaches 0.8168 mean 15-NN purity (within 1.74 pp of SnapATAC2 0.8342; 2W/3T/7L; 33.8 GB peak RSS vs. >51 GB timeouts in v0.4.3) and 0.5591 PBMC 3k element F1.
-- **Null, shuffle, GPU & store parity:** K* = 0 at seed 0 on all 32 structureless nulls from 1k to 60k cells (incl. 5% depth-proportional repeats, 0/0/0 on 3-seed Arabidopsis Poisson, and 0/49 always-on/constant controls). Row+column shuffle 15-NN flip is 0.0000 on Buenrostro and < 0.0001 on Arabidopsis, with verified CUDA, `transform()`, `save()`/`load()`, and store parity.
+- **Footprinting ranking, call counts & nulls:** Within peaks, `p_bind` combines local NFR enrichment (alone ~0.711 on K562) with steric depletion (CTCF 0.8057 / 0.8249). On chr1–22, BY calibration trades call count for higher ChIP precision: K562 `fp_significant` 4,135 (60.2%) -> 1,828 (69.0%), GM12878 40,012 (48.2%) -> 25,824 (53.3%), with 0 / 42,048 naked-DNA calls.
 
-## Known issues (0.4.4)
+## Known issues (0.5.0)
 
-- **Seed-to-seed neighbor jitter on real data:** Across 5 seeds (0, 1, 2, 7, 42), 15-NN purity SD is 0.00005 to 0.00095, while 15-NN neighbor flip is 0.0040 on Arabidopsis, 0.0456 on Zebrafish, 0.1803 on Buenrostro (down from 0.3505 in v0.4.3), and 0.2665 on Chen cov1000. Deterministic Lanczos is scheduled for v0.5.0.
-- **Ultra-low coverage, peak weighting & >1 kb straddling:** On Chen cov250/cov1000, INTAGLIO under-selects rank (K* = 2 and 3). On peak matrices, open-chromatin weighting drops 69%–80% of lower-coverage peaks (continuous weighting planned for v0.5.0). Local straddling covers pairs within 1,000 bp (>1.2 kb paired-cut nulls can exceed that horizon).
-- **Conservative `link_genes()`, slow deep DA & element breadth:** `link_genes()` returns 0 links at q <= 0.05 on PBMC 3k and BMMC s1d1 (0 trans-chromosomal false links). On deep PBMC 10k (~3M leaves), DA exceeded 1,470 s. On hg38 naked DNA (chr19–22), INTAGLIO calls 260 elements vs. 2,999 MACS3 false peaks while trailing MACS3 F1 on open benchmarks.
+- **Seed-to-seed & GPU float32 variance:** Across 5 CPU seeds, 15-NN neighbor flip is 0.0029 on Arabidopsis, 0.1038 on Buenrostro, and 0.1660 on Chen cov1000. On NVIDIA T4 CUDA, 3 identical-seed Buenrostro repeats give identical rank (K* = 36) and purity (0.7300) with `cuSPARSE` float32 rounding max |ΔZ| <= 6.7e-6.
+- **Footprinting call counts & element constants:** Under per-motif BY and Sellke–Bayarri–Berger calibration, `p_bind >= 0.5` counts are 662 on K562 (65.9% ChIP precision vs. 8,274 / 86.6% in v0.4.4) and 14,304 on GM12878 (58.6% vs. 13,329 / 84.8%). Four non-flat element constants (64-bp sub-bin, 1-bin pad, 10 kb background, 2× NFR window) stay open for v0.6.0.
+- **Ultra-low coverage, peak weighting, >1 kb straddling & hot columns:** On Chen cov250/cov1000 rank stays conservative (K* = 2, 3); on peak matrices open-chromatin weighting drops 69%–80% of lower-coverage peaks. Local straddling covers pairs within 1,000 bp (>1.2 kb nulls can exceed it), and 0.83%–2% hot-column raw Poisson draws give K* = 1–2 in 69/576 (v0.6.0 rebuild).
+- **Conservative `link_genes()` & slow deep DA:** `link_genes()` returns 0 links at q <= 0.05 on PBMC 3k and BMMC s1d1 (0 trans-chromosomal false links). On deep PBMC 10k (~3M leaves), `differential_accessibility()` exceeded 1,470 s.
 
 ## What's new in v0.4.0
 
@@ -263,7 +268,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.4.4},
+  version = {0.5.0},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

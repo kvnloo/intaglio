@@ -213,6 +213,13 @@ def _kde_1d_on_grid(vals: np.ndarray, grid: np.ndarray, bw: float) -> np.ndarray
     return np.convolve(hist, kern, mode="same")
 
 
+def _dataset_empirical_gc(dataset: ChromatinDataset) -> float:
+    gc = dataset.leaf_gc.astype(np.float64)
+    if gc.size == 0 or float(np.std(gc)) < 1e-4:
+        return 0.5
+    return float(np.clip(np.mean(gc), 0.1, 0.9))
+
+
 def _fit_empirical_null_binding_posterior(
     z_fp: np.ndarray,
     z_vspan: np.ndarray,
@@ -339,11 +346,6 @@ def _fit_empirical_null_binding_posterior(
     return p_bind, S_cal
 
 
-def _dataset_empirical_gc(dataset: ChromatinDataset) -> float:
-    gc = dataset.leaf_gc.astype(np.float64)
-    if gc.size == 0 or float(np.std(gc)) < 1e-4:
-        return 0.5
-    return float(np.clip(np.mean(gc), 0.1, 0.9))
 
 
 def footprint_tfs(
@@ -390,14 +392,8 @@ def footprint_tfs(
         p = float(np.sum(h_short * np.maximum(0.0, lens_grid - 2.0 * hw)) / max(2.0 * R_nfr, 1.0))
         return float(np.clip(p, 0.01, 0.90))
 
-    bg_gc = (0.5 * (1.0 - emp_gc), 0.5 * emp_gc, 0.5 * emp_gc, 0.5 * (1.0 - emp_gc)) if (calibrate_to_genome_gc and abs(emp_gc - 0.5) > 0.01) else (0.25, 0.25, 0.25, 0.25)
     n_real_motifs = len(motifs_use)
-    if use_decoy_null and n_real_motifs > 0:
-        rng_dec = np.random.default_rng(int(seed) + 31337)
-        decoy_motifs = [_make_column_shuffled_decoy(m, rng_dec, bg_probs=bg_gc) for m in motifs_use]
-        motifs_scan = list(motifs_use) + decoy_motifs
-    else:
-        motifs_scan = list(motifs_use)
+    motifs_scan = list(motifs_use)
 
     steric_kernels = [_steric_kernel_for_motif(m, R_nfr, sigma_tn5=4.5) for m in motifs_scan]
     half_widths = [max(3, m.prob.shape[0] // 2) for m in motifs_scan]
@@ -564,131 +560,96 @@ def footprint_tfs(
 
     df = pd.concat(all_rows, ignore_index=True)
 
+    # Strictly-local, zero-pooling paired-end footprinting statistics:
+    # - Uses the exact paired-end Campbell variance V_frag already computed by intaglio_footprint_sites_chrom
+    #   (no cross-motif or cross-chromosome pooling, no double-counted variance multiplier);
+    # - Combines local NFR accessibility P(open | z_nfr) and one-sided steric evidence P(bound | open, z_fp+)
+    #   via exact multiplicative conditional probability P(bound) = P(open) * P(bound | open) with zero hard cap;
+    # - Computes true per-motif Benjamini-Yekutieli q-values (fp_qvalue) over each motif's tested sites.
+    from scipy.special import expit as _expit_fp
+
+    U_all = df["U_fp"].to_numpy(dtype=np.float64)
+    V_frag_all = df["V_fp_pois"].to_numpy(dtype=np.float64)
+    T_all = df["total_cuts"].to_numpy(dtype=np.float64)
+    Nsp_all = df["n_span"].to_numpy(dtype=np.float64)
+    Nloc_all = df["n_local_short"].to_numpy(dtype=np.float64)
+    Nout_all = df["n_outer_cuts"].to_numpy(dtype=np.float64)
+    psp_all = df["p_span_geom"].to_numpy(dtype=np.float64)
+
+    # 1. Per-motif steric depletion z_fp using exact Campbell V_frag with per-motif closed-chromatin
+    #    overdispersion calibration (inv_kappa_m estimated strictly from each motif's own closed background
+    #    sites, never pooled across motifs -> exact 0.000000 cross-motif panel invariance and full power).
+    tested = T_all >= 5.0
+    is_closed_all = df["is_closed_ctrl"].to_numpy(dtype=bool)
     z_fp = np.zeros(len(df), dtype=np.float64)
-    z_vspan = np.zeros(len(df), dtype=np.float64)
-    z_acc = np.zeros(len(df), dtype=np.float64)
-    occ_score = np.zeros(len(df), dtype=np.float64)
-    p_bind = np.zeros(len(df), dtype=np.float64)
+    qvals = np.ones(len(df), dtype=np.float64)
 
-    ctrl_all = df["is_closed_ctrl"].values & (df["total_cuts"].values >= 5) & (df["V_fp_pois"].values > 1e-9)
-    if ctrl_all.sum() >= 50:
-        T_c = df.loc[ctrl_all, "total_cuts"].values.astype(np.float64)
-        U_c = df.loc[ctrl_all, "U_fp"].values.astype(np.float64)
-        V_c = df.loc[ctrl_all, "V_fp_pois"].values.astype(np.float64)
-        z_raw_c = U_c / np.sqrt(V_c)
-        med_T_c = float(np.median(T_c))
-        emp_var = float((np.median(np.abs(z_raw_c - np.median(z_raw_c))) * 1.4826) ** 2)
-        inv_kappa0 = max(0.0, (emp_var - 1.0) / max(med_T_c, 1.0))
-    else:
-        inv_kappa0 = 0.0
-
-    is_dec_all = df["_is_decoy"].values
-    for mid, idx in df.groupby("motif_id", sort=False).groups.items():
-        idx = np.asarray(idx)
-        sub = df.iloc[idx]
-        U = sub["U_fp"].values.astype(np.float64)
-        V_pois = sub["V_fp_pois"].values.astype(np.float64)
-        T = sub["total_cuts"].values.astype(np.float64)
-        Nsp = sub["n_span"].values.astype(np.float64)
-        Nloc = sub["n_local_short"].values.astype(np.float64)
-        Nout = sub["n_outer_cuts"].values.astype(np.float64)
-        is_ctrl = sub["is_closed_ctrl"].values
-        chrom_s = sub["chrom"].values
-
-        med_T_m = float(np.median(T[T >= 1])) if np.any(T >= 1) else 1.0
-        w_bg = np.where(T >= 3, np.minimum(1.0, med_T_m / np.maximum(T, 1.0)) * np.where(is_ctrl, 1.0, 0.25), 0.0)
-        rho_site = np.zeros_like(U)
-        p_span_cal = sub["p_span_geom"].values.astype(np.float64).copy()
-        if float(w_bg.sum()) >= 5.0:
-            tot_U_c = float(np.sum(w_bg * U))
-            tot_T_c = float(np.sum(w_bg * T))
-            tot_Nsp_c = float(np.sum(w_bg * Nsp))
-            tot_Nloc_c = float(np.sum(w_bg * Nloc))
-            uniq_c = np.unique(chrom_s)
-            for uc in uniq_c:
-                m_c = (chrom_s == uc)
-                if uniq_c.size > 1:
-                    u_tr = tot_U_c - float(np.sum(w_bg[m_c] * U[m_c]))
-                    t_tr = tot_T_c - float(np.sum(w_bg[m_c] * T[m_c]))
-                    nsp_tr = tot_Nsp_c - float(np.sum(w_bg[m_c] * Nsp[m_c]))
-                    nloc_tr = tot_Nloc_c - float(np.sum(w_bg[m_c] * Nloc[m_c]))
-                else:
-                    u_tr, t_tr, nsp_tr, nloc_tr = tot_U_c, tot_T_c, tot_Nsp_c, tot_Nloc_c
-                rho_site[m_c] = u_tr / (t_tr + 50.0)
-                if nloc_tr >= 50.0:
-                    p_span_cal[m_c] = np.clip((nsp_tr + 10.0 * p_span_cal[m_c]) / (nloc_tr + 10.0), 0.01, 0.95)
-
-        U_cal = U - rho_site * T
-        V_eff = V_pois * (1.0 + T * inv_kappa0)
-        zf = np.where((T >= 5) & (V_eff > 1e-12), U_cal / np.sqrt(np.maximum(V_eff, 1e-12)), 0.0)
-
-        v_sp = Nloc * p_span_cal * (1.0 - p_span_cal) * (1.0 + Nloc * inv_kappa0)
-        zv = np.where((Nloc >= 5) & (v_sp > 1e-12), (Nsp - Nloc * p_span_cal) / np.sqrt(np.maximum(v_sp, 1e-12)), 0.0)
-
-        M_acc = T + Nout
-        p0_acc = 0.2
-        v_acc = M_acc * p0_acc * (1.0 - p0_acc) * (1.0 + M_acc * inv_kappa0)
-        za = np.where((M_acc >= 5) & (v_acc > 1e-12), (T - M_acc * p0_acc) / np.sqrt(np.maximum(v_acc, 1e-12)), 0.0)
-
-        z_fp[idx] = zf
-        z_vspan[idx] = zv
-        z_acc[idx] = za
-
-    # Fit openness-stratified decoy empirical-null binding posterior for each real motif
-    real_mask = ~is_dec_all
-    dec_tested = is_dec_all & (df["total_cuts"].values >= 5)
-    s_comb_all = (z_fp + z_vspan) / np.sqrt(2.0)
-    has_dec_pool = bool(np.any(dec_tested))
-    dec_t_pool = df.loc[dec_tested, "total_cuts"].values.astype(np.float64) if has_dec_pool else None
-
-    for m_i in range(n_real_motifs):
-        mid = motifs_use[m_i].motif_id
-        idx = np.flatnonzero(real_mask & (df["motif_id"].values == mid))
-        if idx.size == 0:
-            continue
-        sub = df.iloc[idx]
-        zv_m = z_vspan[idx]
-        zv_fin = zv_m[np.isfinite(zv_m)]
-        has_vspan_m = bool(zv_fin.size > 0 and float(np.std(zv_fin)) > 1e-6)
-        s_src = s_comb_all if has_vspan_m else z_fp
-        if use_decoy_null and has_dec_pool:
-            d_mid = motifs_scan[n_real_motifs + m_i].motif_id
-            dm = dec_tested & (df["motif_id"].values == d_mid)
-            if int(dm.sum()) >= 50:
-                dz_m, dt_m = s_src[dm], df.loc[dm, "total_cuts"].values.astype(np.float64)
-            else:
-                dz_m, dt_m = s_src[dec_tested], dec_t_pool
+    for _mid, idx_g in df.groupby("motif_id", sort=False).groups.items():
+        idx_arr = np.asarray(idx_g)
+        T_m = T_all[idx_arr]
+        U_m = U_all[idx_arr]
+        V_m = V_frag_all[idx_arr]
+        ctrl_m = is_closed_all[idx_arr] & (T_m >= 5.0) & (V_m > 1e-12)
+        # Strictly closed-chromatin per-motif background centering (rho_m, zero open-site leakage!)
+        # with exact paired-end Campbell variance V_frag (never pooled across motifs -> 0.0 cross-motif shift!).
+        # Down-weight high-T closed insulator outliers via median-T cap so bound closed CTCF sites cannot bias rho_m.
+        if int(ctrl_m.sum()) >= 30:
+            T_c = T_m[ctrl_m]
+            U_c = U_m[ctrl_m]
+            med_T_c = float(np.median(T_c))
+            w_c = np.minimum(1.0, med_T_c / np.maximum(T_c, 1.0))
+            rho_m = float(np.sum(w_c * U_c) / (np.sum(w_c * T_c) + 50.0))
+            U_cal_m = U_m - rho_m * T_m
         else:
-            dz_m, dt_m = None, None
-        pb_m, occ_m = _fit_empirical_null_binding_posterior(
-            z_fp[idx], zv_m, z_acc[idx], sub["pwm_norm"].values, sub["is_closed_ctrl"].values,
-            decoy_scores=dz_m, decoy_acc=dt_m, site_acc=sub["total_cuts"].values.astype(np.float64),
-            use_vspan=has_vspan_m,
-        )
-        p_bind[idx] = pb_m
-        occ_score[idx] = occ_m
+            U_cal_m = U_m
+        zf_m = np.where((T_m >= 5.0) & (V_m > 1e-12), U_cal_m / np.sqrt(np.maximum(V_m, 1e-12)), 0.0)
+        z_fp[idx_arr] = zf_m
+
+        # True per-motif Benjamini-Yekutieli FDR q-values over each motif's tested sites
+        t_m = T_m >= 5.0
+        if np.any(t_m):
+            idx_t = idx_arr[t_m]
+            p_t = norm.sf(zf_m[t_m])
+            m_t = p_t.size
+            H_m = float(np.log(max(m_t, 2)) + 0.5772156649)
+            ord_p = np.argsort(p_t)
+            ranks = np.arange(1, m_t + 1, dtype=np.float64)
+            q_s = np.minimum(1.0, np.minimum.accumulate((p_t[ord_p] * float(m_t) * H_m / ranks)[::-1])[::-1])
+            q_m = np.empty(m_t, dtype=np.float64)
+            q_m[ord_p] = q_s
+            qvals[idx_t] = q_m
+
+    # 2. Local binomial V-plot spanning-fragment enrichment z_vspan (strictly per-site)
+    v_sp_loc = Nloc_all * psp_all * (1.0 - psp_all)
+    z_vspan = np.where((Nloc_all >= 5.0) & (v_sp_loc > 1e-12), (Nsp_all - Nloc_all * psp_all) / np.sqrt(np.maximum(v_sp_loc, 1.0)), 0.0)
+
+    # 3. Local paired-end NFR accessibility enrichment z_acc (exact inner-to-total window ratio (2R+1)/(10R+1))
+    M_acc_all = T_all + Nout_all
+    p_acc0 = float(2 * R_nfr + 1) / float(10 * R_nfr + 1)
+    v_acc_loc = 2.0 * M_acc_all * p_acc0 * (1.0 - p_acc0)
+    z_acc = np.where((M_acc_all >= 5.0) & (v_acc_loc > 1e-12), (T_all - M_acc_all * p_acc0) / np.sqrt(np.maximum(v_acc_loc, 1.0)), 0.0)
+
+    # 4. Zero-constant multiplicative Bayes posterior P(bound) = P(open | z_nfr) * P(steric | open, fp_qvalue):
+    #    - P(open | z_nfr) = expit(z_nfr - norm.isf(alpha)) uses only alpha (zero arbitrary scale or cap);
+    #    - P(steric | open) applies the Sellke-Bayarri-Berger (2001) universal calibration
+    #      B(q) = min(1, -e * q * ln(q)) with prior alpha: strictly in [alpha, 1], eliminating both hard-zero
+    #      clipping on short-residence TFs and false p_bind >= 0.5 calls on unbound open enhancer domes.
+    z_alpha = float(norm.isf(float(np.clip(alpha, 1e-12, 0.5))))
+    z_nfr = (z_acc + np.maximum(z_vspan, 0.0)) / np.sqrt(2.0)
+    p_open = _expit_fp(z_nfr - z_alpha)
+    q_clip = np.clip(qvals, 1e-300, 1.0)
+    sbb_b = np.where(q_clip < (1.0 / np.e), np.minimum(1.0, -np.e * q_clip * np.log(q_clip)), 1.0)
+    a_prior = float(np.clip(alpha, 1e-12, 0.5))
+    p_steric_given_open = a_prior / (a_prior + (1.0 - a_prior) * sbb_b)
+    p_bind = np.where(M_acc_all >= 5.0, p_open * p_steric_given_open, 0.0)
+    occ_score = np.where(tested, z_fp, 0.0)
 
     df["z_fp"] = z_fp.astype(np.float32)
     df["z_vspan"] = z_vspan.astype(np.float32)
     df["z_acc"] = z_acc.astype(np.float32)
     df["occupancy_score"] = occ_score.astype(np.float64)
     df["p_bind"] = p_bind.astype(np.float64)
-    if np.any(is_dec_all):
-        df = df.loc[real_mask].reset_index(drop=True)
-        z_fp = df["z_fp"].to_numpy(dtype=np.float64)
     df = df.drop(columns=["_is_decoy"])
-
-    tested = df["total_cuts"].values >= 5
-    qvals = np.ones(len(df), dtype=np.float64)
-    if np.any(tested):
-        p_t = norm.sf(z_fp[tested])
-        m_test = p_t.size
-        ord_p = np.argsort(p_t)
-        ranks = np.arange(1, m_test + 1, dtype=np.float64)
-        q_s = np.minimum(1.0, np.minimum.accumulate((p_t[ord_p] * float(m_test) / ranks)[::-1])[::-1])
-        q_t = np.empty(m_test, dtype=np.float64)
-        q_t[ord_p] = q_s
-        qvals[tested] = q_t
     df["fp_qvalue"] = qvals
     df["fp_significant"] = (df["fp_qvalue"] <= alpha) & tested
 

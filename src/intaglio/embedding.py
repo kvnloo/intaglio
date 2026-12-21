@@ -1285,6 +1285,31 @@ def _lanczos_spectral_bounds_gpu(mv_fn, n_feat: int, dev, max_steps: int = 80, t
     return float(ev_t[-1]), float(ev_t[0])
 
 
+def _fast_chol_qr2(X: np.ndarray) -> np.ndarray:
+    """Fast CholeskyQR2 for tall-skinny (P >> k) float32 matrices with exact np.linalg.qr fallback."""
+    Q = np.ascontiguousarray(X, dtype=np.float32)
+    n_r, k = Q.shape
+    if n_r <= 4 * k or k == 0:
+        Q_fb, _ = np.linalg.qr(Q, mode="reduced")
+        return np.ascontiguousarray(Q_fb, dtype=np.float32)
+    from scipy.linalg import cholesky as _sp_chol, solve_triangular as _sp_tri
+    eye_k = np.eye(k, dtype=np.float64)
+    for _ in range(2):
+        G = (Q.T @ Q).astype(np.float64)
+        if not np.all(np.isfinite(G)):
+            Q_fb, _ = np.linalg.qr(Q, mode="reduced")
+            return np.ascontiguousarray(Q_fb, dtype=np.float32)
+        G = 0.5 * (G + G.T)
+        try:
+            R = _sp_chol(G, lower=False, check_finite=False)
+            R_inv = _sp_tri(R, eye_k, lower=False, check_finite=False).astype(np.float32)
+        except np.linalg.LinAlgError:
+            Q_fb, _ = np.linalg.qr(Q, mode="reduced")
+            return np.ascontiguousarray(Q_fb, dtype=np.float32)
+        Q = Q @ R_inv
+    return Q
+
+
 def _solve_hollow_spectrum(
     X_csr: SparseLike,
     wf: np.ndarray,
@@ -1444,28 +1469,31 @@ def _solve_hollow_spectrum(
     sigma_shift = max(0.0, -float(lam_min_bio))
     max_k_cap = max(1, min(n_feat - 1, n_cells - 1) if max_rank is None else min(int(max_rank), n_feat - 1, n_cells - 1))
     q_cur = min(max_k_cap + 8, max(24, min(max_k_cap + 8, 64)), max(2, n_feat - 1))
+    def _cpu_bio_mv(V_in: np.ndarray) -> np.ndarray:
+        res = _hollow_matvec_cpu_direct(X_csr, wf, V_in, B_gc, alpha_gc, omega, mode=0, cpu_cache=c_cache)
+        if local_band is not None:
+            res = res - (local_band @ V_in)
+        if comp_u is not None:
+            res = res - np.outer(comp_u, comp_lam * (comp_u @ V_in)).astype(np.float32)
+        return res
+
     rng = np.random.default_rng(seed + 13)
     Q = rng.standard_normal((n_feat, q_cur)).astype(np.float32)
-    Q, _ = np.linalg.qr(Q, mode="reduced")
+    Q = _fast_chol_qr2(Q)
     prev_ev_top = None
     evals = np.zeros(0, dtype=np.float64)
     U = np.zeros((n_feat, 0), dtype=np.float32)
     for _outer in range(8):
+        CQ_cached = None
         for it in range(16):
-            CQ = _hollow_matvec_cpu_direct(X_csr, wf, Q, B_gc, alpha_gc, omega, mode=0, cpu_cache=c_cache)
-            if local_band is not None:
-                CQ = CQ - (local_band @ Q)
-            if comp_u is not None:
-                CQ = CQ - np.outer(comp_u, comp_lam * (comp_u @ Q)).astype(np.float32)
+            CQ = CQ_cached if CQ_cached is not None else _cpu_bio_mv(Q)
+            CQ_cached = None
             SQ = (CQ + sigma_shift * Q) if sigma_shift > 0.0 else CQ
-            Q, _ = np.linalg.qr(SQ, mode="reduced")
+            Q = _fast_chol_qr2(SQ)
             if it >= 3 and (it % 2 == 1 or it == 15):
-                CQ2 = _hollow_matvec_cpu_direct(X_csr, wf, Q, B_gc, alpha_gc, omega, mode=0, cpu_cache=c_cache)
-                if local_band is not None:
-                    CQ2 = CQ2 - (local_band @ Q)
-                if comp_u is not None:
-                    CQ2 = CQ2 - np.outer(comp_u, comp_lam * (comp_u @ Q)).astype(np.float32)
-                T_s = (Q.T.astype(np.float64) @ CQ2.astype(np.float64))
+                CQ2 = _cpu_bio_mv(Q)
+                CQ_cached = CQ2  # reuse on next iteration -> eliminates duplicate H @ Q matvec!
+                T_s = (Q.T @ CQ2).astype(np.float64)
                 T_s = 0.5 * (T_s + T_s.T)
                 ev_l, W_l = np.linalg.eigh(T_s)
                 idx_d = np.argsort(ev_l)[::-1]
@@ -1485,7 +1513,7 @@ def _solve_hollow_spectrum(
             break
         extra = rng.standard_normal((n_feat, q_next - q_cur)).astype(np.float32)
         Q = np.concatenate([Q, extra], axis=1)
-        Q, _ = np.linalg.qr(Q, mode="reduced")
+        Q = _fast_chol_qr2(Q)
         q_cur = Q.shape[1]
         prev_ev_top = None
     return tau, evals, U

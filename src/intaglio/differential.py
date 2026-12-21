@@ -980,13 +980,138 @@ def call_accessible_elements(
     min_width_bp: Optional[int] = None,
     max_width_bp: Optional[int] = None,
 ) -> pd.DataFrame:
-    """One-sample continuous multi-scale peak-free accessible-element caller (MACS3 successor).
+    """One-sample peak-free accessible-element caller (MACS3 successor).
 
-    Runs the Rivera-Walther continuous multiscale Binomial-GLR scan contrasting observed chromatin
-    coverage against the local + chromosome-wide background rate (Poisson/Binomial exact GLR with
-    Dumbgen-Spokoiny scale calibration and BH FDR across all chromosomes).
+    When raw fragment shards are present (`dataset.shard_dir is not None`), deduplicates exact
+    `(start, end, cell_id)` PCR stacks, projects Tn5 cuts onto 64-bp sub-bins with an NFR-derived
+    symmetric window (`~2 * nfr_upper_bp`), evaluates paired-end upper-bound dispersion-scaled
+    Poisson upper tails (`f_pair = 1 + P(flen <= w_bp)`) against an unmasked `max(10 kb, 100 kb, global)`
+    local background, and controls genome-wide FDR via Benjamini-Yekutieli. On tile-only matrices
+    without fragment shards, falls back to the Rivera-Walther multiscale Binomial-GLR scan.
     """
     cols_out = ["chrom", "start", "end", "width_bp", "counts", "expected", "fold_enrichment", "score", "z_glr", "qvalue", "significant"]
+
+    # High-resolution 64-bp sub-bin unmasked multi-scale local-background caller when raw fragment shards are available:
+    # - Deduplicates identical (start, end, cell_id) PCR stacks;
+    # - Uses unmasked max(10 kb, 100 kb, global) local background scaled by paired-end upper-bound dispersion
+    #   f_pair = 1 + P(flen <= w_bp) derived strictly from dataset.physics.len_hist;
+    # - Controls genome-wide FDR under arbitrary local correlation via independent-summit Benjamini-Yekutieli (2001).
+    if dataset.shard_dir is not None and len(dataset.chroms) > 0:
+        from scipy.special import gammainc as _gammainc_el
+        from .fragments import read_chrom_shard
+
+        n_cells_el = int(dataset.X_leaf.shape[0])
+        cm_bool = None
+        if cell_mask is not None:
+            cm_bool = np.asarray(cell_mask, dtype=bool).ravel()
+            if cm_bool.size != n_cells_el:
+                raise ValueError(f"cell_mask length {cm_bool.size} != n_cells {n_cells_el}.")
+
+        sub_bp = 64
+        nfr_up = float(getattr(dataset.physics, 'nfr_upper_bp', 150.0) or 150.0)
+        w_raw = max(3, int(round(2.0 * nfr_up / float(sub_bp))))
+        w_bins = w_raw if (w_raw % 2 == 1) else (w_raw + 1)  # odd symmetric window ~ 2 * nfr_upper_bp
+        w_bp = sub_bp * w_bins
+        lh = np.asarray(dataset.physics.len_hist, dtype=np.float64)
+        p_in_win = float(lh[: min(w_bp + 1, lh.size)].sum() / max(float(lh.sum()), 1.0)) if lh.size > 0 else 1.0
+        f_pair = 1.0 + p_in_win
+        n_chr_el = len(dataset.chroms)
+
+        per_chr_el = []
+        tot_cuts_el = 0
+        tot_bins_el = 0
+        for cid_e, cname_e in enumerate(dataset.chroms):
+            clen_e = int(dataset.chrom_lengths[cname_e])
+            nb_e = max(1, (clen_e + sub_bp - 1) // sub_bp)
+            tot_bins_el += nb_e
+            fr_mm = read_chrom_shard(dataset.shard_dir, cid_e, n_chr_el, memmap=True)
+            if fr_mm.shape[0] == 0:
+                continue
+            fr_e = np.asarray(fr_mm[cm_bool[fr_mm[:, 2]]], dtype=np.int32) if cm_bool is not None else np.asarray(fr_mm, dtype=np.int32)
+            if fr_e.shape[0] == 0:
+                continue
+            # Deduplicate exact 96-bit (start, end, cell_id) PCR stacks with zero bit-width aliasing
+            triples_e = np.ascontiguousarray(fr_e[:, :3], dtype=np.int32)
+            key_view_e = triples_e.view(np.dtype([("s", np.int32), ("e", np.int32), ("c", np.int32)])).ravel()
+            _, uidx_e = np.unique(key_view_e, return_index=True)
+            fr_e = fr_e[uidx_e]
+            tot_cuts_el += 2 * int(fr_e.shape[0])
+            tL_e = np.clip(fr_e[:, 0].astype(np.int64) // sub_bp, 0, nb_e - 1)
+            tR_e = np.clip(fr_e[:, 1].astype(np.int64) // sub_bp, 0, nb_e - 1)
+            c64_e = (np.bincount(tL_e, minlength=nb_e) + np.bincount(tR_e, minlength=nb_e)).astype(np.float64)
+            per_chr_el.append((cname_e, clen_e, nb_e, np.concatenate([[0.0], np.cumsum(c64_e)])))
+
+        if tot_cuts_el < 3:
+            return pd.DataFrame(columns=cols_out)
+        lam_glob_el = max(float(tot_cuts_el) / max(float(tot_bins_el), 1.0), 1e-6)
+        n_ind_el = max(1.0, float(tot_bins_el))
+        H_by_el = float(np.log(max(n_ind_el, 2.0)) + 0.5772156649)
+
+        cands_el = []
+        summit_p_el = []
+        for cname_e, clen_e, nb_e, cs_e in per_chr_el:
+            idx_ar = np.arange(nb_e)
+            def _wm_el(w: int) -> np.ndarray:
+                hw = w // 2
+                lo = np.maximum(0, idx_ar - hw)
+                hi = np.minimum(nb_e, idx_ar + (w - hw))
+                return (cs_e[hi] - cs_e[lo]) / np.maximum(hi - lo, 1)
+            sw_e = _wm_el(w_bins) * float(w_bins)
+            mu_bg_e = np.maximum(np.maximum(_wm_el(156) * float(w_bins), _wm_el(1562) * float(w_bins)), lam_glob_el * float(w_bins))
+            sel_e = np.flatnonzero((sw_e >= 3.0) & (sw_e > mu_bg_e + 2.5 * np.sqrt(np.maximum(f_pair * mu_bg_e, 0.5))))
+            if sel_e.size == 0:
+                continue
+            pv_e = np.clip(_gammainc_el(sw_e[sel_e] / f_pair, mu_bg_e[sel_e] / f_pair), 1e-300, 1.0)
+            br_e = np.flatnonzero(np.diff(sel_e) > 2) + 1
+            st_g = np.concatenate([[0], br_e])
+            en_g = np.concatenate([br_e, [sel_e.size]])
+            for a_i, b_i in zip(st_g, en_g):
+                p_sub = pv_e[a_i:b_i]
+                p_min = float(np.min(p_sub))
+                summit_p_el.append(p_min)
+                cands_el.append((cname_e, clen_e, sel_e[a_i:b_i], p_sub, sw_e[sel_e[a_i:b_i]], mu_bg_e[sel_e[a_i:b_i]], cs_e))
+
+        if not summit_p_el:
+            return pd.DataFrame(columns=cols_out)
+        sp_arr = np.asarray(summit_p_el, dtype=np.float64)
+        ord_sp = np.argsort(sp_arr)
+        ranks_sp = np.arange(1, sp_arr.size + 1, dtype=np.float64)
+        q_s = np.minimum(1.0, np.minimum.accumulate((sp_arr[ord_sp] * n_ind_el * H_by_el / ranks_sp)[::-1])[::-1])
+        q_all = np.empty_like(sp_arr)
+        q_all[ord_sp] = q_s
+        sig_mask_sp = q_all <= alpha
+        p_cut_el = float(np.max(sp_arr[sig_mask_sp])) if np.any(sig_mask_sp) else 0.0
+
+        min_w_bp_eff = int(min_width_bp) if min_width_bp is not None else 0
+        max_w_bp_eff = int(max_width_bp) if max_width_bp is not None else 10**9
+        recs_el = []
+        for idx_c, (cname_e, clen_e, b_idx, b_pv, b_sw, b_mu, cs_e) in enumerate(cands_el):
+            qv_c = float(q_all[idx_c])
+            is_sig_c = bool(qv_c <= alpha)
+            k_sub = b_idx[b_pv <= p_cut_el] if (is_sig_c and p_cut_el > 0.0) else b_idx
+            if k_sub.size == 0:
+                continue
+            st_bp = max(0, int(k_sub[0] * sub_bp) - sub_bp)
+            en_bp = min(clen_e, int((k_sub[-1] + 1) * sub_bp) + sub_bp)
+            w_call = max(sub_bp, en_bp - st_bp)
+            if w_call < min_w_bp_eff or w_call > max_w_bp_eff:
+                continue
+            b0_c = st_bp // sub_bp
+            b1_c = min(cs_e.size - 1, (en_bp + sub_bp - 1) // sub_bp)
+            cnt_c = float(cs_e[b1_c] - cs_e[b0_c])
+            best_i = int(np.argmin(b_pv))
+            mu_rate_per_bin = float(b_mu[best_i]) / float(w_bins)
+            exp_c = max(mu_rate_per_bin * float(max(b1_c - b0_c, 1)), 1e-6)
+            fe_c = float(b_sw[best_i]) / max(float(b_mu[best_i]), 1e-6)
+            p_best = max(float(b_pv[best_i]), 1e-300)
+            z_best = float(norm.isf(p_best)) if p_best > 1e-16 else float(np.sqrt(-2.0 * np.log(p_best)))
+            recs_el.append((cname_e, st_bp, en_bp, w_call, cnt_c, exp_c, fe_c, z_best, z_best, qv_c, is_sig_c))
+
+        if not recs_el:
+            return pd.DataFrame(columns=cols_out)
+        df_el = pd.DataFrame(recs_el, columns=cols_out)
+        return df_el.sort_values(by=["significant", "qvalue", "score"], ascending=[False, True, False]).reset_index(drop=True)
+
     X_in = dataset.X_leaf
     n_cells, n_leaves = X_in.shape
     if cell_mask is not None:
