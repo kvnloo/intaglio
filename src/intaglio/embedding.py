@@ -13,7 +13,7 @@ import scipy.sparse as sp
 from scipy.special import gammainc, gammaincc
 
 from ._native import get_native_lib
-from .fragments import ChromatinDataset, _estimate_noise_variance_function
+from .fragments import ChromatinDataset, _coerce_to_csr, _estimate_noise_variance_function
 from .store import CompactChromatinStore
 from .tn5_bias import (
     GC_BINS,
@@ -1713,7 +1713,7 @@ class IntaglioEmbedding:
         return (1.0 / (1.0 + np.exp(-np.clip(self.doublet_collision_z - 3.0, -20.0, 20.0)))).astype(np.float32)
 
     def _map_input_to_selected(self, X_new) -> sp.csr_matrix:
-        X_csr = X_new.tocsr() if isinstance(X_new, CompactChromatinStore) else sp.csr_matrix(X_new, dtype=np.float32)
+        X_csr = X_new.tocsr() if isinstance(X_new, CompactChromatinStore) else _coerce_to_csr(X_new).astype(np.float32, copy=False)
         if X_csr.shape[1] != self.n_input_leaves:
             raise ValueError(f"Expected {self.n_input_leaves} input leaves, got {X_csr.shape[1]}.")
         if self.leaf_to_feat_indptr is None:

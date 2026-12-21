@@ -791,6 +791,17 @@ def _estimate_noise_variance_function(
     return float(a0), float(a1)
 
 
+def _coerce_to_csr(X) -> sp.csr_matrix:
+    """Convert in-memory sparse/dense matrices or backed AnnData/HDF5 datasets to CSR."""
+    if hasattr(X, "to_memory") and callable(X.to_memory):
+        X = X.to_memory()
+    if sp.issparse(X):
+        return X.copy() if sp.isspmatrix_csr(X) else sp.csr_matrix(X)
+    if not isinstance(X, np.ndarray) and hasattr(X, "__getitem__") and hasattr(X, "shape") and hasattr(X, "dtype"):
+        X = X[:]
+    return sp.csr_matrix(X)
+
+
 def from_tile_matrix(
     X: sp.spmatrix,
     chroms_per_feature: Sequence[str],
@@ -802,8 +813,8 @@ def from_tile_matrix(
     min_leaf_count: int = 2,
     store_dir: Optional[str | Path] = None,
 ) -> ChromatinDataset:
-    """Wrap any sparse cell x tile/region matrix directly into INTAGLIO's peak-free ChromatinDataset."""
-    X_csr = X.tocsr() if not sp.isspmatrix_csr(X) else X.copy()
+    """Wrap any sparse or dense cell x tile/region matrix directly into INTAGLIO's peak-free ChromatinDataset."""
+    X_csr = _coerce_to_csr(X)
     if X_csr.dtype != np.float32:
         X_csr = X_csr.astype(np.float32)
     if not X_csr.has_canonical_format:
@@ -942,9 +953,8 @@ def from_anndata(
     widths = np.maximum(ends - starts, 1).astype(np.int32)
     gc = var[gc_key].to_numpy(dtype=np.float32) if (gc_key is not None and gc_key in var.columns) else None
     samps = adata.obs[batch_key].astype(str).to_numpy() if (batch_key is not None and batch_key in adata.obs.columns) else None
-    X = adata.X if sp.issparse(adata.X) else sp.csr_matrix(adata.X)
     return from_tile_matrix(
-        X=X,
+        X=adata.X,
         chroms_per_feature=chroms,
         starts_per_feature=starts,
         widths_per_feature=widths,
