@@ -29,7 +29,12 @@ from ._native import get_native_lib
 
 
 def _ptr(*arrays: np.ndarray) -> List[int]:
-    return [int(np.ascontiguousarray(a).ctypes.data) for a in arrays]
+    ptrs: List[int] = []
+    for a in arrays:
+        if not a.flags.c_contiguous:
+            raise ValueError("Internal error: native kernel argument must be C-contiguous.")
+        ptrs.append(int(a.ctypes.data))
+    return ptrs
 
 
 def _csr_ptrs(A: sp.csr_matrix) -> Tuple[int, int, int]:
@@ -39,8 +44,11 @@ def _csr_ptrs(A: sp.csr_matrix) -> Tuple[int, int, int]:
         and A.indptr.dtype == np.int32
         and A.indices.dtype == np.int32
         and A.has_canonical_format
+        and A.indptr.flags.c_contiguous
+        and A.indices.flags.c_contiguous
+        and A.data.flags.c_contiguous
     ):
-        raise ValueError("Internal error: expected canonical float32/int32 CSR matrix.")
+        raise ValueError("Internal error: expected canonical C-contiguous float32/int32 CSR matrix.")
     return (int(A.indptr.ctypes.data), int(A.indices.ctypes.data), int(A.data.ctypes.data))
 
 
@@ -1469,6 +1477,7 @@ def fit_aj2_embedding(
         col_off = 2 * k_inter
 
     all_ev: List[np.ndarray] = []
+    all_sig: List[np.ndarray] = [np.ones(k_inter, dtype=np.float64)] if k_inter > 0 else []
     edge_max = 0.0
     for ci, (idx, Z_sub, info_sub) in enumerate(parts):
         k_full = int(info_sub.get("rank", 0))
@@ -1485,17 +1494,20 @@ def fit_aj2_embedding(
             Z_q[idx, col_off : col_off + 2 * k_keep] = Z_blk * scale_i
             col_off += 2 * k_keep
             all_ev.append(np.asarray(info_sub.get("eigen", []), dtype=np.float64)[:k_keep])
+            all_sig.append(np.asarray(info_sub.get("sigma_bio", []), dtype=np.float64)[:k_keep])
         edge_max = max(edge_max, float(info_sub.get("threshold", info_sub.get("edge", 0.0))))
 
     Z_out = Z_q if same else Z_q[group]
     if k_inter > 0:
         all_ev.append(np.full(k_inter, edge_max + 1.0, dtype=np.float64))
     ev_cat = np.sort(np.concatenate(all_ev))[::-1] if all_ev else np.empty(0, dtype=np.float64)
+    sig_cat = np.concatenate(all_sig) if all_sig else np.empty(0, dtype=np.float64)
     return Z_out, {
         "rank": tot_rank,
         "columns": tot_cols,
         "threshold": edge_max,
         "eigen": ev_cat,
+        "sigma_bio": sig_cat,
         "dedup": dedup_info,
         "components": len(subsets),
         "inter_component_rank": k_inter,
