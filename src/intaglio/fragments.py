@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ctypes
 import gzip
-import math
 import os
 import re
 import shutil
@@ -543,7 +542,7 @@ def ingest_fragments(
         leaf_gc=leaf_gc,
         cell_nfrag=cell_nfrag.astype(np.float64),
         cell_collisions=cell_collisions,
-        cell_gc_moments=cell_gc_sums,
+        cell_gc_moments=None,
         physics=physics,
         shard_dir=shard_dir_str,
         fasta_path=str(fasta_path) if fasta_path is not None else None,
@@ -918,14 +917,7 @@ def from_tile_matrix(
         chrom_lengths[c] = int((st_arr[m] + wd_arr[m].astype(np.int64)).max()) if np.any(m) else 0
 
     cell_nfrag = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64) * inv_fano
-    x_gc = 2.0 * gc_arr.astype(np.float64) - 1.0
-    P_gc = np.column_stack([
-        np.ones_like(x_gc),
-        x_gc,
-        0.5 * (3.0 * x_gc ** 2 - 1.0),
-        0.5 * (5.0 * x_gc ** 3 - 3.0 * x_gc),
-    ])
-    cell_gc_moments = np.asarray(X_csr @ P_gc, dtype=np.float64) * inv_fano
+    cell_gc_moments = None
 
     med_w = int(np.median(wd_arr)) if wd_arr.size > 0 else 256
     physics = FragmentPhysics(

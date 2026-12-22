@@ -172,7 +172,6 @@ def _pooled_permutation_qvalues(
 
 
 # Backward-compatible alias
-_pooled_knockoff_qvalues = _pooled_permutation_qvalues
 
 
 def _fit_conditional_gc_p0(

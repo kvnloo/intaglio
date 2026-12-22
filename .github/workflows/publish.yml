@@ -54,8 +54,8 @@ jobs:
           CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_ENVIRONMENT: "INTAGLIO_BUNDLE_NATIVE=1"
           CIBW_ENVIRONMENT_MACOS: "INTAGLIO_BUNDLE_NATIVE=1 MACOSX_DEPLOYMENT_TARGET=15.0"
-          CIBW_BEFORE_BUILD_LINUX: "g++ -O3 -std=c++20 -fopenmp -shared -fPIC src/intaglio/csrc/intaglio_core.cpp -lz -o src/intaglio/libintaglio_core.so"
-          CIBW_BEFORE_BUILD_MACOS: "clang++ -O3 -std=c++20 -shared -fPIC src/intaglio/csrc/intaglio_core.cpp -lz -o src/intaglio/libintaglio_core.so"
+          CIBW_BEFORE_BUILD_LINUX: "g++ -O3 -ffp-contract=off -std=c++20 -fopenmp -shared -fPIC src/intaglio/csrc/intaglio_core.cpp -lz -o src/intaglio/libintaglio_core.so"
+          CIBW_BEFORE_BUILD_MACOS: "clang++ -O3 -ffp-contract=off -std=c++20 -shared -fPIC src/intaglio/csrc/intaglio_core.cpp -lz -o src/intaglio/libintaglio_core.so"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-wheels-${{ matrix.label }}

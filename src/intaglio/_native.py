@@ -43,45 +43,6 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.intaglio_count_tn5_bias_chrom.restype = ctypes.c_int64
 
-    lib.intaglio_hollow_spmm.argtypes = [
-        c_i64_p, c_i32_p, c_f32_p,
-        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
-        c_f32_p, c_f32_p, c_f32_p,
-        ctypes.c_int32, ctypes.c_uint64,
-        c_f32_p, c_f32_p,
-    ]
-    lib.intaglio_hollow_spmm.restype = None
-
-    if hasattr(lib, "intaglio_local_band_cov"):
-        lib.intaglio_local_band_cov.argtypes = [
-            c_i64_p, c_i32_p, c_f32_p, c_f64_p,
-            ctypes.c_int32, ctypes.c_int32,
-            c_i64_p, c_i32_p, ctypes.c_int64,
-            c_f64_p,
-        ]
-        lib.intaglio_local_band_cov.restype = None
-
-    if hasattr(lib, "intaglio_sparse_br_spmm"):
-        lib.intaglio_sparse_br_spmm.argtypes = [
-            c_i64_p, c_i32_p, c_f32_p,
-            ctypes.POINTER(ctypes.c_uint64),
-            c_f64_p, c_i32_p, c_f64_p, c_f64_p,
-            ctypes.c_int32, ctypes.c_int32,
-            ctypes.c_uint64, c_f64_p,
-        ]
-        lib.intaglio_sparse_br_spmm.restype = None
-
-    if hasattr(lib, "intaglio_hollow_spmm_csr_csc"):
-        lib.intaglio_hollow_spmm_csr_csc.argtypes = [
-            c_i64_p, c_i32_p, ctypes.c_void_p,
-            c_i64_p, c_i32_p, ctypes.c_void_p,
-            ctypes.c_int32,
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
-            c_f32_p, c_f32_p, c_f32_p,
-            c_f32_p, c_f32_p,
-        ]
-        lib.intaglio_hollow_spmm_csr_csc.restype = None
-
     if hasattr(lib, "intaglio_score_tn5_track_chrom"):
         lib.intaglio_score_tn5_track_chrom.argtypes = [
             c_u8_p, ctypes.c_int64,
@@ -145,6 +106,37 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.intaglio_scan_pwm_one.restype = ctypes.c_int32
 
+    if hasattr(lib, "intaglio_aj2_draw"):
+        vp = ctypes.c_void_p
+        ci = ctypes.c_int32
+        cl = ctypes.c_int64
+        cd = ctypes.c_double
+        cu = ctypes.c_uint64
+        _aj2_map = [
+            ("intaglio_aj2_draw", [ci, vp, vp, vp, vp, vp, cu, vp], None),
+            ("intaglio_aj2_content", [ci, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_odds", [ci, cd, vp, vp], None),
+            ("intaglio_aj2_poisson", [ci, ci, ci, ci, vp, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_transfer", [ci, ci, ci, ci, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_translated", [ci, ci, ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp], ci),
+            ("intaglio_aj2_bp_pairs", [ci, vp, vp, vp, vp], ci),
+            ("intaglio_aj2_factors", [ci, ci, vp, vp, vp, vp, vp, vp], ci),
+            ("intaglio_aj2_units", [ci, vp, vp], None),
+            ("intaglio_aj2_multiply", [ci, ci, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_many", [ci, ci, vp, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_threads", [], ci),
+            ("intaglio_aj2_refresh", [ci, ci, ci, vp, vp, vp, vp, vp, vp, vp], cl),
+            ("intaglio_aj2_m24", [ci, vp, vp, vp, vp], None),
+            ("intaglio_aj2_rowweight", [ci, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_transpose", [ci, ci, vp, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_rowsums", [ci, vp, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_compact", [ci, ci, ci, ci, vp, vp, vp, vp, vp, vp, vp], None),
+        ]
+        for fname, argt, rest in _aj2_map:
+            fn = getattr(lib, fname)
+            fn.argtypes = argt
+            fn.restype = rest
+
 
 def _try_load(path: Path) -> Optional[ctypes.CDLL]:
     if not path.exists():
@@ -170,8 +162,22 @@ def get_native_lib(compile_if_missing: bool = True) -> Optional[ctypes.CDLL]:
             _LIB = lib
             return _LIB
     cpp_path = here / "csrc" / "intaglio_core.cpp"
+    hpp_path = here / "csrc" / "intaglio_aj2.hpp"
     if compile_if_missing and cpp_path.exists():
-        src_hash = hashlib.sha256(cpp_path.read_bytes()).hexdigest()[:16]
+        import platform as _plat
+        cxx_probe = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++") or ""
+        cxx_ver = ""
+        if cxx_probe:
+            try:
+                cxx_ver = subprocess.check_output([cxx_probe, "--version"], text=True, stderr=subprocess.STDOUT)[:200]
+            except Exception:
+                cxx_ver = cxx_probe
+        h_obj = hashlib.sha256()
+        h_obj.update(cpp_path.read_bytes())
+        if hpp_path.exists():
+            h_obj.update(hpp_path.read_bytes())
+        h_obj.update(f"{_plat.machine()}|{_plat.system()}|{sys.implementation.cache_tag}|{cxx_ver}".encode("utf-8", errors="ignore"))
+        src_hash = h_obj.hexdigest()[:16]
         import warnings
         uid = os.getuid() if hasattr(os, "getuid") else 0
         default_cache = Path.home() / ".cache" / "intaglio"
@@ -194,9 +200,12 @@ def get_native_lib(compile_if_missing: bool = True) -> Optional[ctypes.CDLL]:
             if cxx:
                 tmp_so = cache_dir / f".libintaglio_core_{src_hash}_{os.getpid()}{ext}"
                 # Try OpenMP first; on macOS Apple Clang (no built-in -fopenmp), cleanly fall back to serial C++20
+                inc_dir = str(here / "csrc")
                 flag_sets = [
-                    ["-O3", "-std=c++20", "-fopenmp", "-shared", "-fPIC"],
-                    ["-O3", "-std=c++20", "-shared", "-fPIC"],
+                    ["-O3", "-ffp-contract=off", "-std=c++20", "-fopenmp", "-shared", "-fPIC", f"-I{inc_dir}"],
+                    ["-O3", "-std=c++20", "-fopenmp", "-shared", "-fPIC", f"-I{inc_dir}"],
+                    ["-O3", "-ffp-contract=off", "-std=c++20", "-shared", "-fPIC", f"-I{inc_dir}"],
+                    ["-O3", "-std=c++20", "-shared", "-fPIC", f"-I{inc_dir}"],
                 ]
                 built = False
                 last_rc = 1
@@ -214,13 +223,13 @@ def get_native_lib(compile_if_missing: bool = True) -> Optional[ctypes.CDLL]:
                     if tmp_so.exists():
                         tmp_so.unlink(missing_ok=True)
                     warnings.warn(
-                        f"INTAGLIO native C++20 build failed ({cxx}, exit {last_rc}); falling back to pure Python/NumPy.",
+                        f"INTAGLIO native C++20 build failed ({cxx}, exit {last_rc}); non-embedding modules will use pure-Python fallbacks; fit_embedding() requires the compiled C++20 core.",
                         RuntimeWarning,
                         stacklevel=2,
                     )
             else:
                 warnings.warn(
-                    "No C++20 compiler (g++/clang++) found on PATH; INTAGLIO falling back to pure Python/NumPy.",
+                    "No C++20 compiler (g++/clang++) found on PATH; INTAGLIO non-embedding modules will use pure-Python fallbacks; fit_embedding() requires the compiled C++20 core.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
