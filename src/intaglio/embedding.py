@@ -132,8 +132,8 @@ def _fit_compact_opk_transform(
 
     Computes exact column-wise rate-residualized feature weights W_proj in R^{P x D} with
     zero-constant variance floor v_floor = median(var_f[nnz >= 2]), calibrates exact analytical
-    leave-one-out reference projections Z_ref_loo via OLS (`lstsq`), and returns (W_proj, b_proj)
-    so `transform(X_q)` runs in O(nnz(X_q) * D) with 0.0 drift and zero batch/query-order dependence.
+    leave-one-out reference projections Z_ref_loo via OLS (`lstsq`), and streams chunks in-place
+    so peak RAM stays minimal even on multi-million-leaf raw fragment datasets.
     """
     n_c, P = X_leaf.shape
     D = int(Z_ref.shape[1])
@@ -142,7 +142,7 @@ def _fit_compact_opk_transform(
 
     is_st = isinstance(X_leaf, CompactChromatinStore)
     X_csr = None if is_st else _coerce_to_csr(X_leaf, copy=False)
-    chunk_sz = 16384
+    chunk_sz = 2048
 
     def _iter_chunks():
         if is_st:
@@ -167,7 +167,7 @@ def _fit_compact_opk_transform(
     col_sum_r = np.zeros(P, dtype=np.float64)
     col_sum_r2 = np.zeros(P, dtype=np.float64)
     col_nnz = np.zeros(P, dtype=np.int64)
-    XtZ = np.zeros((P, D), dtype=np.float64)
+    W_buf = np.zeros((P, D), dtype=np.float64)
     if n_b > 1:
         b_cnt = np.bincount(b_ids, minlength=n_b).astype(np.float64)
         b_Z_sum = np.zeros((n_b, D), dtype=np.float64)
@@ -180,31 +180,31 @@ def _fit_compact_opk_transform(
         b_r_sum = None
 
     for s0, s1, Xc in _iter_chunks():
-        Xc64 = Xc.astype(np.float64)
+        Xc64 = Xc.astype(np.float64, copy=True)
+        Xc64.sum_duplicates()
         dc = np.asarray(Xc64.sum(axis=1)).ravel()
         d_cell[s0:s1] = dc
         inv_d = np.where(dc > 0.0, 1.0 / np.maximum(dc, 1.0), 0.0)
-        Rc = Xc64.multiply(inv_d[:, None]).tocsr()
-        col_sum_r += np.asarray(Rc.sum(axis=0)).ravel()
-        col_sum_r2 += np.asarray(Rc.multiply(Rc).sum(axis=0)).ravel()
-        col_nnz += np.bincount(Rc.indices, minlength=P)
-        XtZ += np.asarray(Rc.T @ Z_eff[s0:s1], dtype=np.float64)
+        Xc64.data *= np.repeat(inv_d, np.diff(Xc64.indptr))
+        col_sum_r += np.bincount(Xc64.indices, weights=Xc64.data, minlength=P)
+        col_sum_r2 += np.bincount(Xc64.indices, weights=Xc64.data * Xc64.data, minlength=P)
+        col_nnz += np.bincount(Xc64.indices, minlength=P)
+        W_buf += np.asarray(Xc64.T @ Z_eff[s0:s1], dtype=np.float64)
         if b_r_sum is not None:
             bc = b_ids[s0:s1]
             for b_i in range(n_b):
                 m_b = bc == b_i
                 if np.any(m_b):
-                    b_r_sum[b_i] += np.asarray(Rc[m_b].sum(axis=0)).ravel()
+                    b_r_sum[b_i] += np.asarray(Xc64[m_b].sum(axis=0)).ravel()
 
     mu_rate = col_sum_r / max(float(n_c), 1.0)
+    n_dof = max(float(n_c - n_b), 1.0)
     if b_r_sum is not None:
         mu_b = b_r_sum / np.maximum(b_cnt[:, None], 1.0)
         ss_between = np.sum(b_cnt[:, None] * ((mu_b - mu_rate[None, :]) ** 2), axis=0)
-        var_f = np.maximum(col_sum_r2 - float(n_c) * (mu_rate ** 2) - ss_between, 0.0) / max(float(n_c - n_b), 1.0)
-        cov_f = XtZ / max(float(n_c - n_b), 1.0)
+        var_f = np.maximum(col_sum_r2 - float(n_c) * (mu_rate ** 2) - ss_between, 0.0) / n_dof
     else:
-        var_f = np.maximum(col_sum_r2 - float(n_c) * (mu_rate ** 2), 0.0) / max(float(n_c - 1), 1.0)
-        cov_f = XtZ / max(float(n_c - 1), 1.0)
+        var_f = np.maximum(col_sum_r2 - float(n_c) * (mu_rate ** 2), 0.0) / n_dof
 
     active = col_nnz >= 2
     if np.any(active):
@@ -213,27 +213,37 @@ def _fit_compact_opk_transform(
     else:
         v_floor = 1e-12
     v_floor = max(v_floor, 1e-30)
-    W_raw = np.zeros((P, D), dtype=np.float64)
-    W_raw[active] = cov_f[active] / (var_f[active, None] + v_floor)
+
+    # Scale W_buf in-place into W_raw (avoids extra O(P x D) float64 copies)
+    scale_f = np.where(active, 1.0 / (n_dof * (var_f + v_floor)), 0.0)
+    feat_blk = 262144
+    for f0 in range(0, P, feat_blk):
+        f1 = min(P, f0 + feat_blk)
+        W_buf[f0:f1] *= scale_f[f0:f1, None]
 
     # Exact analytical leave-one-out reference projections Z_ref_loo for unbiased OLS calibration
     Z_loo = np.zeros((n_c, D), dtype=np.float64)
-    w_mean = mu_rate @ W_raw
-    denom_f = np.where(active, var_f + v_floor, 1.0)
-    n_dof = max(float(n_c - n_b), 1.0)
+    w_mean = mu_rate @ W_buf
     for s0, s1, Xc in _iter_chunks():
-        Xc64 = Xc.astype(np.float64)
-        dc = d_cell[s0:s1]
-        inv_d = np.where(dc > 0.0, 1.0 / np.maximum(dc, 1.0), 0.0)
-        Rc = Xc64.multiply(inv_d[:, None]).tocsr()
-        raw_p = np.asarray(Rc @ W_raw, dtype=np.float64) - w_mean[None, :]
-        # Exact self-influence subtraction: (r_ij^2 / (n_dof * (var_j + v_floor))) * Z_eff_i
-        self_h = np.asarray(Rc.multiply(Rc) @ np.where(active, 1.0 / (n_dof * denom_f), 0.0)).ravel()
+        Xc64 = Xc.astype(np.float64, copy=True)
+        Xc64.sum_duplicates()
+        inv_d = np.where(d_cell[s0:s1] > 0.0, 1.0 / np.maximum(d_cell[s0:s1], 1.0), 0.0)
+        Xc64.data *= np.repeat(inv_d, np.diff(Xc64.indptr))
+        raw_p = np.asarray(Xc64 @ W_buf, dtype=np.float64) - w_mean[None, :]
+        Xc64.data *= Xc64.data
+        self_h = np.asarray(Xc64 @ scale_f).ravel()
         Z_loo[s0:s1] = raw_p - self_h[:, None] * Z_eff[s0:s1]
 
     A_mat, _, _, _ = np.linalg.lstsq(Z_loo, Z_c, rcond=None)
-    W_proj = (W_raw @ A_mat).astype(np.float32)
-    b_proj = (mu_rate @ W_proj.astype(np.float64) - u_mean).astype(np.float64)
+    W_proj = np.empty((P, D), dtype=np.float32)
+    b_acc = np.zeros(D, dtype=np.float64)
+    for f0 in range(0, P, feat_blk):
+        f1 = min(P, f0 + feat_blk)
+        blk = (W_buf[f0:f1] @ A_mat).astype(np.float32)
+        W_proj[f0:f1] = blk
+        b_acc += mu_rate[f0:f1] @ blk.astype(np.float64)
+    del W_buf
+    b_proj = (b_acc - u_mean).astype(np.float64)
     return W_proj, b_proj
 
 

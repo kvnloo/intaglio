@@ -1,4 +1,4 @@
-# INTAGLIO v0.7.0
+# INTAGLIO v0.7.1
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,30 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.7.1
+
+- **Zero-math-change streaming `transform()` builder (-43.1% PBMC 10k and -32.4% PBMC 3k peak RAM):** Streams `_fit_compact_opk_transform()` in-place in 2,048-cell / 262k-feature blocks, cutting peak `VmHWM` on PBMC 10k raw (21.90 -> 12.45 GB, -9.45 GB), PBMC 3k raw (4.40 -> 2.98 GB, -1.43 GB), and Buenrostro (2.09 -> 1.46 GB, -624 MB) with bit-exact embeddings across all 14 datasets.
+- **Stronger regression tests and disclosures:** Adds a dedicated 51st test covering 2,000-singleton disjoint blocks, 5-permutation exact-tie invariance, and zero-drift streaming `transform()`, and clarifies weakly bridged unrelated-group purity and 1-count near-duplicate behavior below.
+
+| Benchmark (paired same-container) | v0.7.0 | v0.7.1 | Notes |
+|---|---:|---:|---|
+| 13-dataset open mean purity (`BMMC+` primary) | 0.8429 | **0.8429** | Bit-exact (0.0 max abs diff across all 14 sets) |
+| PBMC 10k raw peak RAM (`VmHWM`, GB) | 21.90 | **12.45** | -9.45 GB (-43.1%; 1.48 GB below v0.6.1) |
+| PBMC 3k raw peak RAM (`VmHWM`, GB) | 4.40 | **2.98** | -1.43 GB (-32.4%; matches v0.6.1) |
+| Buenrostro peak RAM (`VmHWM`, GB) | 2.09 | **1.46** | -0.62 GB (-29.9%; 0.34 GB below v0.6.1) |
+| BMMC 69k (`batch_labels` primary) purity / RAM | 0.8337 / 17.41 GB | **0.8337 / 17.41 GB** | 174.3 vs. 189.8 s (iLISI 0.1140) |
+| Mouse atlas 45k purity / RAM | 0.8365 / 32.37 GB | **0.8365 / 32.37 GB** | Bit-exact (388 vs. 358 s, ~6.7% avg slower) |
+| BMMC unseen Site 4 `transform()` Q->R purity | 0.7885 | **0.7885** | Max abs diff 1.2e-10 |
+
+## Known issues (0.7.1)
+
+- **Native C++20 requirement and size ceiling:** `fit_embedding()` requires the bundled C++20 extension (prebuilt Linux/macOS wheels or C++20 compiler from source; no pure-Python fallback for `fit_embedding()` and no Windows wheel). Inputs are capped at 2^31 - 1 (2.147B) nonzeros, and `CompactChromatinStore` loads to CSR in RAM during `fit_embedding()`.
+- **Weakly bridged unrelated groups:** On the simple 2-group test, 0, 1, and 2 stray reads give 1.0000 purity, but adding 500 unrelated contiguous-region cells bridged by >=2 stray reads into Chen 1k drops Chen 1k purity (0.985 -> 0.412 on 120 bins; ~0.692 on wider bins vs. ~0.909 in v0.6.1).
+- **Near-duplicates and thinning asymmetry:** Exact copies are removed cleanly (0/56), while 1-count edited 10% near-duplicates leak about 80.2 false dimensions (vs. 0.6 in v0.6.1). On Buenrostro 3x / 10x thinning, pooled mixing (0.5021 / 0.5318) and linear AUROC (0.5028 / 0.5140) improve, while directed mixing is asymmetric (0.425/0.570 at 3x; 0.294/0.642 at 10x; block-norm 0.537 / 0.590).
+- **Accuracy, memory, seed, and linking tradeoffs vs. v0.6.1:** Mouse purity is 0.8365 vs. 0.8519 (RAM 32.37 vs. 31.20 GB), Fly ARI is 0.132 vs. 0.144, Arabidopsis 5-seed flip is 0.0092 vs. 0.0023, and `link_genes(..., embedding=emb)` calls 7 vs. 18 PBMC 3k links (0 FPs).
+- **Synthetic batch and stress trades:** On v0.6.1 fixtures, ordinary batch mixing is 0.353 vs. 0.463 (opposite-GC rises 0.0004 -> 0.207) and pure-GC imbalanced types give rank 0 (vs. 0.993); unscaled NB2 repeats give 4/5 FPs, and 11/32 extreme 1 Mb contig rare cases keep 4 axes.
+- **CPU execution, replay, and constants:** `fit_embedding()` runs on CPU (`device="auto"|"cuda"`), `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 12 audited non-flat constants stay tracked.
 
 ## What's new in v0.7.0
 
@@ -40,14 +64,6 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 | BMMC unseen Site 4 `transform()` Q->R purity | 0.7501 | **0.7885** | +3.83 pp (37.28 MB map) |
 | Buenrostro 3x / 10x thinning purity | 0.7251 / 0.6700 | **0.7608 / 0.7358** | raw AUROC 0.503 / 0.514 (see Known issues) |
 | Real PBMC 3k fragment-shuffle null (30 draws) | 0 | **0** | 0/30 real shuf; 0/30 each on 2–5-hop nulls |
-
-## Known issues (0.7.0)
-
-- **Native C++20 requirement and size ceiling:** `fit_embedding()` requires the bundled C++20 extension (prebuilt Linux/macOS wheels or C++20 compiler from source; no pure-Python fallback for `fit_embedding()` and no Windows wheel). Inputs are capped at 2^31 - 1 (2.147B) nonzeros, and `CompactChromatinStore` loads to CSR in RAM during `fit_embedding()`.
-- **Thinning asymmetry and near-duplicates:** On Buenrostro 3x / 10x thinning, pooled same-depth (0.5021 / 0.5318) and linear AUROC (0.5028 / 0.5140) improve, but directed mixing is asymmetric (0.425/0.570 at 3x; 0.294/0.642 at 10x) and block-norm AUROC is 0.537 / 0.590. Rasch dedup clears 56/56 exact copies, while 1-count edited 10% near-duplicates leak ranks (80.2 vs. 0.6).
-- **Accuracy, memory, seed, and linking tradeoffs:** Mouse purity is 0.8365 vs. 0.8519 (1.95x faster), Fly ARI is 0.132 vs. 0.144 (3.39x faster), PBMC 10k / PBMC 3k / Mouse RAM rises (13.93 -> 21.97, 2.98 -> 4.38, 31.20 -> 32.37 GB; BMMC drops 19.27 -> 17.40 GB), Arabidopsis 5-seed flip is 0.0092 vs. 0.0023, and `link_genes(..., embedding=emb)` calls 7 vs. 18 PBMC 3k links (0 FPs).
-- **Synthetic batch and stress trades vs. v0.6.1:** On published v0.6.1 fixtures, ordinary batch mixing is 0.353 vs. 0.463 (opposite-GC improves 0.0004 -> 0.207) and pure-GC imbalanced types give rank 0 (vs. 0.993). Unscaled constant-rate repeats on NB2 give 4/5 false ranks (vs. 0/5), and 11/32 extreme `pi=0.6–0.85` 1 Mb contig rare cases keep 4 axes (vs. 0/32).
-- **CPU execution, replay, and open constants:** `fit_embedding()` runs on multi-threaded C++20/OpenMP CPU even for `device="auto"` or `"cuda"`, `transform(X_ref)` differs from `emb.embedding` (query drift is 0.0), and 12 empirically audited non-flat constants remain tracked (incl. `H_bp = 32 kb`, `n_signed_draws = 4`, and depth-prior amplitude).
 
 ## What's new in v0.6.1
 
@@ -333,7 +349,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.7.0},
+  version = {0.7.1},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

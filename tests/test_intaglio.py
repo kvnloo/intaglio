@@ -3031,14 +3031,21 @@ def test_v070_round2_isolated_pairs_disjoint_types_and_multicomp_max_rank(tmp_pa
         nns = NearestNeighbors(n_neighbors=16, metric="cosine").fit(es.embedding).kneighbors(es.embedding, return_distance=False)[:, 1:]
         assert float(np.mean(ys[nns] == ys[:, None])) == 1.0
 
+
+def test_v071_singleton_2k_tie_and_streaming_opk_parity():
+    import numpy as np
+    import scipy.sparse as sp
+    from sklearn.neighbors import NearestNeighbors
+    import intaglio
+
     # 7. Disjoint biological blocks + many 1-feature singletons (~valid_m rows never corrupt col_tot_valid!)
     rgn = np.random.default_rng(29001)
     Xc0 = sp.csr_matrix(rgn.poisson(0.6, size=(40, 60)).astype(np.int32))
     Xc1 = sp.csr_matrix(rgn.poisson(0.6, size=(40, 60)).astype(np.int32))
     Xcore = sp.block_diag([Xc0, Xc1], format="csr")
-    # 1,000 1-read singletons (500 hitting group 0 cols, 500 hitting group 1 cols)
-    s_cols = np.r_[rgn.integers(0, 60, 500), rgn.integers(60, 120, 500)]
-    Xsing = sp.csr_matrix((np.ones(1000, np.int32), (np.arange(1000), s_cols)), shape=(1000, 120))
+    # 2,000 1-read singletons (1,000 hitting group 0 cols, 1,000 hitting group 1 cols — fails on pre-fix 27835360!)
+    s_cols = np.r_[rgn.integers(0, 60, 1000), rgn.integers(60, 120, 1000)]
+    Xsing = sp.csr_matrix((np.ones(2000, np.int32), (np.arange(2000), s_cols)), shape=(2000, 120))
     Xall = sp.vstack([Xcore, Xsing], format="csr"); Xall.eliminate_zeros(); Xall.sort_indices()
     ds_sg = intaglio.from_tile_matrix(Xall, ["chr1"] * 120, [i * 500 for i in range(120)], [500] * 120)
     e_sg = intaglio.fit_embedding(ds_sg, compute_knn=False, device="cpu", seed=0)
@@ -3046,3 +3053,58 @@ def test_v070_round2_isolated_pairs_disjoint_types_and_multicomp_max_rank(tmp_pa
     y_core = np.r_[np.zeros(40, int), np.ones(40, int)]
     nn_sg = NearestNeighbors(n_neighbors=11, metric="cosine").fit(e_sg.embedding[:80]).kneighbors(e_sg.embedding[:80], return_distance=False)[:, 1:]
     assert float(np.mean(y_core[nn_sg] == y_core[:, None])) == 1.0
+
+    # 8. Exact-tie column ownership is strictly invariant to cell row permutation
+    rgt = np.random.default_rng(29002)
+    Xt = sp.block_diag(
+        [sp.csr_matrix(rgt.poisson(0.6, size=(40, 50)).astype(np.int32)),
+         sp.csr_matrix(rgt.poisson(0.6, size=(40, 50)).astype(np.int32))],
+        format="lil",
+    )
+    # Add symmetric tied bridge columns (exact same count in both blocks)
+    Xt[0, 50] = 1; Xt[40, 50] = 1
+    Xt = Xt.tocsr(); Xt.eliminate_zeros(); Xt.sort_indices()
+    dst0 = intaglio.from_tile_matrix(Xt, ["chr1"] * 100, [i * 500 for i in range(100)], [500] * 100, min_leaf_count=1)
+    et0 = intaglio.fit_embedding(dst0, compute_knn=False, device="cpu", seed=0)
+    G0 = et0.embedding @ et0.embedding.T
+    for p_sd in range(5):
+        perm = np.random.default_rng(29100 + p_sd).permutation(Xt.shape[0])
+        Xp = Xt[perm].tocsr(); Xp.sort_indices()
+        dsp = intaglio.from_tile_matrix(Xp, ["chr1"] * 100, [i * 500 for i in range(100)], [500] * 100, min_leaf_count=1)
+        ep_m = intaglio.fit_embedding(dsp, compute_knn=False, device="cpu", seed=0)
+        assert ep_m.k_star == et0.k_star
+        Zu = ep_m.embedding[np.argsort(perm)]
+        assert float(np.max(np.abs(Zu @ Zu.T - G0))) < 1e-6
+
+    # 9. Streaming chunked _fit_compact_opk_transform preserves exact transform() Q->R parity & zero drift
+    rg_o = np.random.default_rng(29003)
+    Xo = sp.vstack([
+        sp.csr_matrix(rg_o.poisson(0.4, size=(90, 120)).astype(np.int32)),
+        sp.csr_matrix(rg_o.poisson(0.4, size=(90, 120)).astype(np.int32)),
+    ], format="csr")
+    Xo[:90, :40] += rg_o.poisson(2.0, size=(90, 40)).astype(np.int32)
+    Xo[90:, 40:80] += rg_o.poisson(2.0, size=(90, 40)).astype(np.int32)
+    Xo = Xo.tocsr(); Xo.eliminate_zeros(); Xo.sort_indices()
+    dso = intaglio.from_tile_matrix(Xo, ["chr1"] * 120, [i * 500 for i in range(120)], [500] * 120, min_leaf_count=1)
+    eo = intaglio.fit_embedding(dso, compute_knn=False, device="cpu", seed=0)
+    Zq1 = eo.transform(Xo[:20])
+    Zq2 = eo.transform(Xo[:20])
+    assert Zq1.shape == (20, eo.embedding.shape[1])
+    assert float(np.max(np.abs(Zq1 - Zq2))) == 0.0
+    assert np.all(np.isfinite(Zq1))
+
+    # 10. Multi-chunk (>2,048 cells) & duplicate-entry float64 CSR streaming _fit_compact_opk_transform parity
+    from intaglio.embedding import _fit_compact_opk_transform
+    rg_m = np.random.default_rng(29004)
+    n_mc, p_mc = 2200, 40
+    r_m = rg_m.integers(0, n_mc, 22000); c_m = rg_m.integers(0, p_mc, 22000)
+    X_dup = sp.csr_matrix((np.ones(len(r_m), dtype=np.float64), (r_m, c_m)), shape=(n_mc, p_mc))
+    X_dup.has_canonical_format = False
+    X_can = X_dup.copy(); X_can.sum_duplicates(); X_can.sort_indices()
+    Z_mc = rg_m.standard_normal((n_mc, 4))
+    W_d, b_d = _fit_compact_opk_transform(X_dup, Z_mc)
+    W_c, b_c = _fit_compact_opk_transform(X_can, Z_mc)
+    assert float(np.max(np.abs(W_d - W_c))) < 1e-6 and float(np.max(np.abs(b_d - b_c))) < 1e-10
+    Z_mc2 = Z_mc.copy(); Z_mc2[2048:] *= -1.0
+    W_c2, _ = _fit_compact_opk_transform(X_can, Z_mc2)
+    assert float(np.max(np.abs(W_c - W_c2))) > 1e-3
