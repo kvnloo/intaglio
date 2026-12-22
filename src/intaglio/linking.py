@@ -275,7 +275,12 @@ def link_enhancers_to_genes(
     # eliminates zero-inflation left-skewness and Cauchy-Schwarz variance self-cancellation!
     B_el = X_el.copy()
     if B_el.nnz > 0:
-        B_el.data = np.ones_like(B_el.data, dtype=np.float32)
+        if not B_el.has_canonical_format:
+            B_el.sum_duplicates()
+        if B_el.nnz > 0 and float(B_el.data.min()) <= 0.0:
+            B_el.eliminate_zeros()
+        if B_el.nnz > 0:
+            B_el.data = np.ones_like(B_el.data, dtype=np.float32)
 
     def _signed_pois_glr(K: np.ndarray, E: np.ndarray) -> np.ndarray:
         K_c = np.maximum(K, 0.0)

@@ -736,14 +736,18 @@ def _estimate_noise_variance_function(
             X2c.data = X2c.data.astype(np.float64) ** 2
             s_x2 += np.asarray(X2c.sum(axis=0)).ravel()
             s_nx += np.asarray(ni[r0:r1] @ Xc).ravel()
-            nnz_j += np.bincount(Xc.indices, minlength=n_feat)
+            idx_nz = Xc.indices[Xc.data != 0] if float(Xc.data.min()) <= 0.0 else Xc.indices
+            nnz_j += np.bincount(idx_nz, minlength=n_feat)
         s_xmu = pi * s_nx
     else:
         X2 = X_csr.copy()
         X2.data = X2.data.astype(np.float64) ** 2
         s_x2 = np.asarray(X2.sum(axis=0)).ravel()
         s_xmu = pi * np.asarray(ni @ X_csr).ravel()
-        nnz_j = np.bincount(X_csr.indices, minlength=n_feat)
+        idx_nz = X_csr.indices[X_csr.data != 0] if float(X_csr.data.min()) <= 0.0 else X_csr.indices
+        nnz_j = np.bincount(idx_nz, minlength=n_feat)
+    if int(nnz_j.sum()) < 20:
+        return 1.0, 0.0
     sum_n2 = float(np.sum(ni * ni))
     bessel = float(n_cells) / max(float(n_cells - 1), 1.0)
     var_j = np.maximum(s_x2 - 2.0 * s_xmu + (pi * pi) * sum_n2, 0.0) * bessel
@@ -880,6 +884,8 @@ def from_tile_matrix(
                 "received non-integer continuous float values (such as log1p-normalized or TF-IDF entries). "
                 "Pass raw integer counts instead."
             )
+        if float(d_raw.min()) == 0.0:
+            X_csr.eliminate_zeros()
     n_cells, n_feat = X_csr.shape
     bc_arr = np.array([f"cell_{i}" for i in range(n_cells)], dtype=str) if barcodes is None else np.asarray(barcodes, dtype=str)
 
