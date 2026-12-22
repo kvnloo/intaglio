@@ -297,6 +297,8 @@ class IntaglioEmbedding:
             raise RuntimeError("This saved IntaglioEmbedding has no O(P x D) transform map (opk_W/opk_b).")
         if (not is_st_q) and X_csr.nnz > 0:
             d_v = X_csr.data
+            if d_v.dtype.kind not in "buif":
+                raise ValueError("Input matrix must contain real integer counts.")
             if not np.all(np.isfinite(d_v)) or float(d_v.min()) < 0.0:
                 raise ValueError("Input matrix must contain finite nonnegative counts.")
             if np.issubdtype(d_v.dtype, np.floating):
@@ -514,15 +516,18 @@ def fit_embedding(
     D_out = int(Z_f32.shape[1])
     ev_all = np.asarray(info.get("eigen", []), dtype=np.float64)
     tau_edge = float(info.get("threshold", 0.0))
-    sig_parts = [
-        np.asarray(ci.get("sigma_bio", []), dtype=np.float64)
-        for ci in info.get("component_info", [])
-        if "sigma_bio" in ci and len(ci["sigma_bio"]) > 0
-    ]
-    k_inter = int(info.get("inter_component_rank", 0))
-    if k_inter > 0:
-        sig_parts = [np.ones(k_inter, dtype=np.float64)] + sig_parts
-    sig_bio = np.concatenate(sig_parts)[:k_star] if sig_parts else np.maximum(ev_all[:k_star] - tau_edge, 0.0)
+    if "sigma_bio" in info:
+        sig_bio = np.asarray(info["sigma_bio"], dtype=np.float64)[:k_star]
+    else:
+        sig_parts = [
+            np.asarray(ci.get("sigma_bio", []), dtype=np.float64)
+            for ci in info.get("component_info", [])
+            if "sigma_bio" in ci and len(ci["sigma_bio"]) > 0
+        ]
+        k_inter = int(info.get("inter_component_rank", 0))
+        if k_inter > 0:
+            sig_parts = [np.ones(k_inter, dtype=np.float64)] + sig_parts
+        sig_bio = np.concatenate(sig_parts)[:k_star] if sig_parts else np.maximum(ev_all[:k_star] - tau_edge, 0.0)
 
     opk_W, opk_b = _fit_compact_opk_transform(
         dataset.X_leaf,

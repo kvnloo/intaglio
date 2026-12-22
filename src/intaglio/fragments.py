@@ -857,6 +857,11 @@ def from_tile_matrix(
     rather than streamed out-of-core; backed dense datasets are read in row chunks into CSR.
     """
     X_csr = _coerce_to_csr(X, copy=True)
+    if X_csr.dtype.kind not in "buif":
+        raise ValueError(
+            "INTAGLIO requires raw non-negative count (fragment, insertion, or binary 0/1) matrices; "
+            f"received non-real dtype {X_csr.dtype}."
+        )
     if X_csr.dtype != np.float32:
         X_csr = X_csr.astype(np.float32)
     if not X_csr.has_canonical_format:
