@@ -545,7 +545,7 @@ def fit_embedding(
         sig_bio = np.concatenate(sig_parts)[:k_star] if sig_parts else np.maximum(ev_all[:k_star] - tau_edge, 0.0)
 
     opk_W, opk_b = _fit_compact_opk_transform(
-        dataset.X_leaf,
+        dataset.X_leaf if isinstance(dataset.X_leaf, CompactChromatinStore) else X_csr,
         Z_f32,
         batch_labels=batch_arr.tolist() if batch_arr is not None else None,
     )

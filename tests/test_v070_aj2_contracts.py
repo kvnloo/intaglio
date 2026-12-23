@@ -202,3 +202,20 @@ def test_explicit_stored_zeros_linking_exact_parity():
         assert len(df_z) == len(df_c)
         assert float(np.max(np.abs(df_z["z_link"].to_numpy() - df_c["z_link"].to_numpy()))) == 0.0
         assert float(np.max(np.abs(df_z["p_link"].to_numpy() - df_c["p_link"].to_numpy()))) == 0.0
+
+
+def test_from_tile_matrix_does_not_mutate_csr_array_with_stored_zeros():
+    """from_tile_matrix() must copy writable and read-only float32 csr_array inputs before eliminating zeros."""
+    rng = np.random.default_rng(404)
+    X_clean = sp.csr_matrix(rng.poisson(0.3, size=(40, 30)).astype(np.float32))
+    X_ez = _inject_explicit_zeros(X_clean, rng, frac=0.35)
+    chroms, starts, widths = ["chr1"] * 30, np.arange(30, dtype=np.int64) * 1000, np.full(30, 500, dtype=np.int32)
+    for read_only in (False, True):
+        X_arr = sp.csr_array((X_ez.data.copy(), X_ez.indices.copy(), X_ez.indptr.copy()), shape=X_ez.shape)
+        data0, idx0, ptr0 = X_arr.data.copy(), X_arr.indices.copy(), X_arr.indptr.copy()
+        if read_only:
+            for buf in (X_arr.data, X_arr.indices, X_arr.indptr):
+                buf.flags.writeable = False
+        ds = from_tile_matrix(X_arr, chroms, starts, widths, min_leaf_count=0)
+        assert np.array_equal(X_arr.data, data0) and np.array_equal(X_arr.indices, idx0) and np.array_equal(X_arr.indptr, ptr0)
+        assert not np.shares_memory(ds.X_leaf.data, X_arr.data) and ds.X_leaf.nnz == X_clean.nnz

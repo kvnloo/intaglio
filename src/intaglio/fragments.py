@@ -828,7 +828,7 @@ def _coerce_to_csr(X: Any, *, copy: bool = True, chunk_rows: int = 4096) -> sp.c
     if sp.issparse(X):
         if sp.isspmatrix_csr(X):
             return X.copy() if copy else X
-        return sp.csr_matrix(X)
+        return sp.csr_matrix(X, copy=copy)
     if not isinstance(X, np.ndarray) and hasattr(X, "__getitem__") and hasattr(X, "shape") and hasattr(X, "dtype"):
         if len(X.shape) == 2:
             n_rows, n_cols = int(X.shape[0]), int(X.shape[1])
