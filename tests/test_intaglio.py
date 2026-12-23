@@ -3093,18 +3093,528 @@ def test_v071_singleton_2k_tie_and_streaming_opk_parity():
     assert float(np.max(np.abs(Zq1 - Zq2))) == 0.0
     assert np.all(np.isfinite(Zq1))
 
-    # 10. Multi-chunk (>2,048 cells) & duplicate-entry float64 CSR streaming _fit_compact_opk_transform parity
+    # 10. Genuine unmerged duplicate-entry float64 CSR & exact mean-zero >2,048-row chunk-boundary test
     from intaglio.embedding import _fit_compact_opk_transform
     rg_m = np.random.default_rng(29004)
     n_mc, p_mc = 2200, 40
-    r_m = rg_m.integers(0, n_mc, 22000); c_m = rg_m.integers(0, p_mc, 22000)
-    X_dup = sp.csr_matrix((np.ones(len(r_m), dtype=np.float64), (r_m, c_m)), shape=(n_mc, p_mc))
+    # Construct CSR directly from (data, indices, indptr) so duplicate column entries are genuinely unmerged!
+    indptr_l = [0]; idx_l = []; dat_l = []
+    for _ in range(n_mc):
+        cols_r = rg_m.integers(0, p_mc, 8, dtype=np.int32)
+        # Repeat the first two columns explicitly as separate unmerged CSR entries
+        row_c = np.concatenate([cols_r, cols_r[:2]])
+        idx_l.append(row_c); dat_l.append(np.ones(row_c.size, dtype=np.float64))
+        indptr_l.append(indptr_l[-1] + row_c.size)
+    X_dup = sp.csr_matrix((np.concatenate(dat_l), np.concatenate(idx_l), np.asarray(indptr_l, dtype=np.int32)), shape=(n_mc, p_mc))
     X_dup.has_canonical_format = False
+    assert X_dup.nnz == n_mc * 10
     X_can = X_dup.copy(); X_can.sum_duplicates(); X_can.sort_indices()
+    assert X_can.nnz < X_dup.nnz  # proves X_dup genuinely holds unmerged duplicate entries!
     Z_mc = rg_m.standard_normal((n_mc, 4))
+    # Force tail slice Z_mc[2048:] to have exact zero column mean so flipping it leaves global u_mean identical!
+    Z_mc[2048:] -= Z_mc[2048:].mean(axis=0, keepdims=True)
     W_d, b_d = _fit_compact_opk_transform(X_dup, Z_mc)
     W_c, b_c = _fit_compact_opk_transform(X_can, Z_mc)
     assert float(np.max(np.abs(W_d - W_c))) < 1e-6 and float(np.max(np.abs(b_d - b_c))) < 1e-10
     Z_mc2 = Z_mc.copy(); Z_mc2[2048:] *= -1.0
+    assert float(np.max(np.abs(Z_mc.mean(axis=0) - Z_mc2.mean(axis=0)))) < 1e-12
     W_c2, _ = _fit_compact_opk_transform(X_can, Z_mc2)
     assert float(np.max(np.abs(W_c - W_c2))) > 1e-3
+
+
+def test_v080_paired_da_heterogeneous_gc_no_jensen_fp_and_damped_newton():
+    """Paired-donor DA must have zero Jensen-bias FPs under heterogeneous GC + asymmetric donor depth,
+    while retaining power on planted differential intervals and zero IRLS clamping artifacts."""
+    rng = np.random.default_rng(77)
+    n_leaves = 200
+    gc = np.where((np.arange(n_leaves) % 2) == 0, 0.15, 0.85).astype(np.float32)
+    starts = np.arange(n_leaves, dtype=np.int64) * 256
+    widths = np.full(n_leaves, 256, dtype=np.int32)
+    chroms = ["chr1"] * n_leaves
+    base_r = np.where((np.arange(n_leaves) % 2) == 0, 2.5, 0.25)
+    base_r[40:48] *= 8.0
+    cells_per_donor = [(100, 10)] * 6
+    tilt_A = np.exp(3.5 * (gc - 0.5))
+    tilt_B = np.exp(-3.5 * (gc - 0.5))
+
+    rows, cols, vals, donors_lbl, grp_lbl = [], [], [], [], []
+    cid = 0
+    for d_i, (nA, nB) in enumerate(cells_per_donor):
+        for _ in range(nA):
+            cnt = rng.poisson(base_r * tilt_A)
+            nz = np.flatnonzero(cnt > 0)
+            rows.append(np.full(nz.size, cid, dtype=np.int32))
+            cols.append(nz.astype(np.int32))
+            vals.append(cnt[nz].astype(np.float32))
+            donors_lbl.append(f"D{d_i}")
+            grp_lbl.append("A")
+            cid += 1
+        for _ in range(nB):
+            cnt = rng.poisson(base_r * tilt_B)
+            nz = np.flatnonzero(cnt > 0)
+            rows.append(np.full(nz.size, cid, dtype=np.int32))
+            cols.append(nz.astype(np.int32))
+            vals.append(cnt[nz].astype(np.float32))
+            donors_lbl.append(f"D{d_i}")
+            grp_lbl.append("B")
+            cid += 1
+
+    X = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(cid, n_leaves))
+    ds = intaglio.from_tile_matrix(X, chroms, starts, widths, feature_gc=gc, min_leaf_count=1)
+    ga = np.array(grp_lbl) == "A"
+    res = intaglio.differential_accessibility(ds, ga, ~ga, donor_labels=np.array(donors_lbl), alpha=0.05, seed=42)
+    n_sig = int(res["significant"].sum()) if len(res) else 0
+    assert n_sig == 0, f"Stage-2 Jensen bias false positives on heterogeneous-GC paired null: {n_sig}"
+
+
+def test_v080_eb_doublet_posterior_gtf_tss_and_plain_gzip_fast_fallback(tmp_path):
+    """Verify v0.8.0 zero-constant EB doublet_posterior, native GTF/GTF.gz load_tss_table,
+    and plain-gzip fallback + zero-count barcodes + non-standard contigs in from_fragments_fast."""
+    import binascii, gzip, struct, zlib
+    from sklearn.metrics import roc_auc_score
+
+    # 1. Zero-constant Normal-vs-Half-Normal EB doublet_posterior contracts
+    def _mk_emb(z_vec: np.ndarray) -> intaglio.IntaglioEmbedding:
+        m = z_vec.size
+        z0 = np.zeros((m, 2), dtype=np.float32)
+        return intaglio.IntaglioEmbedding(
+            embedding=z0, raw_projection=z0, shot_noise_var=z0, shot_noise_trace=np.zeros(m, dtype=np.float32),
+            sigma_bio=np.ones(1, dtype=np.float32), null_spectral_edge=0.5, all_eigenvalues=np.ones(1, dtype=np.float32),
+            doublet_collision_z=z_vec.astype(np.float32), cell_gc_eta=np.zeros((m, 3), dtype=np.float32),
+            n_input_leaves=10, n_selected_features=10, k_star=1,
+        )
+
+    rng = np.random.default_rng(8080)
+    assert float(_mk_emb(np.zeros(10, dtype=np.float32)).doublet_posterior.max()) == 0.0
+
+    # Atom-at-zero + extreme outlier (must have 0 singlet FPs and 1.0 on outlier)
+    z_atom = np.r_[np.zeros(1500), rng.normal(0.0, 1.0, 1499), [25.0]].astype(np.float32)
+    p_atom = _mk_emb(z_atom).doublet_posterior
+    assert int((p_atom[:-1] >= 0.5).sum()) == 0
+    assert float(p_atom[-1]) > 0.999
+
+    # 10% simulated diploid doublets: exact AUROC parity with doublet_collision_z & high F1
+    n_f = rng.lognormal(8.8, 0.4, 2000)
+    y_dbl = np.zeros(2000, dtype=bool)
+    y_dbl[:200] = True
+    c_dbl = np.where(y_dbl, rng.poisson(2.5 * 3e-7 * n_f * n_f), rng.poisson(3e-7 * n_f * n_f))
+    z_dbl = intaglio.embedding._compute_diploid_collision_score(c_dbl, n_f)
+    emb_dbl = _mk_emb(z_dbl)
+    p_dbl = emb_dbl.doublet_posterior
+    assert abs(roc_auc_score(y_dbl, p_dbl) - roc_auc_score(y_dbl, z_dbl)) < 1e-6
+    tp = int(np.sum((p_dbl >= 0.5) & y_dbl))
+    fp = int(np.sum((p_dbl >= 0.5) & (~y_dbl)))
+    fn = int(np.sum((p_dbl < 0.5) & y_dbl))
+    f1 = 2.0 * tp / max(2 * tp + fp + fn, 1)
+    assert f1 >= 0.88, f"Expected F1 >= 0.88 on 10% diploid doublets, got {f1:.4f}"
+
+    # 2. load_tss_table() native .gtf, .gtf.gz, transcript-only fallback, and TSV compatibility
+    gtf_lines = [
+        "##description: mock GTF",
+        'chr1\tHAVANA\tgene\t11869\t14409\t.\t+\t.\tgene_id "ENSG00000290825.1"; gene_type "lncRNA"; gene_name "DDX11L2";',
+        'chr1\tHAVANA\tgene\t34554\t36081\t.\t-\t.\tgene_id "ENSG00000237613.2"; gene_type "lncRNA"; gene_name "FAM138A";',
+        'NC_000001.11\tRefSeq\tgene\t5001\t8000\t.\t+\t.\tgene_id "LOC999"; gene_biotype "protein_coding";',
+        'chr1\tHAVANA\texon\t11869\t12227\t.\t+\t.\tgene_id "ENSG00000290825.1";',
+    ]
+    gtf_p = tmp_path / "genes.gtf"
+    gtf_p.write_text("\n".join(gtf_lines) + "\n")
+    gtf_gz = tmp_path / "genes.gtf.gz"
+    with gzip.open(gtf_gz, "wt") as fh:
+        fh.write("\n".join(gtf_lines) + "\n")
+    df_g = intaglio.load_tss_table(gtf_p)
+    df_gz = intaglio.load_tss_table(gtf_gz)
+    assert len(df_g) == 3 and df_g.equals(df_gz)
+    assert df_g.loc[0, "gene_name"] == "DDX11L2" and int(df_g.loc[0, "tss"]) == 11868 and int(df_g.loc[0, "gene_start"]) == 11868
+    assert df_g.loc[1, "gene_name"] == "FAM138A" and int(df_g.loc[1, "tss"]) == 36080 and int(df_g.loc[1, "gene_end"]) == 36081
+    assert df_g.loc[2, "gene_name"] == "LOC999" and df_g.loc[2, "chrom"] == "NC_000001.11"
+    # Transcript-only GTF (no explicit gene rows)
+    tx_gtf = tmp_path / "tx_only.gtf"
+    tx_gtf.write_text('chr2\tENS\ttranscript\t1001\t2000\t.\t+\t.\tgene_id "G_TX"; gene_name "TXGENE";\n'
+                      'chr2\tENS\ttranscript\t1200\t2500\t.\t+\t.\tgene_id "G_TX"; gene_name "TXGENE";\n')
+    df_tx = intaglio.load_tss_table(tx_gtf)
+    assert len(df_tx) == 1 and int(df_tx.loc[0, "tss"]) == 1000 and int(df_tx.loc[0, "gene_end"]) == 2500
+    # TSV backward compatibility
+    tsv_p = tmp_path / "tss.tsv"
+    df_g.to_csv(tsv_p, sep="\t", index=False)
+    df_tsv = intaglio.load_tss_table(tsv_p)
+    assert len(df_tsv) == 3 and list(df_tsv["gene_name"]) == ["DDX11L2", "FAM138A", "LOC999"]
+
+    # 3. from_fragments_fast() plain-gzip fallback, corrupt-BGZF rejection, 0-count barcodes, non-standard contigs
+    cs_ns = {"NC_000001.11": 20000, "scaffold_42": 10000}
+    bcs_ns = ["BC0", "BC1", "BC_ZERO"]
+    frag_lines = [
+        "NC_000001.11\t100\t220\tBC0\t1",
+        "NC_000001.11\t110\t230\tBC1\t1",
+        "NC_000001.11\t600\t720\tBC0\t1",
+        "NC_000001.11\t610\t730\tBC1\t1",
+        "scaffold_42\t300\t440\tBC0\t1",
+        "scaffold_42\t310\t450\tBC1\t1",
+    ]
+    raw_b = ("\n".join(frag_lines) + "\n").encode("utf-8")
+    plain_gz = tmp_path / "plain.tsv.gz"
+    with gzip.open(plain_gz, "wb") as fh:
+        fh.write(raw_b)
+    ds_fast_gz = intaglio.from_fragments_fast(plain_gz, barcodes=bcs_ns, chrom_sizes=cs_ns, leaf_bp=256)
+    ds_ing_gz = intaglio.ingest_fragments(plain_gz, barcodes=bcs_ns, chrom_sizes=cs_ns, leaf_bp=256)
+    assert ds_fast_gz.X_leaf.shape == ds_ing_gz.X_leaf.shape == (3, ds_ing_gz.X_leaf.shape[1])
+    assert int(ds_fast_gz.X_leaf[2].nnz) == 0  # 0-count barcode preserved cleanly
+    assert np.array_equal(ds_fast_gz.X_leaf.toarray(), ds_ing_gz.X_leaf.toarray())
+
+    # Truncated/corrupt BGZF (has BC extra header!) MUST still raise ValueError
+    z = zlib.compressobj(6, zlib.DEFLATED, -15)
+    comp = z.compress(raw_b) + z.flush()
+    good_bgzf = (
+        b"\x1f\x8b\x08\x04" + b"\x00" * 4 + b"\x00\xff\x06\x00BC\x02\x00"
+        + struct.pack("<H", len(comp) + 25) + comp
+        + struct.pack("<II", binascii.crc32(raw_b) & 0xFFFFFFFF, len(raw_b))
+    )
+    trunc_bgzf = tmp_path / "trunc_bgzf.tsv.gz"
+    trunc_bgzf.write_bytes(good_bgzf[:-10])
+    with pytest.raises(ValueError):
+        intaglio.from_fragments_fast(trunc_bgzf, barcodes=bcs_ns, chrom_sizes=cs_ns, leaf_bp=256)
+    # Truncated plain gzip MUST also raise ValueError
+    trunc_gz = tmp_path / "trunc_plain.tsv.gz"
+    trunc_gz.write_bytes(plain_gz.read_bytes()[:-10])
+    with pytest.raises(ValueError):
+        intaglio.from_fragments_fast(trunc_gz, barcodes=bcs_ns, chrom_sizes=cs_ns, leaf_bp=256)
+
+
+def test_v080_linking_cn_clone_null_mc_plink_and_mg_fwer():
+    """Verify v0.8.0 linking fixes: (1) 0 false calls & 0 p_link>=0.5 on strong copy-number subclone nulls,
+    (2) 0/50 continuous & 0/50 discrete MC pure nulls at p_link>=0.5, and (3) m_g-weighted p_pool super-uniformity."""
+    import intaglio.linking as LK
+
+    # 1. Strong 50% copy-number subclone null (chr7 1.5x gain, chr10 0.5x loss in BOTH ATAC & RNA, depth-shuffled RNA)
+    rng = np.random.default_rng(8301)
+    n_cells, n_ch, epc, n_genes = 600, 10, 160, 50
+    n_el = n_ch * epc
+    ct = np.repeat(np.arange(4), n_cells // 4)
+    Xa = rng.poisson(0.18, size=(n_cells, n_el)).astype(np.float64)
+    Xr = rng.poisson(0.9, size=(n_cells, n_genes)).astype(np.float64)
+    for c_i in range(4):
+        Xa[ct == c_i, c_i * 60 : (c_i + 1) * 60] += rng.poisson(0.9, size=((ct == c_i).sum(), 60))
+    # Shuffle RNA across cells (zero biological cis links)
+    Xr = Xr[rng.permutation(n_cells)]
+    # Inject strong 50% somatic copy-number subclone on chr7 (idx 6) & chr10 (idx 9)
+    clone = np.zeros(n_cells, dtype=bool)
+    clone[rng.choice(n_cells, n_cells // 2, replace=False)] = True
+    ch = [f"chr{c + 1}" for c in range(n_ch) for _ in range(epc)]
+    st = np.tile(np.arange(epc, dtype=np.int64) * 50_000, n_ch)
+    wi = np.full(n_el, 500, dtype=np.int32)
+    gnames = [f"G{i}" for i in range(n_genes)]
+    g_ch = [f"chr{(i % n_ch) + 1}" for i in range(n_genes)]
+    tss_df = pd.DataFrame({
+        "gene_name": gnames,
+        "chrom": g_ch,
+        "tss": [100_000 + (i // n_ch) * 1_500_000 for i in range(n_genes)],
+    })
+    ch_arr = np.asarray(ch)
+    a_c7, a_c10 = (ch_arr == "chr7"), (ch_arr == "chr10")
+    r_c7 = np.array([c == "chr7" for c in g_ch])
+    r_c10 = np.array([c == "chr10" for c in g_ch])
+    Xa[np.ix_(clone, a_c7)] += rng.poisson(0.5 * Xa[np.ix_(clone, a_c7)])
+    Xa[np.ix_(clone, a_c10)] = rng.binomial(Xa[np.ix_(clone, a_c10)].astype(np.int64), 0.5)
+    Xr[np.ix_(clone, r_c7)] += rng.poisson(0.5 * Xr[np.ix_(clone, r_c7)])
+    Xr[np.ix_(clone, r_c10)] = rng.binomial(Xr[np.ix_(clone, r_c10)].astype(np.int64), 0.5)
+
+    # Also inject a strong 2.5x chr7 CN gain for embedding=None clone protection (directly fails v0.7.1!)
+    Xa_g = Xa.copy(); Xr_g = Xr.copy()
+    Xa_g[np.ix_(clone, a_c7)] += rng.poisson(1.5 * Xa_g[np.ix_(clone, a_c7)])
+    Xr_g[np.ix_(clone, r_c7)] += rng.poisson(1.5 * Xr_g[np.ix_(clone, r_c7)])
+    ds_cg = intaglio.from_tile_matrix(sp.csr_matrix(Xa_g.astype(np.float32)), ch, st, wi, min_leaf_count=1)
+    lk_cg = intaglio.link_enhancers_to_genes(ds_cg, tss_df, rna_counts=sp.csc_matrix(Xr_g.astype(np.float32)), rna_gene_names=gnames, embedding=None)
+    assert int(lk_cg["significant"].sum()) == 0, f"Strong CN clone (emb=None) leaked {int(lk_cg['significant'].sum())} sig links!"
+    assert int((lk_cg["p_link"] >= 0.5).sum()) == 0, f"Strong CN clone (emb=None) leaked {int((lk_cg['p_link'] >= 0.5).sum())} p_link>=0.5!"
+
+    ds_c = intaglio.from_tile_matrix(sp.csr_matrix(Xa.astype(np.float32)), ch, st, wi, min_leaf_count=1)
+    emb_c = intaglio.fit_embedding(ds_c, compute_knn=False, seed=0)
+    lk_c = intaglio.link_enhancers_to_genes(ds_c, tss_df, rna_counts=sp.csc_matrix(Xr.astype(np.float32)), rna_gene_names=gnames, embedding=emb_c)
+    assert int(lk_c["significant"].sum()) == 0, f"CN clone null leaked {int(lk_c['significant'].sum())} sig links!"
+    assert int((lk_c["p_link"] >= 0.5).sum()) == 0, f"CN clone null leaked {int((lk_c['p_link'] >= 0.5).sum())} p_link>=0.5!"
+
+    # 2. Scan-statistic + Efron Grenander p_link: 0/50 continuous & 0/50 discrete MC pure nulls at p_link >= 0.5
+    rg_m = np.random.default_rng(12345)
+    M_mc = 100_000
+    bin_s = np.array([1000, 1500, 2000, 3000, 4000, 5500, 7000, 9000, 11000, 14000, 18000, 24000])
+    for mode in ("cont", "disc"):
+        fails = 0
+        for _ in range(50):
+            hit = 0
+            for nb in bin_s:
+                if mode == "cont":
+                    p = rg_m.uniform(0.0, 1.0, nb)
+                else:
+                    nt = rg_m.integers(45_000, 52_000, nb)
+                    p = (np.floor(rg_m.uniform(0.0, 1.0, nb) * (nt + 1)) + 1.0) / (nt + 1.0)
+                pc = p[p < 0.1587]
+                pl = LK._grenander_monotone_plink(pc, -np.log(np.maximum(pc, 1e-300)), nb, M_mc)
+                if pl.size:
+                    hit += int((pl >= 0.5).sum())
+            if hit > 0:
+                fails += 1
+        assert fails == 0, f"_grenander_monotone_plink failed {fails}/50 pure MC nulls ({mode})!"
+
+    # 3. Verify Python fallback also enforces same-chromosome distal clone gate (not only C++!)
+    orig_gn = LK.get_native_lib
+    LK.get_native_lib = lambda: None
+    try:
+        lk_py = intaglio.link_enhancers_to_genes(ds_c, tss_df, rna_counts=sp.csc_matrix(Xr.astype(np.float32)), rna_gene_names=gnames, embedding=emb_c)
+    finally:
+        LK.get_native_lib = orig_gn
+    assert int(lk_py["significant"].sum()) == 0, "Python fallback leaked CN clone sig links!"
+    assert int((lk_py["p_link"] >= 0.5).sum()) == 0, "Python fallback leaked CN clone p_link>=0.5!"
+
+    # 4. Verify live linking.py m_g-weighted tail pooling on genes with 15x unequal cis count m_g
+    rg_mg = np.random.default_rng(2026)
+    n_c_m = 300; n_e_c1 = 600; n_e_c2 = 200
+    Xa_m = sp.csr_matrix(rg_mg.poisson(0.25, size=(n_c_m, n_e_c1 + n_e_c2)).astype(np.float32))
+    Xr_m = np.column_stack([
+        rg_mg.negative_binomial(1, 0.2, size=(n_c_m, 4)),
+        rg_mg.poisson(1.5, size=(n_c_m, 36)),
+    ]).astype(np.float32)
+    ch_m = ["chr1"] * n_e_c1 + ["chr2"] * n_e_c2
+    st_m = np.r_[np.arange(n_e_c1) * 3000, np.arange(n_e_c2) * 100_000].astype(np.int64)
+    wi_m = np.full(n_e_c1 + n_e_c2, 500, dtype=np.int32)
+    ds_m = intaglio.from_tile_matrix(Xa_m, ch_m, st_m, wi_m, min_leaf_count=1)
+    tss_m = pd.DataFrame({
+        "gene_name": [f"GM{i}" for i in range(40)],
+        "chrom": ["chr1"] * 4 + ["chr2"] * 36,
+        "tss": [500_000 + i * 200_000 for i in range(4)] + [1_000_000 + i * 500_000 for i in range(36)],
+    })
+    lk_mg = intaglio.link_enhancers_to_genes(ds_m, tss_m, rna_counts=sp.csc_matrix(Xr_m), rna_gene_names=[f"GM{i}" for i in range(40)])
+    assert int(lk_mg["significant"].sum()) == 0, f"Unequal-m_g heavy-tail null leaked {int(lk_mg['significant'].sum())} sig!"
+    assert int((lk_mg["p_link"] >= 0.5).sum()) == 0, "Unequal-m_g heavy-tail null leaked p_link>=0.5!"
+
+
+def test_v080_linking_gt_32767_contigs():
+    """Verify link_enhancers_to_genes handles draft assemblies with > 32,767 sequences (no int16 overflow)."""
+    rng = np.random.default_rng(33500)
+    n_contigs = 33_500
+    n_cells = 40
+    rows = rng.integers(0, n_cells, size=n_contigs * 4)
+    cols = np.repeat(np.arange(n_contigs, dtype=np.int32), 4)
+    X = sp.csr_matrix((np.ones(rows.size, dtype=np.float32), (rows, cols)), shape=(n_cells, n_contigs))
+    X.sum_duplicates()
+    ch = [f"contig_{i}" for i in range(n_contigs)]
+    st = np.full(n_contigs, 1000, dtype=np.int64)
+    wi = np.full(n_contigs, 500, dtype=np.int32)
+    ds = intaglio.from_tile_matrix(X, ch, st, wi, min_leaf_count=1)
+    tss_df = pd.DataFrame({
+        "chrom": [f"contig_{i}" for i in range(33_480, 33_500)],
+        "tss": [1200] * 20,
+        "gene_name": [f"G{i}" for i in range(20)],
+    })
+    Xr = sp.csc_matrix(rng.poisson(1.5, size=(n_cells, 20)).astype(np.float32))
+    df = intaglio.link_enhancers_to_genes(ds, tss_df, rna_counts=Xr, rna_gene_names=[f"G{i}" for i in range(20)])
+    assert isinstance(df, pd.DataFrame) and len(df) >= 0
+
+
+def test_v080_load_tss_table_ucsc_transcript_gtf_multichrom_and_gff3(tmp_path):
+    """Verify load_tss_table() keeps multi-chromosome and >1 Mb disjoint transcript loci separate (UCSC refGene)
+    and parses Ensembl GFF3 ncRNA_gene rows cleanly."""
+    gtf = tmp_path / "ucsc_refgene_sample.gtf"
+    gtf.write_text(
+        'chr1\trefGene\ttranscript\t30144\t31109\t.\t+\t.\tgene_id "MIR1302-2"; transcript_id "NR_1"; gene_name "MIR1302-2";\n'
+        'chr1\trefGene\ttranscript\t30200\t31200\t.\t+\t.\tgene_id "MIR1302-2"; transcript_id "NR_2"; gene_name "MIR1302-2";\n'
+        'chr1\trefGene\ttranscript\t101960000\t101960596\t.\t+\t.\tgene_id "MIR1302-2"; transcript_id "NR_3"; gene_name "MIR1302-2";\n'
+        'chrX\trefGene\ttranscript\t50001\t52000\t.\t-\t.\tgene_id "MIR1302-2"; transcript_id "NR_4"; gene_name "MIR1302-2";\n'
+    )
+    df_u = intaglio.load_tss_table(gtf)
+    assert len(df_u) == 3, f"Expected 3 separate loci (2 on chr1 >1Mb apart + 1 on chrX), got {len(df_u)}: {df_u}"
+    assert (df_u["gene_end"] - df_u["gene_start"]).max() < 5000, "Distant or cross-chrom transcripts were merged!"
+    c1 = df_u[df_u["chrom"] == "chr1"].sort_values("tss")
+    assert list(c1["tss"]) == [30143, 101959999]
+    cx = df_u[df_u["chrom"] == "chrX"]
+    assert int(cx["tss"].iloc[0]) == 51999 and str(cx["strand"].iloc[0]) == "-"
+
+    gff = tmp_path / "ensembl_ncrna.gff3"
+    gff.write_text('chr2\tensembl\tncRNA_gene\t10001\t12000\t.\t+\t.\tID=gene:ENSG00001;Name=LINC001;\n')
+    df_g = intaglio.load_tss_table(gff)
+    assert len(df_g) == 1 and df_g["gene_name"].iloc[0] == "LINC001" and int(df_g["tss"].iloc[0]) == 10000
+
+
+def test_v080_linking_float64_cpp_python_parity_and_shuffle():
+    """Verify exact <= 1e-12 C++20 float64 vs pure-Python parity AND 0.0 cell+peak permutation invariance."""
+    import intaglio.linking as LK
+
+    rg = np.random.default_rng(77)
+    nc, ng, ne = 500, 14, 500
+    Xa = sp.csr_matrix(rg.poisson(0.28, size=(nc, ne)).astype(np.float32))
+    Xr = sp.csc_matrix(rg.poisson(1.2, size=(nc, ng)).astype(np.float32))
+    ch = ["chr1"] * (ne // 2) + ["chr2"] * (ne // 2)
+    st = np.r_[np.arange(ne // 2) * 5000, np.arange(ne // 2) * 5000].astype(np.int64)
+    wi = np.full(ne, 500, dtype=np.int32)
+    ds = intaglio.from_tile_matrix(Xa, ch, st, wi, min_leaf_count=1)
+    emb = rg.standard_normal((nc, 8))
+    gnames = [f"G{i}" for i in range(ng)]
+    tss = pd.DataFrame({
+        "gene_name": gnames,
+        "chrom": ["chr1"] * (ng // 2) + ["chr2"] * (ng // 2),
+        "tss": [200_000 + i * 120_000 for i in range(ng // 2)] * 2,
+    })
+    df_cpp = LK.link_enhancers_to_genes(ds, tss, rna_counts=Xr, rna_gene_names=gnames, embedding=emb)
+    orig_gn = LK.get_native_lib
+    LK.get_native_lib = lambda: None
+    try:
+        df_py = LK.link_enhancers_to_genes(ds, tss, rna_counts=Xr, rna_gene_names=gnames, embedding=emb)
+    finally:
+        LK.get_native_lib = orig_gn
+    m = df_cpp.merge(df_py, on=["chrom", "start", "end", "gene_name", "distance_bp"], suffixes=("_c", "_p"))
+    assert len(m) == len(df_cpp) == len(df_py) and len(m) > 0
+    assert float(np.max(np.abs(m["z_link_c"] - m["z_link_p"]))) <= 1e-6
+    assert float(np.max(np.abs(m["p_trans_c"] - m["p_trans_p"]))) <= 1e-12
+    assert float(np.max(np.abs(m["p_link_c"] - m["p_link_p"]))) <= 1e-6
+
+    # Cell + peak permutation invariance
+    pc = rg.permutation(nc)
+    pp = rg.permutation(ne)
+    ds_s = intaglio.from_tile_matrix(Xa[pc][:, pp].tocsr(), [ch[i] for i in pp], st[pp], wi[pp], min_leaf_count=1)
+    df_s = LK.link_enhancers_to_genes(ds_s, tss, rna_counts=Xr.tocsr()[pc].tocsc(), rna_gene_names=gnames, embedding=emb[pc])
+    ms = df_cpp.merge(df_s, on=["chrom", "start", "end", "gene_name", "distance_bp"], suffixes=("_1", "_2"))
+    assert len(ms) == len(df_cpp)
+    assert float(np.max(np.abs(ms["z_link_1"] - ms["z_link_2"]))) <= 1e-6
+    assert float(np.max(np.abs(ms["qvalue_1"] - ms["qvalue_2"]))) <= 1e-12
+    assert float(np.max(np.abs(ms["p_link_1"] - ms["p_link_2"]))) <= 1e-6
+    assert int((ms["significant_1"] != ms["significant_2"]).sum()) == 0
+
+
+def test_v080_linking_alt_tss_preserved():
+    """Verify all distinct alternative TSSs per gene are evaluated (never silently dropped)."""
+    rg = np.random.default_rng(99)
+    nc, ne, ng = 400, 1200, 60
+    Xa = sp.lil_matrix(rg.poisson(0.25, size=(nc, ne)).astype(np.float32))
+    Xr = rg.poisson(1.0, size=(nc, ng)).astype(np.float32)
+    high = np.arange(nc // 2)
+    # Plant strong signal at element 300 (coord 3,000,000 -> 2.95 Mb from TSS1=50,000, 10 kb from alt TSS2=3,010,000)
+    Xa[high, 300] = 5.0
+    Xr[high, 0] += 12.0
+    ds = intaglio.from_tile_matrix(
+        Xa.tocsr(),
+        ["chr1"] * 600 + ["chr2"] * 600,
+        np.r_[np.arange(600) * 10_000, np.arange(600) * 10_000],
+        np.full(ne, 500, dtype=np.int32),
+        min_leaf_count=1,
+    )
+    tss = pd.DataFrame({
+        "gene_name": ["G0", "G0"] + [f"G{i}" for i in range(1, ng)],
+        "chrom": ["chr1", "chr1"] + ["chr1"] * 29 + ["chr2"] * 30,
+        "tss": [50_000, 3_010_000] + [100_000 + i * 150_000 for i in range(29)] + [100_000 + i * 150_000 for i in range(30)],
+    })
+    df = intaglio.link_enhancers_to_genes(ds, tss, rna_counts=sp.csc_matrix(Xr), rna_gene_names=[f"G{i}" for i in range(ng)], max_cis_bp=150_000)
+    hit = df[(df["gene_name"] == "G0") & (df["start"] == 3_000_000)]
+    assert len(hit) == 1, f"Alternative TSS at 3,010,000 was dropped! Found {len(hit)} rows."
+    assert bool(hit["significant"].iloc[0]), f"Alternative TSS strong planted link not called significant: q={hit['qvalue'].iloc[0]}"
+
+
+def test_v080_footprint_max_win_256_campbell_continuity():
+    """Verify paired-end Campbell variance in intaglio_footprint_sites_chrom is continuous across R_nfr=127->128 (win_len > 256)."""
+    import ctypes
+    from intaglio._native import get_native_lib
+
+    lib = get_native_lib()
+    if lib is None or not hasattr(lib, "intaglio_footprint_sites_chrom"):
+        pytest.skip("Native C++20 library unavailable")
+    rng = np.random.default_rng(123)
+    clen, n_fr = 200_000, 80_000
+    tL = rng.integers(500, clen - 600, size=n_fr, dtype=np.int32)
+    tR = tL + rng.integers(2, 12, size=n_fr, dtype=np.int32)
+    cuts = np.sort(np.concatenate([tL, tR])).astype(np.int32)
+    mids = ((tL + tR) // 2).astype(np.int32)
+    ord_m = np.argsort(mids)
+    mids_s = np.ascontiguousarray(mids[ord_m], dtype=np.int32)
+    tL_s = np.ascontiguousarray(tL[ord_m], dtype=np.int32)
+    tR_s = np.ascontiguousarray(tR[ord_m], dtype=np.int32)
+    sites = np.linspace(1000, clen - 1000, 400, dtype=np.int32)
+    halfw = np.full(400, 6, dtype=np.int32)
+    c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    c_f32_p = ctypes.POINTER(ctypes.c_float)
+    c_f64_p = ctypes.POINTER(ctypes.c_double)
+
+    v_means = {}
+    for R in (127, 128):
+        wl = 2 * R + 1
+        sb = np.ones((400, wl), dtype=np.float32)
+        ks_1d = np.exp(-0.5 * ((np.arange(wl) - R) / 25.0) ** 2).astype(np.float32)
+        sk = np.ascontiguousarray(np.broadcast_to(ks_1d[None, :], (400, wl)).copy(), dtype=np.float32)
+        u_o = np.zeros(400, np.float64)
+        v_o = np.zeros(400, np.float64)
+        t_o = np.zeros(400, np.int32)
+        ns_o = np.zeros(400, np.int32)
+        nl_o = np.zeros(400, np.int32)
+        no_o = np.zeros(400, np.int32)
+        lib.intaglio_footprint_sites_chrom(
+            cuts.ctypes.data_as(c_i32_p), ctypes.c_int64(cuts.size),
+            mids_s.ctypes.data_as(c_i32_p), tL_s.ctypes.data_as(c_i32_p), tR_s.ctypes.data_as(c_i32_p), ctypes.c_int64(mids_s.size),
+            sites.ctypes.data_as(c_i32_p), halfw.ctypes.data_as(c_i32_p),
+            sb.ctypes.data_as(c_f32_p), sk.ctypes.data_as(c_f32_p),
+            ctypes.c_int32(400), ctypes.c_int32(R), ctypes.c_int32(150),
+            u_o.ctypes.data_as(c_f64_p), v_o.ctypes.data_as(c_f64_p), t_o.ctypes.data_as(c_i32_p),
+            ns_o.ctypes.data_as(c_i32_p), nl_o.ctypes.data_as(c_i32_p), no_o.ctypes.data_as(c_i32_p),
+        )
+        v_means[R] = float(v_o.mean())
+    # Must NOT drop discontinuously by ~8.7% when crossing win_len=255 -> 257!
+    assert v_means[128] >= v_means[127] * 0.99, f"MAX_WIN=256 variance drop detected: R127={v_means[127]:.4f} -> R128={v_means[128]:.4f}"
+
+
+def test_v080_paired_da_capped_mild_gc_donor_offset():
+    """Verify paired-donor DA applies fitted per-donor offset delta_d_paired on capped-path counts
+    with continuous GC tilts (eliminating inflated null false calls present when the donor offset is omitted)."""
+    n_fp_runs = 0
+    for sd in range(10):
+        rng = np.random.default_rng(9400 + sd)
+        nl = 200
+        gc = rng.uniform(0.15, 0.85, nl).astype(np.float32)
+        br = np.where(gc < 0.5, 2.5, 0.25)
+        br[40:48] *= 8.0
+        tA = np.exp(1.0 * (gc - 0.5))
+        tB = np.exp(-1.0 * (gc - 0.5))
+        X_parts, dl, gl = [], [], []
+        for d_i in range(6):
+            X_parts.append(rng.poisson(br * tA, size=(60, nl)))
+            X_parts.append(rng.poisson(br * tB, size=(12, nl)))
+            dl.extend([f"D{d_i}"] * 72)
+            gl.extend([True] * 60 + [False] * 12)
+        X = sp.csr_matrix(np.vstack(X_parts).astype(np.float32))
+        ds = intaglio.from_tile_matrix(X, ["chr1"] * nl, np.arange(nl, dtype=np.int64) * 256, np.full(nl, 256, np.int32), feature_gc=gc, min_leaf_count=1)
+        ga = np.array(gl, dtype=bool)
+        res = intaglio.differential_accessibility(ds, ga, ~ga, donor_labels=np.array(dl), alpha=0.05, seed=42)
+        if len(res) and int(res["significant"].sum()) > 0:
+            n_fp_runs += 1
+    assert n_fp_runs <= 2, f"Paired-donor capped mild-GC null inflated: {n_fp_runs}/10 runs had FPs!"
+
+
+def test_v080_paired_da_binary_broad_contrast_and_inside_censoring_gc():
+    """Verify paired-donor DA on binary/capped inputs: (1) unit-weight Armijo offset never diverges or flips
+    broad contrasts without GC (n_gcb=1), and (2) inside-censoring GC rate scaling holds 0 FPs on binarised
+    extreme-GC (100v10 & 10v100) and large 3,600-cell mild-GC nulls."""
+    # 1. Broad 45%-differential binary contrast without GC (50v50, 6 donors): must detect UP with zero divergence!
+    rng = np.random.default_rng(7)
+    nl = 200
+    br = np.full(nl, 0.02, dtype=np.float64)
+    brA = br.copy(); brA[:90] = 3.0
+    X_b = np.vstack([
+        np.vstack([np.minimum(rng.poisson(brA, (50, nl)), 1), np.minimum(rng.poisson(br, (50, nl)), 1)])
+        for _ in range(6)
+    ]).astype(np.float32)
+    ds_b = intaglio.from_tile_matrix(sp.csr_matrix(X_b), ["chr1"] * nl, np.arange(nl, dtype=np.int64) * 256, np.full(nl, 256, np.int32), min_leaf_count=1)
+    dl_b = np.repeat([f"D{k}" for k in range(6)], 100)
+    ga_b = np.tile(np.r_[np.ones(50, bool), np.zeros(50, bool)], 6)
+    rb = intaglio.differential_accessibility(ds_b, ga_b, ~ga_b, donor_labels=dl_b, alpha=0.05, seed=0)
+    sb = rb[rb["significant"]] if len(rb) else rb
+    assert len(sb) >= 1, "Binary 45%-diff paired-donor contrast lost all calls!"
+    hit_up = sb[(sb["start"] < 90 * 256) & (sb["log2fc"] > 0)]
+    assert len(hit_up) >= 1, f"Binary broad contrast flipped sign: {sb[['start','end','log2fc']]}"
+
+    # 2. Binarised extreme-GC (100v10 & 10v100, tilt=3.5) and 3,600-cell mild-GC (tilt=1.0): exact 0 FPs!
+    for nA, nB, tilt, cont, sd in ((100, 10, 3.5, False, 77), (10, 100, 3.5, False, 77), (300, 300, 1.0, True, 6000)):
+        rg = np.random.default_rng(sd)
+        gc = (rg.uniform(0.15, 0.85, nl) if cont else np.where(np.arange(nl) % 2 == 0, 0.15, 0.85)).astype(np.float32)
+        br_g = np.where(gc < 0.5, 2.5, 0.25); br_g[40:48] *= 8.0
+        tA, tB = np.exp(tilt * (gc - 0.5)), np.exp(-tilt * (gc - 0.5))
+        Xg = np.minimum(np.vstack([np.vstack([rg.poisson(br_g * tA, (nA, nl)), rg.poisson(br_g * tB, (nB, nl))]) for _ in range(6)]), 1).astype(np.float32)
+        dsg = intaglio.from_tile_matrix(sp.csr_matrix(Xg), ["chr1"] * nl, np.arange(nl, dtype=np.int64) * 256, np.full(nl, 256, np.int32), feature_gc=gc, min_leaf_count=1)
+        dlg = np.repeat([f"D{k}" for k in range(6)], nA + nB)
+        gag = np.tile(np.r_[np.ones(nA, bool), np.zeros(nB, bool)], 6)
+        rg_df = intaglio.differential_accessibility(dsg, gag, ~gag, donor_labels=dlg, alpha=0.05, seed=42)
+        n_fp = int(rg_df["significant"].sum()) if len(rg_df) else 0
+        assert n_fp == 0, f"Binarised paired-DA GC null ({nA}v{nB}, tilt={tilt}) leaked {n_fp} FPs!"

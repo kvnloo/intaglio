@@ -1,4 +1,4 @@
-# INTAGLIO v0.7.1
+# INTAGLIO v0.8.0
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -17,6 +17,31 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
 
+## What's new in v0.8.0
+
+- **Deterministic, copy-number-safe cis-regulatory linking:** Combines manifold-state and within-state Poisson deviance (50/50) against all-trans and same-chromosome distal (>1 Mb) nulls in float64 C++20 tiles, with m_g-weighted pooling, plain prior odds, and Grenander local FDR. Versus v0.7.1 (`emb`): 2.19x–2.27x eQTL and 1.60x–2.53x CRISPRi AUPRC, 2.6x–4.8x faster (16 threads).
+- **Default-to-default API change (`v0.7.1` defaulted to `embedding=None`; `v0.8.0` defaults to `self.embedding_model`, pass `embedding=False` to disable):** Default-to-default lifts eQTL AUPRC 1.40x (PBMC 3k: 0.1845 -> 0.2576) and 1.32x (BMMC: 0.2550 -> 0.3354), CRISPRi 1.26x / 1.05x, and BMMC BH links 4.06x (62 -> 252), while PBMC 3k BH links move 44 -> 34 (-23%).
+- **Bounded RAM, zero-cliff doublets, paired-DA, and SRA ergonomics:** Cuts 2.31M-bin raw linking peak RAM to 2.84 GB (vs. 3.45 GB), replaces doublet shift 3.0 with Normal–Half-Normal EB, fixes Stage-2 paired-DA Jensen bias, adds multi-chrom safe `.gtf.gz` TSS loading and plain-gzip fallback, and fixes C++ `MAX_WIN = 256` Campbell variance.
+- **Comparators and planted recall:** Distance-only leads overall AUPRC; INTAGLIO lifts within-distance eQTL AUROC (+6.3 to +7.9 pp) and recovers 325/400 (263 at `p_link>=0.5`) PBMC 3k and 401/402 (372 at `p_link>=0.5`) BMMC planted links (vs. 398/400, 402/402). `embedding=False` lifts AUPRC (0.1845->0.2134; 0.2550->0.2925) with fewer BH links (44->20; 62->27).
+
+| Multiome Linking (paired same-container) | v0.7.1 (emb) | v0.8.0 (default) | Distance / ABC | Notes (all RAM in binary GiB) |
+|---|---:|---:|---:|---|
+| PBMC 3k eQTL p_link AUPRC (PIP>=0.5) | 0.1170 | **0.2576** | 0.6232 / 0.1762 | 2.20x vs emb (1.40x vs v0.7.1 default 0.1845); 41.3 vs 119.2 s (1.44 vs 2.79 GB) |
+| PBMC 3k BH 5% links (n_sig) | 9 | **34** | — | 3.78x vs emb (0.77x vs default 44); 1/1 eQTL; 3,809 `p_link>=0.5` (82.4% prec) |
+| PBMC 3k within-distance AUROC | 0.5166 | **0.5898** | — | +7.33 pp within-distance eQTL (+3.88 pp vs default 0.5511) |
+| PBMC 3k CRISPRi p_link AUPRC | 0.0783 | **0.1739** | 0.3925 / 0.2335 | 2.22x vs emb (1.26x vs default 0.1386); `z` AUROC 0.531 -> 0.605 |
+| BMMC s1d1 eQTL p_link AUPRC (PIP>=0.5) | 0.1479 | **0.3354** | 0.6447 / 0.1985 | 2.27x vs emb (1.32x vs default 0.2550); 35.5 vs 92.0 s (1.78 vs 2.71 GB) |
+| BMMC s1d1 BH 5% links (n_sig) | 82 | **252** | base 5.3% | 3.07x vs emb (4.06x vs default 62); 8/9 (88.9%, vs 1/1) eQTL; 2/2 >=10 kb |
+| BMMC s1d1 within-distance AUROC | 0.5209 | **0.5997** | — | +7.88 pp within-distance eQTL (+2.71 pp vs default 0.5726) |
+| BMMC s1d1 CRISPRi p_link AUPRC | 0.1071 | **0.2708** | 0.4411 / 0.2698 | 2.53x vs emb (1.05x vs default 0.2581, beats ABC); `z` AUROC 0.547 -> 0.641 |
+| PBMC 10k eQTL p_link AUPRC (PIP>=0.5) | 0.1379 | **0.3013** | 0.5971 / 0.1610 | 2.19x vs emb (PIP>=0.9: 0.3254); 177.5 vs 854.3 s (4.81x faster, 6.46 GB) |
+| PBMC 10k BH 5% links (n_sig) | 325 | **1428** | base 3.9% | 4.39x links; eQTL prec 86.4% -> 78.9% (19/22 -> 60/76); >=10 kb 83.3% -> 76.7% |
+| PBMC 10k within-distance AUROC | 0.5358 | **0.5987** | — | +6.28 pp within-distance eQTL ranking |
+| PBMC 10k CRISPRi p_link AUPRC | 0.1194 | **0.1913** | 0.3908 / 0.2123 | 1.60x vs emb (`z` AUROC 0.561 -> 0.625) |
+| PBMC 3k raw 2.31M-bin linking peak RAM (GB) | 3.45 | **2.84** | — | -631 MB lower RAM (507.1 vs 47.4 s: scores all 2.31M trans bins) |
+| Linking null p_link >= 0.5 FPs (12 shuf + 10 CN clones) | 62 | **0** | — | 0 BH and 0 `p_link>=0.5` across 12 shuf, 10 CN clones, 5x, bin, rot |
+| Paired-DA het-GC null (10 seeds, 100v10 / 10v100) | 11 / 372 | **0 / 0** | — | Mild-GC 99->5/160; 3.6k bin 19->0/20; real bin+tilt 523->0; doublet 36->0 |
+
 ## What's new in v0.7.1
 
 - **Zero-math-change streaming `transform()` builder (-43.1% PBMC 10k and -32.4% PBMC 3k peak RAM):** Streams `_fit_compact_opk_transform()` in-place in 2,048-cell / 262k-feature blocks, cutting peak `VmHWM` on PBMC 10k raw (21.90 -> 12.45 GB, -9.45 GB), PBMC 3k raw (4.40 -> 2.98 GB, -1.43 GB), and Buenrostro (2.09 -> 1.46 GB, -624 MB) with bit-exact embeddings across all 14 datasets.
@@ -32,14 +57,15 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 | Mouse atlas 45k purity / RAM | 0.8365 / 32.37 GB | **0.8365 / 32.37 GB** | Bit-exact (388 vs. 358 s, ~6.7% avg slower) |
 | BMMC unseen Site 4 `transform()` Q->R purity | 0.7885 | **0.7885** | Max abs diff 1.2e-10 |
 
-## Known issues (0.7.1)
+## Known issues (0.8.0)
 
 - **Native C++20 requirement and size ceiling:** `fit_embedding()` requires the bundled C++20 extension (prebuilt Linux/macOS wheels or C++20 compiler from source; no pure-Python fallback for `fit_embedding()` and no Windows wheel). Inputs are capped at 2^31 - 1 (2.147B) nonzeros, and `CompactChromatinStore` loads to CSR in RAM during `fit_embedding()`.
 - **Weakly bridged unrelated groups:** On the simple 2-group test, 0, 1, and 2 stray reads give 1.0000 purity, but adding 500 unrelated contiguous-region cells bridged by >=2 stray reads into Chen 1k drops Chen 1k purity (0.985 -> 0.412 on 120 bins; ~0.692 on wider bins vs. ~0.909 in v0.6.1).
 - **Near-duplicates and thinning asymmetry:** Exact copies are removed cleanly (0/56), while 1-count edited 10% near-duplicates leak about 80.2 false dimensions (vs. 0.6 in v0.6.1). On Buenrostro 3x / 10x thinning, pooled mixing (0.5021 / 0.5318) and linear AUROC (0.5028 / 0.5140) improve, while directed mixing is asymmetric (0.425/0.570 at 3x; 0.294/0.642 at 10x; block-norm 0.537 / 0.590).
-- **Accuracy, memory, seed, and linking tradeoffs vs. v0.6.1:** Mouse purity is 0.8365 vs. 0.8519 (RAM 32.37 vs. 31.20 GB), Fly ARI is 0.132 vs. 0.144, Arabidopsis 5-seed flip is 0.0092 vs. 0.0023, and `link_genes(..., embedding=emb)` calls 7 vs. 18 PBMC 3k links (0 FPs).
+- **Accuracy, memory, seed, and linking tradeoffs:** Mouse purity 0.8365 vs. 0.8519 (32.37 vs. 31.20 GB), Fly ARI 0.132 vs. 0.144, Arabidopsis 5-seed flip 0.0092 vs. 0.0023; default `link_genes()` trades PBMC 3k planted recall (325 vs 398 BH; 263 vs 398 `p_link>=0.5` for `to_nomos_prior()`, 351 `embedding=False`) for 1.40x/1.26x (2.2x vs emb) AUPRC.
 - **Synthetic batch and stress trades:** On v0.6.1 fixtures, ordinary batch mixing is 0.353 vs. 0.463 (opposite-GC rises 0.0004 -> 0.207) and pure-GC imbalanced types give rank 0 (vs. 0.993); unscaled NB2 repeats give 4/5 FPs, and 11/32 extreme 1 Mb contig rare cases keep 4 axes.
-- **CPU execution, replay, and constants:** `fit_embedding()` runs on CPU (`device="auto"|"cuda"`), `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 12 audited non-flat constants stay tracked.
+- **Raw-count paired DA can reverse broad contrasts (also in v0.7.1):** On BMMC monocytes vs. rest, raw counts call all 10 markers down (605 calls); 0/1 counts give 9 up, 0 down without GC (8,153 calls; with GC, 5 up and 3 down). Binary/capped paired DA with GC takes 2.6x–3.4x longer at flat peak RAM (-3 MB on 2.31M bins).
+- **CPU execution, replay, and constants:** `fit_embedding()` runs on CPU (`device="auto"|"cuda"`), `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 21 audited non-flat constants stay tracked (3 retired in v0.8.0; 11 swept/documented in linking).
 
 ## What's new in v0.7.0
 
@@ -311,7 +337,7 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 - **Tile-matrix and AnnData column order:** `from_tile_matrix()` and `from_anndata()` drop low-count tiles (`min_leaf_count`) and sort columns into genomic `(chrom, start)` order; pass `X_new` in the exact leaf order of `dataset.X_leaf`.
 - **Standalone `p_bind` on sparse scATAC:** On 12× enhancer domes, steric filtering separates bound from unbound motifs (AUROC >= 0.95) with 0.0% naked-DNA false footprints. On sparse PBMC 10k chr19–22, `p_bind` AUROC is 0.5383 (`acc+PWM+p_bind` 0.6354 vs. `acc+PWM` 0.6473); true per-base footprinting needs deeper pseudobulk (~100M+ fragments).
 - **Motif comparator and GC skew:** the comparator is a Python chromVAR-style implementation, not the R package. Under extreme 16× GC skew, residual motif-group shifts fall from >1.1 (v0.1.0) to ~0.3 z; on a two-group ×3 promoter-class contrast, z std is 1.43 (3.3–4.5 in v0.1.0).
-- **Enhancer–gene links on multi-lineage atlases:** whole PBMC 3k (12,561 expressed genes) gives 27 links in 18 genes at q ≤ 0.05, with 0.0433 realized FDR (1.000 recall) over 30 planted seeds and 0.0518 over 20 6-lineage seeds. Passing `embedding=...` keeps only within-state links (8 links in 5 genes) and discards lineage-only enhancers.
+- **Enhancer–gene links on multi-lineage atlases:** Since v0.8.0, `Intaglio.link_genes()` defaults to `embedding=self.embedding_model` when fitted, combining cell-state manifold correlation and within-state conditional Poisson deviance equally (50/50); pass `embedding=False` for raw unconditioned linking (PBMC 3k planted within-state recall 396/400 vs. 325/400 with embedding).
 - **1M-cell benchmark:** 199.1 s and 2.40 GB VRAM were measured on a synthetic replicated 8-type matrix (566.25M nonzeros, `compute_knn=False`); in v0.7.0 `fit_embedding()` is capped at 2^31 - 1 (2.147B) nonzeros and loads `CompactChromatinStore` into CSR RAM.
 
 </details>
@@ -333,12 +359,12 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
 | Differential footprinting variance | Paired-end factor 2.0; `d0 = 10`; `df = max(2, 0.5*(TA+TB) - 2)` | Two-cuts-per-fragment bound, dispersion floor and fragment-df Student-t |
 | Footprinting centering and `p_bind` | Closed-chromatin `rho_m` (`T_m >= 1`, >=30 controls, median-T weights, 50 pseudo-count), tested `T_m >= 5`, per-motif BY `fp_qvalue`, Sellke–Bayarri–Berger `B(q)` | Strictly per-motif calibration; zero cross-motif pooling |
 | Nucleosome periodicity | > 1.15x both valleys; z >= 5.0; peak > 0.05 * NFR mode | Two-sided Poisson prominence test |
-| Linking null, GLR and lfdr | `n_trans_per_gene = 5000`; 12 distance bins; −2·SE excess shrink; `eps = 0.01`; 256-point KDE (`bw >= 0.25`, >=100 cand / >=200 tested); `min_p_link = 0.50` | Median-depth `log1p` signed Poisson GLR with per-gene dispersion and LOCO-IHW |
+| Linking null, GLR and lfdr | Deterministic all-trans + same-chr distal (>1 Mb, beat-max p_dist=0); 50/50 state/within split; m_g-weighted pool; 12 dist x 4 open bins; 1% excess, -2*SE shrink, 0.95 cap; Grenander `p_link` | Zero random sampling, zero KDE bandwidth, copy-number clone safe |
 | Genome-GC PWM thresholds | 0.01-bit DP ceiling; `p = 1e-4` (`footprint_tfs`); `motif_pvalue = 5e-4` (`build_leaf_motif_matrices`) | `5e-4` was chosen empirically on PBMC 10k (`1e-4`: 0.866, `2.5e-4`: 0.874, `5e-4`: 0.880) |
 | Gene-activity decay | 2000 bp upstream; 500 bp downstream; 5000 bp decay | Promoter plus distance-weighted gene body |
 | Fragment-length physics & multi-sample leaf | 11-tap smooth; NFR 20–120 bp (clip 80–155), nuc 145–240 bp (clip 150–220); nuc gate >1.15x, z>=5, >0.05*NFR; leaf 128–512 (fixed 256 multi-sample) | Data-derived fragment geometry and default tile width |
 | Footprinting window, open leaves & affinity | Half-window `0.65*nfr_upper` (clip 40–100 bp); open leaves >=3 cuts & >3 sigma; motif affinity `+0.25` offset, cap `3.0` | Site geometry, open/closed partition, and motif affinity |
-| Linking cis window & prefilters | `max_cis_bp = 1,000,000` (1 Mb); active leaves >= max(5, median); candidate prefilter `z > 1.0` (FDR divides by all tested pairs) | Cis search radius and candidate filtering |
+| Linking cis window & prefilters | `max_cis_bp = 1,000,000` (1 Mb); active leaves `2 <= nnz <= N - 2`; candidate prefilter `z > 1.0` (FDR divides by all tested pairs) | Cis search radius and zero-median-cliff filtering |
 
 </details>
 
@@ -349,7 +375,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.7.1},
+  version = {0.8.0},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

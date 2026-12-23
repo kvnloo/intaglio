@@ -53,6 +53,7 @@ class Intaglio:
     ) -> ChromatinDataset:
         """Stream raw fragments.tsv.gz into a ChromatinDataset (accepts chrom_sizes dict or file path)."""
         cs = load_chrom_sizes(chrom_sizes) if isinstance(chrom_sizes, (str, Path)) else chrom_sizes
+        self.embedding_model = None
         self.dataset = ingest_fragments(
             frag_path=frag_path,
             barcodes=barcodes,
@@ -78,6 +79,7 @@ class Intaglio:
     ) -> ChromatinDataset:
         """Ingest multiple samples [(sample_id, frag_path, barcodes), ...] in parallel with barcode prefixing."""
         cs = load_chrom_sizes(chrom_sizes) if isinstance(chrom_sizes, (str, Path)) else chrom_sizes
+        self.embedding_model = None
         self.dataset = ingest_samples(
             samples=samples,
             chrom_sizes=cs,
@@ -99,6 +101,7 @@ class Intaglio:
         store_dir: Optional[str | Path] = None,
     ) -> ChromatinDataset:
         """Import a SnapATAC2 / Muon / Scanpy AnnData (or .h5ad path) directly."""
+        self.embedding_model = None
         self.dataset = from_anndata(
             adata_or_path=adata_or_path,
             batch_key=batch_key,
@@ -120,6 +123,7 @@ class Intaglio:
     ) -> ChromatinDataset:
         """Import a single-cell (CB tag) or deep bulk (barcode_tag=None) paired-end ATAC BAM."""
         cs = load_chrom_sizes(chrom_sizes) if isinstance(chrom_sizes, (str, Path)) else chrom_sizes
+        self.embedding_model = None
         self.dataset = from_bam(
             bam_path=bam_path,
             chrom_sizes=cs,
@@ -198,6 +202,7 @@ class Intaglio:
         n_neighbors: int = 15,
     ) -> IntaglioEmbedding:
         """Fit INTAGLIO directly on any sparse cell x tile/region matrix."""
+        self.embedding_model = None
         self.dataset = from_tile_matrix(
             X=X,
             chroms_per_feature=chroms,
@@ -344,7 +349,15 @@ class Intaglio:
         embedding: Optional[object] = None,
         alpha: float = 0.05,
     ) -> pd.DataFrame:
-        """Unsmoothed cross-modal cis-regulatory enhancer-to-gene linking (pass embedding=self.embedding_model for within-state FWL conditioning)."""
+        """Deterministic cross-modal cis-regulatory enhancer-to-gene linking.
+
+        When ``embedding=None`` (default) and ``self.embedding_model`` has been
+        fitted, conditions on ``self.embedding_model`` using an equal-variance
+        50/50 combination of cell-state manifold correlation and within-state
+        conditional Poisson deviance calibrated against both all-trans and
+        same-chromosome distal (>1 Mb) nulls. Pass ``embedding=False`` to run
+        standalone linking without the fitted embedding.
+        """
         if self.dataset is None:
             raise RuntimeError("Load or ingest a dataset first.")
         return link_enhancers_to_genes(
@@ -354,7 +367,7 @@ class Intaglio:
             rna_gene_names=rna_gene_names,
             rna_barcodes=rna_barcodes,
             elements_df=elements_df,
-            embedding=embedding,
+            embedding=(self.embedding_model if embedding is None else (None if embedding is False else embedding)),
             alpha=alpha,
             seed=self.seed,
         )

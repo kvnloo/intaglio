@@ -1418,22 +1418,29 @@ void intaglio_footprint_sites_chrom(
             beta2 = c02 * R0 + c12 * R1 + c22 * R2;
         }
 
-        // Precompute b(d) and K_perp(d) across window [wL, wR] (win_len <= 201)
-        constexpr int32_t MAX_WIN = 256;
-        double kp_arr[MAX_WIN];
-        double b_arr[MAX_WIN];
-        double pair_var_cache[MAX_WIN];
-        const bool use_stack = (win_len <= MAX_WIN);
+        // Precompute b(d) and K_perp(d) across window [wL, wR] (stack fast path <= 256, heap fallback > 256)
+        constexpr int32_t STACK_WIN = 256;
+        double kp_stack[STACK_WIN];
+        double b_stack[STACK_WIN];
+        double pv_stack[STACK_WIN];
+        std::vector<double> win_heap;
+        double* kp_arr = kp_stack;
+        double* b_arr = b_stack;
+        double* pair_var_cache = pv_stack;
+        if (win_len > STACK_WIN) {
+            win_heap.resize(static_cast<size_t>(win_len) * 3u);
+            kp_arr = win_heap.data();
+            b_arr = kp_arr + win_len;
+            pair_var_cache = b_arr + win_len;
+        }
         double var_per_cut = 0.0;
         for (int32_t d = 0; d < win_len; ++d) {
             double b = std::max(1e-12, static_cast<double>(bm[d]));
             double u = static_cast<double>(d - R_nfr) * inv_R;
             double kp = static_cast<double>(km[d]) - (beta0 + beta1 * u + beta2 * u * u);
-            if (use_stack) {
-                kp_arr[d] = kp;
-                b_arr[d] = b;
-                pair_var_cache[d] = -1.0;
-            }
+            kp_arr[d] = kp;
+            b_arr[d] = b;
+            pair_var_cache[d] = -1.0;
             var_per_cut += (b / M0) * kp * kp;
         }
 
@@ -1441,12 +1448,7 @@ void intaglio_footprint_sites_chrom(
         double U = 0.0;
         for (const int32_t* it = it0; it < it1; ++it) {
             int32_t d = *it - wL;
-            if (use_stack) {
-                U -= kp_arr[d];
-            } else {
-                double u = static_cast<double>(d - R_nfr) * inv_R;
-                U -= static_cast<double>(km[d]) - (beta0 + beta1 * u + beta2 * u * u);
-            }
+            U -= kp_arr[d];
         }
         out_U_fp[m] = U;
 
@@ -1471,7 +1473,7 @@ void intaglio_footprint_sites_chrom(
                     ++n_sp;
                 }
             }
-            if (use_stack && fl >= wL && fr <= wR && ell >= 0 && ell < win_len) {
+            if (fl >= wL && fr <= wR && ell >= 0 && ell < win_len) {
                 ++n_both;
                 double pv = pair_var_cache[ell];
                 if (pv < 0.0) {
@@ -2087,6 +2089,647 @@ int32_t intaglio_bgzf_bin_events(void*, int32_t, int32_t, int64_t*, char* err_51
 void intaglio_bgzf_copy_events(void*, int64_t*, int32_t*, int32_t*, int32_t*, int64_t*, int64_t*) {}
 void intaglio_bgzf_free_events(void*) {}
 #endif
+
+
+
+// ---------------------------------------------------------------------------
+// 9. Exact float64 tiled cross-modal enhancer-gene cis/distal/all-trans kernel
+//    - Accumulates strictly in IEEE-754 double (<= 1e-12 parity vs Python float64)
+//    - Uses int64_t CSR indptr (safe above 2^31 - 1 nonzeros)
+//    - Bounded O(G_b * E_BLK) RAM even on multi-million raw fragment-bin matrices
+//    - Computes both trans-chromosomal AND same-chromosome distal (|d| > max_cis) nulls
+//    - Weights pooled tail histograms strictly by each gene's cis count m_g
+// ---------------------------------------------------------------------------
+static inline void _link_pack_ym_double(
+    int32_t n_cells,
+    int32_t n_genes,
+    const double* Y,
+    const double* Mu,
+    int32_t g0,
+    int32_t gb,
+    double* ym_base
+) {
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int32_t c = 0; c < n_cells; ++c) {
+        const double* ys = Y + static_cast<size_t>(c) * static_cast<size_t>(n_genes) + static_cast<size_t>(g0);
+        const double* ms = Mu + static_cast<size_t>(c) * static_cast<size_t>(n_genes) + static_cast<size_t>(g0);
+        double* dst = ym_base + static_cast<size_t>(c) * 64u;
+        for (int32_t g = 0; g < gb; ++g) {
+            dst[g] = ys[g];
+            dst[32 + g] = ms[g];
+        }
+        for (int32_t g = gb; g < 32; ++g) {
+            dst[g] = 0.0;
+            dst[32 + g] = 0.0;
+        }
+    }
+}
+
+static void _link_eval_tile_double(
+    const int64_t* indptr,
+    const int32_t* indices,
+    const int32_t* rsel,
+    int32_t n_sel,
+    int32_t n_cells,
+    int32_t n_genes,
+    const double* Y,
+    const double* Mu,
+    const double* phi_inv,
+    const double* UG_norm,
+    const double* UB_norm,
+    int32_t K_man,
+    double* ym_base,
+    double* zw_T,     // [n_genes * n_sel] double
+    double* cs_T      // [n_genes * n_sel] double (only used when K_man > 0)
+) {
+    for (int32_t g0 = 0; g0 < n_genes; g0 += 32) {
+        const int32_t gb = (g0 + 32 <= n_genes) ? 32 : (n_genes - g0);
+        _link_pack_ym_double(n_cells, n_genes, Y, Mu, g0, gb, ym_base);
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 128)
+#endif
+        for (int32_t r = 0; r < n_sel; ++r) {
+            const int32_t eid = rsel[r];
+            const int64_t p0 = indptr[eid];
+            const int64_t p1 = indptr[eid + 1];
+            alignas(64) double acc[64] = {0.0};
+            for (int64_t p = p0; p < p1; ++p) {
+                const double* src = ym_base + static_cast<size_t>(indices[p]) * 64u;
+                for (int32_t k = 0; k < 64; ++k) {
+                    acc[k] += src[k];
+                }
+            }
+            for (int32_t g = 0; g < gb; ++g) {
+                const double kc = (acc[g] > 0.0) ? acc[g] : 0.0;
+                const double ec = (acc[32 + g] > 1e-12) ? acc[32 + g] : 1e-12;
+                const double term = (kc > 0.0)
+                    ? (kc * std::log(((kc > 1e-12) ? kc : 1e-12) / ec) - (kc - ec))
+                    : ec;
+                const double z_mag = (term > 0.0) ? std::sqrt(2.0 * term) : 0.0;
+                const double z_val = ((kc >= ec) ? z_mag : -z_mag) * phi_inv[g0 + g];
+                zw_T[static_cast<size_t>(g0 + g) * static_cast<size_t>(n_sel) + static_cast<size_t>(r)] = z_val;
+            }
+            if (K_man > 0 && cs_T != nullptr) {
+                const double* ub_r = UB_norm + static_cast<size_t>(eid) * static_cast<size_t>(K_man);
+                for (int32_t g = 0; g < gb; ++g) {
+                    const double* ug_g = UG_norm + static_cast<size_t>(g0 + g) * static_cast<size_t>(K_man);
+                    double dot = 0.0;
+                    for (int32_t k = 0; k < K_man; ++k) {
+                        dot += ug_g[k] * ub_r[k];
+                    }
+                    cs_T[static_cast<size_t>(g0 + g) * static_cast<size_t>(n_sel) + static_cast<size_t>(r)] = dot;
+                }
+            }
+        }
+    }
+}
+
+static inline void _link_hist_add(std::vector<int64_t>& hist, double v, int64_t weight) {
+    if (weight <= 0 || !std::isfinite(v) || v < 2.0) return;
+    const double scaled = (v - 2.0) * 2000.0;
+    const size_t b = (scaled >= 65535.0) ? 65535u : ((scaled <= 0.0) ? 0u : static_cast<size_t>(scaled));
+    hist[b] += weight;
+}
+
+void intaglio_link_chr_alltrans(
+    const int64_t* indptr,
+    const int32_t* indices,
+    const int32_t* chr_el,
+    int32_t n_chr_el,
+    const int32_t* tr_all,
+    int32_t n_tr,
+    int32_t n_cells,
+    int32_t n_genes,
+    const double* Y,
+    const double* Mu,
+    const double* phi_inv,
+    const double* UG_norm,
+    const double* UB_norm,
+    int32_t K_man,
+    const double* wst,
+    const double* wwit,
+    double z_cand_cut,
+    const int32_t* gene_cis_lo,
+    const int32_t* gene_cis_hi,
+    const int32_t* gene_cis_ptr,
+    const int32_t* gene_cis_loc,
+    double* out_z_cis,
+    double* out_z_cis_trans,
+    double* out_z_cis_dist,
+    double* out_nge_tr,
+    double* out_nge_dist,
+    int32_t* out_n_dist,
+    double* out_m1_tr,
+    double* out_m1_dist,
+    int64_t* pool_tail_hist
+) {
+    if (n_genes <= 0 || n_tr <= 0 || n_chr_el <= 0) return;
+    const bool has_state = (K_man > 0 && UG_norm != nullptr && UB_norm != nullptr);
+    constexpr int32_t MIN_DIST_NULL = 20;
+    constexpr int32_t ONE_PASS_MAX_EL = 262144;
+    constexpr int32_t STREAM_TILE = 16384;
+
+    std::vector<double> ym_strip(static_cast<size_t>(n_cells) * 64u);
+
+    // 1. Evaluate all-trans moments (mw_tr, inv_sdw_tr, ms_tr, inv_sds_tr) in exact double!
+    //    For n_tr <= 262,144 (all peak matrices), keep single-pass gene-tile buffer (<= 64 MB for G_b <= 32).
+    //    For giant raw fragment-bin matrices (n_tr > 262,144), stream in 16,384-element tiles (<= 8 MB buffer!).
+    const bool tr_one_pass = (n_tr <= ONE_PASS_MAX_EL);
+    std::vector<double> zw_tr_buf;
+    std::vector<double> cs_tr_buf;
+    std::vector<double> mw_tr(static_cast<size_t>(n_genes), 0.0);
+    std::vector<double> inv_sdw_tr(static_cast<size_t>(n_genes), 1.0);
+    std::vector<double> ms_tr(static_cast<size_t>(n_genes), 0.0);
+    std::vector<double> inv_sds_tr(static_cast<size_t>(n_genes), 1.0);
+
+    if (tr_one_pass) {
+        zw_tr_buf.resize(static_cast<size_t>(n_genes) * static_cast<size_t>(n_tr));
+        if (has_state) cs_tr_buf.resize(static_cast<size_t>(n_genes) * static_cast<size_t>(n_tr));
+        _link_eval_tile_double(
+            indptr, indices, tr_all, n_tr, n_cells, n_genes, Y, Mu, phi_inv,
+            UG_norm, UB_norm, has_state ? K_man : 0, ym_strip.data(),
+            zw_tr_buf.data(), has_state ? cs_tr_buf.data() : nullptr
+        );
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int32_t j = 0; j < n_genes; ++j) {
+            const double* zw_j = zw_tr_buf.data() + static_cast<size_t>(j) * static_cast<size_t>(n_tr);
+            double sw1 = 0.0, sw2 = 0.0;
+            for (int32_t r = 0; r < n_tr; ++r) {
+                const double v = zw_j[r];
+                sw1 += v;
+                sw2 += v * v;
+            }
+            const double m = sw1 / static_cast<double>(n_tr);
+            const double vw = sw2 / static_cast<double>(n_tr) - m * m;
+            mw_tr[static_cast<size_t>(j)] = m;
+            inv_sdw_tr[static_cast<size_t>(j)] = 1.0 / ((vw > 1.0) ? std::sqrt(vw) : 1.0);
+            if (has_state) {
+                const double* cs_j = cs_tr_buf.data() + static_cast<size_t>(j) * static_cast<size_t>(n_tr);
+                double ss1 = 0.0, ss2 = 0.0;
+                for (int32_t r = 0; r < n_tr; ++r) {
+                    const double v = cs_j[r];
+                    ss1 += v;
+                    ss2 += v * v;
+                }
+                const double ms = ss1 / static_cast<double>(n_tr);
+                const double vs = ss2 / static_cast<double>(n_tr) - ms * ms;
+                ms_tr[static_cast<size_t>(j)] = ms;
+                inv_sds_tr[static_cast<size_t>(j)] = 1.0 / ((vs > 1e-24) ? std::sqrt(vs) : 1e-12);
+            }
+        }
+    } else {
+        std::vector<double> sw1_acc(static_cast<size_t>(n_genes), 0.0);
+        std::vector<double> sw2_acc(static_cast<size_t>(n_genes), 0.0);
+        std::vector<double> ss1_acc(static_cast<size_t>(n_genes), 0.0);
+        std::vector<double> ss2_acc(static_cast<size_t>(n_genes), 0.0);
+        std::vector<double> zw_tile(static_cast<size_t>(n_genes) * static_cast<size_t>(STREAM_TILE));
+        std::vector<double> cs_tile;
+        if (has_state) cs_tile.resize(static_cast<size_t>(n_genes) * static_cast<size_t>(STREAM_TILE));
+        for (int32_t t0 = 0; t0 < n_tr; t0 += STREAM_TILE) {
+            const int32_t nt = std::min(STREAM_TILE, n_tr - t0);
+            _link_eval_tile_double(
+                indptr, indices, tr_all + t0, nt, n_cells, n_genes, Y, Mu, phi_inv,
+                UG_norm, UB_norm, has_state ? K_man : 0, ym_strip.data(),
+                zw_tile.data(), has_state ? cs_tile.data() : nullptr
+            );
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (int32_t j = 0; j < n_genes; ++j) {
+                const double* zw_j = zw_tile.data() + static_cast<size_t>(j) * static_cast<size_t>(nt);
+                double s1 = 0.0, s2 = 0.0;
+                for (int32_t r = 0; r < nt; ++r) {
+                    const double v = zw_j[r];
+                    s1 += v;
+                    s2 += v * v;
+                }
+                sw1_acc[static_cast<size_t>(j)] += s1;
+                sw2_acc[static_cast<size_t>(j)] += s2;
+                if (has_state) {
+                    const double* cs_j = cs_tile.data() + static_cast<size_t>(j) * static_cast<size_t>(nt);
+                    double c1 = 0.0, c2 = 0.0;
+                    for (int32_t r = 0; r < nt; ++r) {
+                        const double v = cs_j[r];
+                        c1 += v;
+                        c2 += v * v;
+                    }
+                    ss1_acc[static_cast<size_t>(j)] += c1;
+                    ss2_acc[static_cast<size_t>(j)] += c2;
+                }
+            }
+        }
+        for (int32_t j = 0; j < n_genes; ++j) {
+            const double m = sw1_acc[static_cast<size_t>(j)] / static_cast<double>(n_tr);
+            const double vw = sw2_acc[static_cast<size_t>(j)] / static_cast<double>(n_tr) - m * m;
+            mw_tr[static_cast<size_t>(j)] = m;
+            inv_sdw_tr[static_cast<size_t>(j)] = 1.0 / ((vw > 1.0) ? std::sqrt(vw) : 1.0);
+            if (has_state) {
+                const double ms = ss1_acc[static_cast<size_t>(j)] / static_cast<double>(n_tr);
+                const double vs = ss2_acc[static_cast<size_t>(j)] / static_cast<size_t>(n_tr) - ms * ms;
+                ms_tr[static_cast<size_t>(j)] = ms;
+                inv_sds_tr[static_cast<size_t>(j)] = 1.0 / ((vs > 1e-24) ? std::sqrt(vs) : 1e-12);
+            }
+        }
+    }
+
+    // 2. Evaluate all elements on chromosome g_cid (cis + same-chromosome distal null!) in exact double!
+    const bool chr_one_pass = (n_chr_el <= ONE_PASS_MAX_EL);
+    std::vector<double> zw_chr_buf;
+    std::vector<double> cs_chr_buf;
+    std::vector<double> mw_d(static_cast<size_t>(n_genes), 0.0);
+    std::vector<double> inv_sdw_d(static_cast<size_t>(n_genes), 1.0);
+    std::vector<double> ms_d(static_cast<size_t>(n_genes), 0.0);
+    std::vector<double> inv_sds_d(static_cast<size_t>(n_genes), 1.0);
+    for (int32_t j = 0; j < n_genes; ++j) {
+        const int32_t lo = gene_cis_lo[j];
+        const int32_t hi = gene_cis_hi[j];
+        out_n_dist[j] = lo + (n_chr_el - hi);
+        out_m1_tr[j] = -1e300;
+        out_m1_dist[j] = -1e300;
+    }
+
+    // Store raw cis values (zw_cis_raw, cs_cis_raw) directly per gene-cis pair so streaming chr_el works with O(n_cis_tot) RAM!
+    const int32_t n_cis_tot = gene_cis_ptr[n_genes];
+    std::vector<double> zw_cis_raw(static_cast<size_t>(n_cis_tot), 0.0);
+    std::vector<double> cs_cis_raw(has_state ? static_cast<size_t>(n_cis_tot) : 0u, 0.0);
+
+    if (chr_one_pass) {
+        zw_chr_buf.resize(static_cast<size_t>(n_genes) * static_cast<size_t>(n_chr_el));
+        if (has_state) cs_chr_buf.resize(static_cast<size_t>(n_genes) * static_cast<size_t>(n_chr_el));
+        _link_eval_tile_double(
+            indptr, indices, chr_el, n_chr_el, n_cells, n_genes, Y, Mu, phi_inv,
+            UG_norm, UB_norm, has_state ? K_man : 0, ym_strip.data(),
+            zw_chr_buf.data(), has_state ? cs_chr_buf.data() : nullptr
+        );
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int32_t j = 0; j < n_genes; ++j) {
+            const double* zw_j = zw_chr_buf.data() + static_cast<size_t>(j) * static_cast<size_t>(n_chr_el);
+            const double* cs_j = has_state ? (cs_chr_buf.data() + static_cast<size_t>(j) * static_cast<size_t>(n_chr_el)) : nullptr;
+            const int32_t c0 = gene_cis_ptr[j], c1 = gene_cis_ptr[j + 1];
+            for (int32_t k = c0; k < c1; ++k) {
+                const int32_t loc = gene_cis_loc[k];
+                zw_cis_raw[static_cast<size_t>(k)] = zw_j[loc];
+                if (has_state) cs_cis_raw[static_cast<size_t>(k)] = cs_j[loc];
+            }
+            const int32_t nd = out_n_dist[j];
+            if (nd >= MIN_DIST_NULL) {
+                const int32_t lo = gene_cis_lo[j], hi = gene_cis_hi[j];
+                double sw1 = 0.0, sw2 = 0.0, ss1 = 0.0, ss2 = 0.0;
+                for (int32_t r = 0; r < lo; ++r) {
+                    const double v = zw_j[r]; sw1 += v; sw2 += v * v;
+                    if (has_state) { const double s = cs_j[r]; ss1 += s; ss2 += s * s; }
+                }
+                for (int32_t r = hi; r < n_chr_el; ++r) {
+                    const double v = zw_j[r]; sw1 += v; sw2 += v * v;
+                    if (has_state) { const double s = cs_j[r]; ss1 += s; ss2 += s * s; }
+                }
+                const double m = sw1 / static_cast<double>(nd);
+                const double vw = sw2 / static_cast<double>(nd) - m * m;
+                mw_d[static_cast<size_t>(j)] = m;
+                inv_sdw_d[static_cast<size_t>(j)] = 1.0 / ((vw > 1.0) ? std::sqrt(vw) : 1.0);
+                if (has_state) {
+                    const double ms = ss1 / static_cast<double>(nd);
+                    const double vs = ss2 / static_cast<double>(nd) - ms * ms;
+                    ms_d[static_cast<size_t>(j)] = ms;
+                    inv_sds_d[static_cast<size_t>(j)] = 1.0 / ((vs > 1e-24) ? std::sqrt(vs) : 1e-12);
+                }
+            }
+        }
+    } else {
+        std::vector<double> sw1_d(static_cast<size_t>(n_genes), 0.0), sw2_d(static_cast<size_t>(n_genes), 0.0);
+        std::vector<double> ss1_d(static_cast<size_t>(n_genes), 0.0), ss2_d(static_cast<size_t>(n_genes), 0.0);
+        std::vector<double> zw_tile(static_cast<size_t>(n_genes) * static_cast<size_t>(STREAM_TILE));
+        std::vector<double> cs_tile;
+        if (has_state) cs_tile.resize(static_cast<size_t>(n_genes) * static_cast<size_t>(STREAM_TILE));
+        for (int32_t t0 = 0; t0 < n_chr_el; t0 += STREAM_TILE) {
+            const int32_t nt = std::min(STREAM_TILE, n_chr_el - t0);
+            const int32_t t1 = t0 + nt;
+            _link_eval_tile_double(
+                indptr, indices, chr_el + t0, nt, n_cells, n_genes, Y, Mu, phi_inv,
+                UG_norm, UB_norm, has_state ? K_man : 0, ym_strip.data(),
+                zw_tile.data(), has_state ? cs_tile.data() : nullptr
+            );
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (int32_t j = 0; j < n_genes; ++j) {
+                const double* zw_j = zw_tile.data() + static_cast<size_t>(j) * static_cast<size_t>(nt);
+                const double* cs_j = has_state ? (cs_tile.data() + static_cast<size_t>(j) * static_cast<size_t>(nt)) : nullptr;
+                const int32_t c0 = gene_cis_ptr[j], c1 = gene_cis_ptr[j + 1];
+                for (int32_t k = c0; k < c1; ++k) {
+                    const int32_t loc = gene_cis_loc[k];
+                    if (loc >= t0 && loc < t1) {
+                        zw_cis_raw[static_cast<size_t>(k)] = zw_j[loc - t0];
+                        if (has_state) cs_cis_raw[static_cast<size_t>(k)] = cs_j[loc - t0];
+                    }
+                }
+                if (out_n_dist[j] >= MIN_DIST_NULL) {
+                    const int32_t lo = gene_cis_lo[j], hi = gene_cis_hi[j];
+                    double s1 = 0.0, s2 = 0.0, c1_a = 0.0, c2_a = 0.0;
+                    const int32_t left_end = std::min(t1, lo);
+                    for (int32_t r = t0; r < left_end; ++r) {
+                        const double v = zw_j[r - t0]; s1 += v; s2 += v * v;
+                        if (has_state) { const double s = cs_j[r - t0]; c1_a += s; c2_a += s * s; }
+                    }
+                    const int32_t right_beg = std::max(t0, hi);
+                    for (int32_t r = right_beg; r < t1; ++r) {
+                        const double v = zw_j[r - t0]; s1 += v; s2 += v * v;
+                        if (has_state) { const double s = cs_j[r - t0]; c1_a += s; c2_a += s * s; }
+                    }
+                    sw1_d[static_cast<size_t>(j)] += s1; sw2_d[static_cast<size_t>(j)] += s2;
+                    if (has_state) { ss1_d[static_cast<size_t>(j)] += c1_a; ss2_d[static_cast<size_t>(j)] += c2_a; }
+                }
+            }
+        }
+        for (int32_t j = 0; j < n_genes; ++j) {
+            const int32_t nd = out_n_dist[j];
+            if (nd >= MIN_DIST_NULL) {
+                const double m = sw1_d[static_cast<size_t>(j)] / static_cast<double>(nd);
+                const double vw = sw2_d[static_cast<size_t>(j)] / static_cast<double>(nd) - m * m;
+                mw_d[static_cast<size_t>(j)] = m;
+                inv_sdw_d[static_cast<size_t>(j)] = 1.0 / ((vw > 1.0) ? std::sqrt(vw) : 1.0);
+                if (has_state) {
+                    const double ms = ss1_d[static_cast<size_t>(j)] / static_cast<double>(nd);
+                    const double vs = ss2_d[static_cast<size_t>(j)] / static_cast<double>(nd) - ms * ms;
+                    ms_d[static_cast<size_t>(j)] = ms;
+                    inv_sds_d[static_cast<size_t>(j)] = 1.0 / ((vs > 1e-24) ? std::sqrt(vs) : 1e-12);
+                }
+            }
+        }
+    }
+
+    // 3. Compute exact double cis scores (z_cis_trans, z_cis_dist, z_eff = min(z_trans, z_dist)) and initialize exceedance counts!
+    for (int32_t j = 0; j < n_genes; ++j) {
+        const int32_t c0 = gene_cis_ptr[j], c1 = gene_cis_ptr[j + 1];
+        const bool has_dist = (out_n_dist[j] >= MIN_DIST_NULL);
+        const double ws = wst[j], ww = wwit[j];
+        for (int32_t k = c0; k < c1; ++k) {
+            const double zw_t = (zw_cis_raw[static_cast<size_t>(k)] - mw_tr[static_cast<size_t>(j)]) * inv_sdw_tr[static_cast<size_t>(j)];
+            const double zt = has_state
+                ? (ws * ((cs_cis_raw[static_cast<size_t>(k)] - ms_tr[static_cast<size_t>(j)]) * inv_sds_tr[static_cast<size_t>(j)]) + ww * zw_t)
+                : zw_t;
+            double zd = zt;
+            if (has_dist) {
+                const double zw_dd = (zw_cis_raw[static_cast<size_t>(k)] - mw_d[static_cast<size_t>(j)]) * inv_sdw_d[static_cast<size_t>(j)];
+                zd = has_state
+                    ? (ws * ((cs_cis_raw[static_cast<size_t>(k)] - ms_d[static_cast<size_t>(j)]) * inv_sds_d[static_cast<size_t>(j)]) + ww * zw_dd)
+                    : zw_dd;
+            }
+            const double ze = has_dist ? std::min(zt, zd) : zt;
+            out_z_cis_trans[k] = zt;
+            out_z_cis_dist[k] = zd;
+            out_z_cis[k] = ze;
+            out_nge_tr[k] = (ze > z_cand_cut) ? 0.0 : -1.0;
+            out_nge_dist[k] = (has_dist && ze > z_cand_cut) ? 0.0 : -1.0;
+        }
+    }
+
+    // 4. Accumulate exact trans exceedance counts, out_m1_tr, and m_g-weighted pool_tail_hist!
+    if (tr_one_pass) {
+#ifdef _OPENMP
+        #pragma omp parallel
+#endif
+        {
+            std::vector<double> zt_hi;
+            zt_hi.reserve(4096);
+            std::vector<int64_t> local_hist(65536u, 0);
+#ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 2)
+#endif
+            for (int32_t j = 0; j < n_genes; ++j) {
+                const int32_t c0 = gene_cis_ptr[j], c1 = gene_cis_ptr[j + 1];
+                const int64_t m_g = static_cast<int64_t>(c1 - c0);
+                double z_min_pos = 1e300;
+                bool any_pos = false;
+                for (int32_t k = c0; k < c1; ++k) {
+                    if (out_z_cis[k] > z_cand_cut) {
+                        any_pos = true;
+                        if (out_z_cis[k] < z_min_pos) z_min_pos = out_z_cis[k];
+                    }
+                }
+                const double* zw_j = zw_tr_buf.data() + static_cast<size_t>(j) * static_cast<size_t>(n_tr);
+                const double* cs_j = has_state ? (cs_tr_buf.data() + static_cast<size_t>(j) * static_cast<size_t>(n_tr)) : nullptr;
+                const double m_w = mw_tr[static_cast<size_t>(j)], i_w = inv_sdw_tr[static_cast<size_t>(j)];
+                const double m_s = ms_tr[static_cast<size_t>(j)], i_s = inv_sds_tr[static_cast<size_t>(j)];
+                const double ws = wst[j], ww = wwit[j];
+                zt_hi.clear();
+                double m1 = -1e300;
+                for (int32_t r = 0; r < n_tr; ++r) {
+                    const double zw = (zw_j[r] - m_w) * i_w;
+                    const double v = has_state ? (ws * ((cs_j[r] - m_s) * i_s) + ww * zw) : zw;
+                    if (v > m1) m1 = v;
+                    if (any_pos && v >= z_min_pos) zt_hi.push_back(v);
+                    _link_hist_add(local_hist, v, m_g);
+                }
+                out_m1_tr[j] = m1;
+                if (any_pos) {
+                    std::sort(zt_hi.begin(), zt_hi.end());
+                    for (int32_t k = c0; k < c1; ++k) {
+                        if (out_z_cis[k] > z_cand_cut) {
+                            auto it = std::lower_bound(zt_hi.begin(), zt_hi.end(), out_z_cis[k]);
+                            out_nge_tr[k] = static_cast<double>(zt_hi.end() - it);
+                        }
+                    }
+                }
+            }
+#ifdef _OPENMP
+            #pragma omp critical
+#endif
+            {
+                for (size_t b = 0; b < 65536u; ++b) pool_tail_hist[b] += local_hist[b];
+            }
+        }
+        zw_tr_buf.clear(); zw_tr_buf.shrink_to_fit();
+        cs_tr_buf.clear(); cs_tr_buf.shrink_to_fit();
+    } else {
+        // Streaming Pass 2 over tr_all in 16,384-element tiles (bounded ~8 MB RAM!)
+        std::vector<double> zw_tile(static_cast<size_t>(n_genes) * static_cast<size_t>(STREAM_TILE));
+        std::vector<double> cs_tile;
+        if (has_state) cs_tile.resize(static_cast<size_t>(n_genes) * static_cast<size_t>(STREAM_TILE));
+        for (int32_t t0 = 0; t0 < n_tr; t0 += STREAM_TILE) {
+            const int32_t nt = std::min(STREAM_TILE, n_tr - t0);
+            _link_eval_tile_double(
+                indptr, indices, tr_all + t0, nt, n_cells, n_genes, Y, Mu, phi_inv,
+                UG_norm, UB_norm, has_state ? K_man : 0, ym_strip.data(),
+                zw_tile.data(), has_state ? cs_tile.data() : nullptr
+            );
+#ifdef _OPENMP
+            #pragma omp parallel
+#endif
+            {
+                std::vector<double> zt_hi;
+                zt_hi.reserve(1024);
+                std::vector<int64_t> local_hist(65536u, 0);
+#ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 2)
+#endif
+                for (int32_t j = 0; j < n_genes; ++j) {
+                    const int32_t c0 = gene_cis_ptr[j], c1 = gene_cis_ptr[j + 1];
+                    const int64_t m_g = static_cast<int64_t>(c1 - c0);
+                    double z_min_pos = 1e300;
+                    bool any_pos = false;
+                    for (int32_t k = c0; k < c1; ++k) {
+                        if (out_z_cis[k] > z_cand_cut) {
+                            any_pos = true;
+                            if (out_z_cis[k] < z_min_pos) z_min_pos = out_z_cis[k];
+                        }
+                    }
+                    const double* zw_j = zw_tile.data() + static_cast<size_t>(j) * static_cast<size_t>(nt);
+                    const double* cs_j = has_state ? (cs_tile.data() + static_cast<size_t>(j) * static_cast<size_t>(nt)) : nullptr;
+                    const double m_w = mw_tr[static_cast<size_t>(j)], i_w = inv_sdw_tr[static_cast<size_t>(j)];
+                    const double m_s = ms_tr[static_cast<size_t>(j)], i_s = inv_sds_tr[static_cast<size_t>(j)];
+                    const double ws = wst[j], ww = wwit[j];
+                    zt_hi.clear();
+                    double m1 = out_m1_tr[j];
+                    for (int32_t r = 0; r < nt; ++r) {
+                        const double zw = (zw_j[r] - m_w) * i_w;
+                        const double v = has_state ? (ws * ((cs_j[r] - m_s) * i_s) + ww * zw) : zw;
+                        if (v > m1) m1 = v;
+                        if (any_pos && v >= z_min_pos) zt_hi.push_back(v);
+                        _link_hist_add(local_hist, v, m_g);
+                    }
+                    out_m1_tr[j] = m1;
+                    if (any_pos && !zt_hi.empty()) {
+                        std::sort(zt_hi.begin(), zt_hi.end());
+                        for (int32_t k = c0; k < c1; ++k) {
+                            if (out_z_cis[k] > z_cand_cut) {
+                                auto it = std::lower_bound(zt_hi.begin(), zt_hi.end(), out_z_cis[k]);
+                                out_nge_tr[k] += static_cast<double>(zt_hi.end() - it);
+                            }
+                        }
+                    }
+                }
+#ifdef _OPENMP
+                #pragma omp critical
+#endif
+                {
+                    for (size_t b = 0; b < 65536u; ++b) pool_tail_hist[b] += local_hist[b];
+                }
+            }
+        }
+    }
+
+    // 5. Accumulate exact same-chromosome distal exceedance counts and out_m1_dist!
+    if (chr_one_pass) {
+#ifdef _OPENMP
+        #pragma omp parallel
+#endif
+        {
+            std::vector<double> zd_hi;
+            zd_hi.reserve(2048);
+#ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 2)
+#endif
+            for (int32_t j = 0; j < n_genes; ++j) {
+                if (out_n_dist[j] < MIN_DIST_NULL) continue;
+                const int32_t c0 = gene_cis_ptr[j], c1 = gene_cis_ptr[j + 1];
+                double z_min_pos = 1e300;
+                bool any_pos = false;
+                for (int32_t k = c0; k < c1; ++k) {
+                    if (out_z_cis[k] > z_cand_cut) {
+                        any_pos = true;
+                        if (out_z_cis_dist[k] < z_min_pos) z_min_pos = out_z_cis_dist[k];
+                    }
+                }
+                const double* zw_j = zw_chr_buf.data() + static_cast<size_t>(j) * static_cast<size_t>(n_chr_el);
+                const double* cs_j = has_state ? (cs_chr_buf.data() + static_cast<size_t>(j) * static_cast<size_t>(n_chr_el)) : nullptr;
+                const double m_w = mw_d[static_cast<size_t>(j)], i_w = inv_sdw_d[static_cast<size_t>(j)];
+                const double m_s = ms_d[static_cast<size_t>(j)], i_s = inv_sds_d[static_cast<size_t>(j)];
+                const double ws = wst[j], ww = wwit[j];
+                const int32_t lo = gene_cis_lo[j], hi = gene_cis_hi[j];
+                zd_hi.clear();
+                double m1 = -1e300;
+                auto proc_r = [&](int32_t r) {
+                    const double zw = (zw_j[r] - m_w) * i_w;
+                    const double v = has_state ? (ws * ((cs_j[r] - m_s) * i_s) + ww * zw) : zw;
+                    if (v > m1) m1 = v;
+                    if (any_pos && v >= z_min_pos) zd_hi.push_back(v);
+                };
+                for (int32_t r = 0; r < lo; ++r) proc_r(r);
+                for (int32_t r = hi; r < n_chr_el; ++r) proc_r(r);
+                out_m1_dist[j] = m1;
+                if (any_pos) {
+                    std::sort(zd_hi.begin(), zd_hi.end());
+                    for (int32_t k = c0; k < c1; ++k) {
+                        if (out_z_cis[k] > z_cand_cut) {
+                            auto it = std::lower_bound(zd_hi.begin(), zd_hi.end(), out_z_cis_dist[k]);
+                            out_nge_dist[k] = static_cast<double>(zd_hi.end() - it);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        std::vector<double> zw_tile(static_cast<size_t>(n_genes) * static_cast<size_t>(STREAM_TILE));
+        std::vector<double> cs_tile;
+        if (has_state) cs_tile.resize(static_cast<size_t>(n_genes) * static_cast<size_t>(STREAM_TILE));
+        for (int32_t t0 = 0; t0 < n_chr_el; t0 += STREAM_TILE) {
+            const int32_t nt = std::min(STREAM_TILE, n_chr_el - t0);
+            const int32_t t1 = t0 + nt;
+            _link_eval_tile_double(
+                indptr, indices, chr_el + t0, nt, n_cells, n_genes, Y, Mu, phi_inv,
+                UG_norm, UB_norm, has_state ? K_man : 0, ym_strip.data(),
+                zw_tile.data(), has_state ? cs_tile.data() : nullptr
+            );
+#ifdef _OPENMP
+            #pragma omp parallel
+#endif
+            {
+                std::vector<double> zd_hi;
+                zd_hi.reserve(1024);
+    #ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 2)
+#endif
+                for (int32_t j = 0; j < n_genes; ++j) {
+                    if (out_n_dist[j] < MIN_DIST_NULL) continue;
+                    const int32_t c0 = gene_cis_ptr[j], c1 = gene_cis_ptr[j + 1];
+                    double z_min_pos = 1e300;
+                    bool any_pos = false;
+                    for (int32_t k = c0; k < c1; ++k) {
+                        if (out_z_cis[k] > z_cand_cut) {
+                            any_pos = true;
+                            if (out_z_cis_dist[k] < z_min_pos) z_min_pos = out_z_cis_dist[k];
+                        }
+                    }
+                    const double* zw_j = zw_tile.data() + static_cast<size_t>(j) * static_cast<size_t>(nt);
+                    const double* cs_j = has_state ? (cs_tile.data() + static_cast<size_t>(j) * static_cast<size_t>(nt)) : nullptr;
+                    const double m_w = mw_d[static_cast<size_t>(j)], i_w = inv_sdw_d[static_cast<size_t>(j)];
+                    const double m_s = ms_d[static_cast<size_t>(j)], i_s = inv_sds_d[static_cast<size_t>(j)];
+                    const double ws = wst[j], ww = wwit[j];
+                    const int32_t lo = gene_cis_lo[j], hi = gene_cis_hi[j];
+                    zd_hi.clear();
+                    double m1 = out_m1_dist[j];
+                    auto proc_r = [&](int32_t r) {
+                        const double zw = (zw_j[r - t0] - m_w) * i_w;
+                        const double v = has_state ? (ws * ((cs_j[r - t0] - m_s) * i_s) + ww * zw) : zw;
+                        if (v > m1) m1 = v;
+                        if (any_pos && v >= z_min_pos) zd_hi.push_back(v);
+                        };
+                    const int32_t left_end = std::min(t1, lo);
+                    for (int32_t r = t0; r < left_end; ++r) proc_r(r);
+                    const int32_t right_beg = std::max(t0, hi);
+                    for (int32_t r = right_beg; r < t1; ++r) proc_r(r);
+                    out_m1_dist[j] = m1;
+                    if (any_pos && !zd_hi.empty()) {
+                        std::sort(zd_hi.begin(), zd_hi.end());
+                        for (int32_t k = c0; k < c1; ++k) {
+                            if (out_z_cis[k] > z_cand_cut) {
+                                auto it = std::lower_bound(zd_hi.begin(), zd_hi.end(), out_z_cis_dist[k]);
+                                out_nge_dist[k] += static_cast<double>(zd_hi.end() - it);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 } // extern "C"
 

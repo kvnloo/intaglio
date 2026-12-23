@@ -7,7 +7,7 @@ from typing import Optional, Tuple
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-from scipy.special import gammainc, gammaincc
+from scipy.special import expit, gammainc, gammaincc
 from scipy.stats import norm
 
 from ._native import get_native_lib
@@ -213,6 +213,131 @@ def _fit_conditional_gc_p0(
     return p0_leaf, np.exp(half_lr), np.exp(-half_lr)
 
 
+def _solve_1d_armijo_offset(
+    logit0_v: np.ndarray,
+    m_v: np.ndarray,
+    k_v: np.ndarray,
+    eps_reg: float = 1e-6,
+) -> float:
+    """Exact 1D Armijo-backtracking damped Newton for donor offset balancing sum(m * expit(logit0 + dl)) = sum(k)."""
+    tot_m = float(np.sum(m_v))
+    tot_k = float(np.sum(k_v))
+    if tot_m <= 0.0:
+        return 0.0
+    def _nll(dl: float) -> float:
+        et = logit0_v + dl
+        return float(np.sum(m_v * np.logaddexp(0.0, et))) - tot_k * dl + 0.5 * eps_reg * dl * dl
+    dl = 0.0
+    cur = _nll(dl)
+    for _ in range(50):
+        p = expit(logit0_v + dl)
+        g = tot_k - float(np.sum(m_v * p)) - eps_reg * dl
+        if abs(g) <= 1e-7 * (1.0 + tot_m):
+            break
+        h = float(np.sum(m_v * p * (1.0 - p))) + eps_reg
+        step = g / h
+        dir_d = -g * step
+        if dir_d >= 0.0:
+            break
+        a_ls = 1.0
+        acc = False
+        for _ls in range(30):
+            cand = dl + a_ls * step
+            c_nll = _nll(cand)
+            if c_nll <= cur + 1e-4 * a_ls * dir_d:
+                dl = cand
+                cur = c_nll
+                acc = True
+                break
+            a_ls *= 0.5
+        if not acc or abs(a_ls * step) <= 1e-8 * (1.0 + abs(dl)):
+            break
+    return float(dl)
+
+
+def _solve_censored_gc_block(
+    l_base_b: np.ndarray,
+    c_bin: np.ndarray,
+    eta_gc_b: np.ndarray,
+    wA_tot: np.ndarray,
+    wB_tot: np.ndarray,
+    target_b: np.ndarray,
+    cap_C: int,
+    w_dA_T: np.ndarray,
+    w_dB_T: np.ndarray,
+    need_jac: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Solve per-leaf censored rates on one bounded leaf block and project directly to (n_blk, n_donors).
+
+    Memory is O(n_blk * n_bins) (~4 MiB for n_blk=16,384, n_bins=32) instead of O(n_leaves * n_bins),
+    and inner Newton updates only unconverged rows so unsaturated bins finish in 1 step!
+    """
+    n_blk = l_base_b.size
+    half_e = 0.5 * eta_gc_b
+    hA = np.exp(np.minimum(half_e, 40.0))
+    hB = np.exp(np.minimum(-half_e, 40.0))
+    nA_s = float(np.sum(wA_tot)); nB_s = float(np.sum(wB_tot))
+    mix_h = np.maximum((nA_s * hA + nB_s * hB) / max(nA_s + nB_s, 1e-12), 1e-12)
+    l_t = np.maximum(l_base_b / mix_h, 1e-12)
+
+    def _eval_rows(lv, hAv, hBv):
+        muA = (lv * hAv)[:, None] * c_bin[None, :]
+        muB = (lv * hBv)[:, None] * c_bin[None, :]
+        if cap_C == 1:
+            eA = np.exp(-muA); gA = 1.0 - eA; dgA = eA
+            eB = np.exp(-muB); gB = 1.0 - eB; dgB = eB
+        else:
+            gA, dgA = _censored_poisson_g_dg(muA, cap_C)
+            gB, dgB = _censored_poisson_g_dg(muB, cap_C)
+        return muA, muB, gA, dgA, gB, dgB
+
+    muA, muB, gA, dgA, gB, dgB = _eval_rows(l_t, hA, hB)
+    f = (gA @ wA_tot) + (gB @ wB_tot) - target_b
+    df = np.maximum(((dgA * c_bin[None, :]) @ wA_tot) * hA + ((dgB * c_bin[None, :]) @ wB_tot) * hB, 1e-15)
+    l_new = np.maximum(l_t - f / df, 1e-12)
+    rel = np.abs(l_new - l_t) / np.maximum(l_t, 1e-12)
+    l_t = l_new
+    act = np.flatnonzero(rel > 1e-7)
+    for _ in range(5):
+        if act.size == 0:
+            break
+        muAa, muBa, gAa, dgAa, gBa, dgBa = _eval_rows(l_t[act], hA[act], hB[act])
+        gA[act] = gAa; dgA[act] = dgAa; muA[act] = muAa
+        gB[act] = gBa; dgB[act] = dgBa; muB[act] = muBa
+        fa = (gAa @ wA_tot) + (gBa @ wB_tot) - target_b[act]
+        dfa = np.maximum(((dgAa * c_bin[None, :]) @ wA_tot) * hA[act] + ((dgBa * c_bin[None, :]) @ wB_tot) * hB[act], 1e-15)
+        l_na = np.maximum(l_t[act] - fa / dfa, 1e-12)
+        ra = np.abs(l_na - l_t[act]) / np.maximum(l_t[act], 1e-12)
+        l_t[act] = l_na
+        act = act[ra > 1e-7]
+    if act.size > 0:
+        muAa, muBa, gAa, dgAa, gBa, dgBa = _eval_rows(l_t[act], hA[act], hB[act])
+        gA[act] = gAa; dgA[act] = dgAa; muA[act] = muAa
+        gB[act] = gBa; dgB[act] = dgBa; muB[act] = muBa
+    # Rows with rel <= 1e-7 are already converged (|dg| <= |rel| <= 1e-7); only refresh if iter-0 moved > 1e-5!
+    elif float(np.max(rel)) > 1e-5:
+        moved = np.flatnonzero(rel > 1e-5)
+        muAm, muBm, gAm, dgAm, gBm, dgBm = _eval_rows(l_t[moved], hA[moved], hB[moved])
+        gA[moved] = gAm; dgA[moved] = dgAm; muA[moved] = muAm
+        gB[moved] = gBm; dgB[moved] = dgBm; muB[moved] = muBm
+
+    eA_d = gA @ w_dA_T
+    eB_d = gB @ w_dB_T
+    if not need_jac:
+        return eA_d, eB_d, None, None
+    sA_m = muA * dgA
+    sB_m = muB * dgB
+    sA_d = sA_m @ w_dA_T
+    sB_d = sB_m @ w_dB_T
+    SA_t = sA_m @ wA_tot
+    SB_t = sB_m @ wB_tot
+    S_den = np.maximum(SA_t + SB_t, 1e-15)
+    fA = (SB_t / S_den)[:, None]
+    fB = (SA_t / S_den)[:, None]
+    J_exact = (sA_d / np.maximum(eA_d, 1e-15)) * fA + (sB_d / np.maximum(eB_d, 1e-15)) * fB
+    return eA_d, eB_d, J_exact, None
+
+
 def _fit_conditional_gc_p0_paired(
     X_dA: sp.spmatrix,
     X_dAB: sp.spmatrix,
@@ -221,92 +346,272 @@ def _fit_conditional_gc_p0_paired(
     bg_leaf_w: np.ndarray,
     P_leaf: np.ndarray,
     n_gcb: int,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Donor-stratified conditional Binomial logistic IRLS for within-donor GC log-odds and background offsets."""
+    cap_args: Optional[Tuple] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Donor-stratified conditional Binomial damped Newton for within-donor GC log-odds and offsets.
+
+    - Uncapped (`cap_args is None`): fits shared GC tilt and donor offsets via block-Schur Armijo damped Newton.
+    - Capped / binary (`cap_args is not None`): streams leaves in 16,384-leaf blocks (O(1) RAM regardless of
+      n_leaves!), places `(beta_0, beta_gc)` inside the exact censored-Poisson rate `g_C` with its exact
+      saturation Jacobian for any cap C >= 1, and balances each donor's offset with unit weights via 1D Armijo
+      backtracking damped Newton. Returns `(hA_leaf, hB_leaf, delta_d_full, beta_cap)` (zero full tables!).
+    """
     n_leaves = P_leaf.shape[0]
     n_donors = X_dA.shape[0]
     delta_d_full = np.zeros(n_donors, dtype=np.float64)
-
     D = P_leaf.shape[1]
-    X_dA_csr = X_dA.tocsr()
-    X_dAB_csr = X_dAB.tocsr()
-    X_dA_csr.sort_indices()
-    X_dAB_csr.sort_indices()
 
-    donor_data = []
-    act_d_ids = []
-    for d in range(n_donors):
-        r0, r1 = int(X_dAB_csr.indptr[d]), int(X_dAB_csr.indptr[d + 1])
-        # Skip donors with zero counts in either group (zero conditional likelihood information)
-        if r1 <= r0 or n_dA[d] <= 0.0 or n_dB[d] <= 0.0:
-            continue
-        cols = X_dAB_csr.indices[r0:r1]
-        m_v = X_dAB_csr.data[r0:r1].astype(np.float64) * bg_leaf_w[cols]
-        a0, a1 = int(X_dA_csr.indptr[d]), int(X_dA_csr.indptr[d + 1])
-        a_on = np.zeros(cols.size, dtype=np.float64)
-        if a1 > a0:
-            a_cols = X_dA_csr.indices[a0:a1]
-            pos = np.searchsorted(cols, a_cols)
-            a_on[pos] = X_dA_csr.data[a0:a1].astype(np.float64)
-        k_v = a_on * bg_leaf_w[cols]
-        p0_d = float(np.clip(n_dA[d] / max(n_dA[d] + n_dB[d], 1e-12), 1e-12, 1.0 - 1e-12))
-        logit0_d = float(np.log(p0_d / (1.0 - p0_d)))
-        if n_gcb <= 1:
-            tot_m = float(np.sum(m_v))
-            tot_k = float(np.sum(k_v))
-            if tot_m > 0.0 and 0.0 < tot_k < tot_m:
-                p_bg = float(np.clip(tot_k / tot_m, 1e-12, 1.0 - 1e-12))
-                delta_d_full[d] = float(np.clip(np.log(p_bg / (1.0 - p_bg)) - logit0_d, -12.0, 12.0))
-        else:
-            donor_data.append((cols, k_v, m_v, logit0_d))
-            act_d_ids.append(d)
+    if cap_args is None:
+        X_dA_csr = X_dA.tocsr(); X_dAB_csr = X_dAB.tocsr()
+        X_dA_csr.sort_indices(); X_dAB_csr.sort_indices()
+        raw_donors = []
+        for d in range(n_donors):
+            r0, r1 = int(X_dAB_csr.indptr[d]), int(X_dAB_csr.indptr[d + 1])
+            if r1 <= r0 or n_dA[d] <= 0.0 or n_dB[d] <= 0.0:
+                continue
+            cols = X_dAB_csr.indices[r0:r1]
+            m_raw = X_dAB_csr.data[r0:r1].astype(np.float64)
+            a0, a1 = int(X_dA_csr.indptr[d]), int(X_dA_csr.indptr[d + 1])
+            k_raw = np.zeros(cols.size, dtype=np.float64)
+            if a1 > a0:
+                pos = np.searchsorted(cols, X_dA_csr.indices[a0:a1])
+                k_raw[pos] = X_dA_csr.data[a0:a1].astype(np.float64)
+            w_bg = bg_leaf_w[cols]
+            raw_donors.append((d, cols, k_raw * w_bg, m_raw * w_bg, float(np.log(n_dA[d] / n_dB[d]))))
 
-    if n_gcb <= 1 or not donor_data:
-        return np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64), delta_d_full
+        if n_gcb <= 1 or not raw_donors:
+            for d, _c, k_bg, m_bg, logit_unc in raw_donors:
+                tot_m = float(np.sum(m_bg))
+                if tot_m > 0.0:
+                    p_bg = (float(np.sum(k_bg)) + 0.5) / (tot_m + 1.0)
+                    delta_d_full[d] = float(np.log(p_bg / (1.0 - p_bg)) - logit_unc)
+            return np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64), delta_d_full, None
 
-    n_act = len(donor_data)
-    beta_gc = np.zeros(D, dtype=np.float64)
-    delta_d = np.zeros(n_act, dtype=np.float64)
-    eye_d = np.eye(D, dtype=np.float64)
+        n_act = len(raw_donors)
+        beta_gc = np.zeros(D, dtype=np.float64)
+        delta_d = np.zeros(n_act, dtype=np.float64)
+        eye_d = np.eye(D, dtype=np.float64)
+        eps_reg = 1e-6
+        tot_m_all = float(sum(float(np.sum(it[3])) for it in raw_donors))
 
-    # Exact block-Schur Newton IRLS over per-donor offsets delta_d + shared within-donor GC slope beta_gc
-    for _ in range(15):
-        g_b = np.zeros(D, dtype=np.float64)
-        H_bb = np.zeros((D, D), dtype=np.float64)
-        d_info = []
-        for idx_d, (cols, k_v, m_v, logit0_d) in enumerate(donor_data):
-            Pd = P_leaf[cols]
-            eta = np.clip(logit0_d + delta_d[idx_d] + Pd @ beta_gc, -15.0, 15.0)
-            p_hat = 1.0 / (1.0 + np.exp(-eta))
-            res = k_v - m_v * p_hat
-            w = m_v * p_hat * (1.0 - p_hat)
-            h_aa = float(np.sum(w)) + 1e-6
-            g_a = float(np.sum(res))
-            h_ab = Pd.T @ w
-            g_b += (Pd.T @ res) - (h_ab * (g_a / h_aa))
-            H_bb += (Pd.T * w) @ Pd - np.outer(h_ab, h_ab) / h_aa
-            d_info.append((g_a, h_aa, h_ab))
-        ridge = max(1e-6, 1e-8 * float(np.trace(H_bb)) / float(max(D, 1)))
-        step_b = np.linalg.solve(H_bb + ridge * eye_d, g_b)
-        step_norm = float(np.linalg.norm(step_b))
-        if step_norm > 3.0:
-            step_b = step_b * (3.0 / step_norm)
-        max_step = float(np.max(np.abs(step_b)))
-        beta_gc += step_b
-        for idx_d, (g_a, h_aa, h_ab) in enumerate(d_info):
-            step_a = float(np.clip((g_a - float(np.dot(h_ab, step_b))) / h_aa, -3.0, 3.0))
-            delta_d[idx_d] += step_a
-            if abs(step_a) > max_step:
-                max_step = abs(step_a)
-        if max_step < 1e-7:
-            break
+        def _neg_loglik_unc(del_v: np.ndarray, bet_v: np.ndarray) -> float:
+            nll = 0.5 * eps_reg * (float(np.dot(del_v, del_v)) + float(np.dot(bet_v, bet_v)))
+            for idx_d, (_d, cols, k_v, m_v, logit0_d) in enumerate(raw_donors):
+                eta = logit0_d + del_v[idx_d] + P_leaf[cols] @ bet_v
+                nll += float(np.sum(m_v * np.logaddexp(0.0, eta) - k_v * eta))
+            return nll
 
-    for idx_d, d in enumerate(act_d_ids):
-        delta_d_full[d] = float(np.clip(delta_d[idx_d], -12.0, 12.0))
-    half_lr = np.clip(0.5 * (P_leaf @ beta_gc), -6.0, 6.0)
-    return np.exp(half_lr), np.exp(-half_lr), delta_d_full
+        cur_nll = _neg_loglik_unc(delta_d, beta_gc)
+        for _ in range(100):
+            g_b = -eps_reg * beta_gc; H_bb = eps_reg * eye_d
+            d_info = []; raw_grad_b = -eps_reg * beta_gc; grad_inf = 0.0
+            for idx_d, (_d, cols, k_v, m_v, logit0_d) in enumerate(raw_donors):
+                Pd = P_leaf[cols]
+                eta = logit0_d + delta_d[idx_d] + Pd @ beta_gc
+                p_hat = expit(eta)
+                res = k_v - m_v * p_hat
+                w = m_v * p_hat * (1.0 - p_hat)
+                h_aa = float(np.sum(w)) + eps_reg
+                g_a = float(np.sum(res)) - eps_reg * delta_d[idx_d]
+                grad_inf = max(grad_inf, abs(g_a))
+                h_ab = Pd.T @ w; g_b_d = Pd.T @ res
+                raw_grad_b = raw_grad_b + g_b_d
+                g_b = g_b + g_b_d - (h_ab * (g_a / h_aa))
+                H_bb = H_bb + (Pd.T * w) @ Pd - np.outer(h_ab, h_ab) / h_aa
+                d_info.append((g_a, h_aa, h_ab))
+            grad_inf = max(grad_inf, float(np.max(np.abs(raw_grad_b))) if D > 0 else 0.0)
+            if grad_inf <= 1e-7 * (1.0 + tot_m_all):
+                break
+            ridge = max(1e-12, 1e-10 * float(np.trace(H_bb)) / float(max(D, 1)))
+            try:
+                step_b = np.linalg.solve(H_bb + ridge * eye_d, g_b)
+            except np.linalg.LinAlgError:
+                step_b = np.linalg.lstsq(H_bb + ridge * eye_d, g_b, rcond=None)[0]
+            step_a = np.array([(g_a - float(np.dot(h_ab, step_b))) / h_aa for g_a, h_aa, h_ab in d_info], dtype=np.float64)
+            dir_deriv = -(float(np.dot(raw_grad_b, step_b)) + sum(d_info[i][0] * float(step_a[i]) for i in range(n_act)))
+            if dir_deriv >= 0.0:
+                break
+            alpha_ls = 1.0; accepted = False
+            for _ls in range(30):
+                cand_d = delta_d + alpha_ls * step_a; cand_b = beta_gc + alpha_ls * step_b
+                cand_nll = _neg_loglik_unc(cand_d, cand_b)
+                if cand_nll <= cur_nll + 1e-4 * alpha_ls * dir_deriv:
+                    delta_d = cand_d; beta_gc = cand_b; cur_nll = cand_nll; accepted = True
+                    break
+                alpha_ls *= 0.5
+            if not accepted:
+                break
+            step_inf = max(float(np.max(np.abs(alpha_ls * step_b))) if D > 0 else 0.0, float(np.max(np.abs(alpha_ls * step_a))))
+            param_inf = max(float(np.max(np.abs(beta_gc))) if D > 0 else 0.0, float(np.max(np.abs(delta_d))))
+            if step_inf <= 1e-8 * (1.0 + param_inf):
+                break
+        for idx_d, it in enumerate(raw_donors):
+            delta_d_full[it[0]] = delta_d[idx_d]
+        half_lr = 0.5 * (P_leaf @ beta_gc)
+        return np.exp(half_lr), np.exp(-half_lr), delta_d_full, None
 
+    # ---- CAPPED / BINARY STREAMING PATH (bounded 16,384-leaf blocks -> ~15 MiB per thread even on 2.38M bins!) ----
+    nz_cap_m, nz_pm_c, gmat_c, l_base_c, c_bin_c, cap_C_c, target_nz_c, wdA_c, wdB_c = cap_args
+    nz_idx = np.flatnonzero(nz_cap_m)
+    n_nz = int(nz_idx.size)
+    act_d = np.flatnonzero((n_dA > 0.0) & (n_dB > 0.0))
+    if n_nz == 0 or act_d.size == 0:
+        return np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64), delta_d_full, None
 
+    X_dA_nz = X_dA.tocsr()[act_d][:, nz_idx].tocsc()
+    X_dAB_nz = X_dAB.tocsr()[act_d][:, nz_idx].tocsc()
+    wdA_act_T = np.ascontiguousarray(wdA_c[act_d].T, dtype=np.float64)
+    wdB_act_T = np.ascontiguousarray(wdB_c[act_d].T, dtype=np.float64)
+    wA_tot_c = np.sum(wdA_c, axis=0)
+    wB_tot_c = np.sum(wdB_c, axis=0)
+    n_act_d = int(act_d.size)
+    BLK = 16384
+
+    def _eval_block_e(b0: int, b1: int, bet_v: Optional[np.ndarray], need_jac: bool):
+        if bet_v is None or not np.any(bet_v):
+            g_b = gmat_c[b0:b1]
+            eA_d = g_b @ wdA_act_T
+            eB_d = g_b @ wdB_act_T
+            if not need_jac:
+                return eA_d, eB_d, None, None
+            mu_b = l_base_c[b0:b1, None] * c_bin_c[None, :]
+            if cap_C_c == 1:
+                dg_b = np.exp(-mu_b)
+            else:
+                _, dg_b = _censored_poisson_g_dg(mu_b, cap_C_c)
+            s_b = mu_b * dg_b
+            sA_d = s_b @ wdA_act_T; sB_d = s_b @ wdB_act_T
+            SA_t = s_b @ wA_tot_c; SB_t = s_b @ wB_tot_c
+            S_den = np.maximum(SA_t + SB_t, 1e-15)
+            J_z = (sA_d / np.maximum(eA_d, 1e-15)) * (SB_t / S_den)[:, None] + (sB_d / np.maximum(eB_d, 1e-15)) * (SA_t / S_den)[:, None]
+            return eA_d, eB_d, J_z, None
+        bl = nz_idx[b0:b1]
+        eta_b = bet_v[0] + P_leaf[bl] @ bet_v[1:]
+        return _solve_censored_gc_block(
+            l_base_c[b0:b1], c_bin_c, eta_b, wA_tot_c, wB_tot_c,
+            target_nz_c[b0:b1], cap_C_c, wdA_act_T, wdB_act_T, need_jac=need_jac,
+        )
+
+    def _cap_logit_mat(eA_d: np.ndarray, eB_d: np.ndarray) -> np.ndarray:
+        return np.where(
+            (eA_d > 0.0) & (eB_d > 0.0),
+            np.log(np.maximum(eA_d, 1e-300) / np.maximum(eB_d, 1e-300)),
+            np.where(eA_d > 0.0, 30.0, -30.0),
+        )
+
+    beta_cap: Optional[np.ndarray] = None
+    if n_gcb > 1:
+        D_cap = D + 1
+        beta_cap = np.zeros(D_cap, dtype=np.float64)
+        eye_cap = np.eye(D_cap, dtype=np.float64)
+        eps_reg = 1e-6
+
+        def _stream_nll_grad_hess(bet_v: np.ndarray, need_gh: bool):
+            nll = 0.5 * eps_reg * float(np.dot(bet_v, bet_v))
+            g_b = -eps_reg * bet_v if need_gh else None
+            H_bb = eps_reg * eye_cap if need_gh else None
+            tot_m_bg = 0.0
+            for b0 in range(0, n_nz, BLK):
+                b1 = min(n_nz, b0 + BLK)
+                bl = nz_idx[b0:b1]
+                M_blk = X_dAB_nz[:, b0:b1].toarray().T.astype(np.float64)
+                K_blk = X_dA_nz[:, b0:b1].toarray().T.astype(np.float64)
+                w_bg = bg_leaf_w[bl][:, None]
+                M_bg = M_blk * w_bg; K_bg = K_blk * w_bg
+                tot_m_bg += float(np.sum(M_bg))
+                eA_d, eB_d, J_m, _ = _eval_block_e(b0, b1, bet_v, need_jac=need_gh)
+                l0_m = _cap_logit_mat(eA_d, eB_d)
+                nll += float(np.sum(M_bg * np.logaddexp(0.0, l0_m) - K_bg * l0_m))
+                if need_gh:
+                    p_m = expit(l0_m)
+                    res_m = (K_bg - M_bg * p_m) * J_m
+                    w_m = (M_bg * p_m * (1.0 - p_m)) * (J_m * J_m)
+                    res_leaf = np.sum(res_m, axis=1)
+                    w_leaf = np.sum(w_m, axis=1)
+                    P_blk = np.empty((b1 - b0, D_cap), dtype=np.float64)
+                    P_blk[:, 0] = 1.0
+                    P_blk[:, 1:] = P_leaf[bl]
+                    g_b += P_blk.T @ res_leaf
+                    H_bb += (P_blk.T * w_leaf) @ P_blk
+            return nll, g_b, H_bb, tot_m_bg
+
+        cur_nll, g_b, H_bb, tot_m_all = _stream_nll_grad_hess(beta_cap, need_gh=True)
+        for _ in range(30):
+            if float(np.max(np.abs(g_b))) <= 1e-6 * (1.0 + tot_m_all):
+                break
+            ridge = max(1e-10, 1e-8 * float(np.trace(H_bb)) / float(D_cap))
+            try:
+                step_b = np.linalg.solve(H_bb + ridge * eye_cap, g_b)
+            except np.linalg.LinAlgError:
+                step_b = np.linalg.lstsq(H_bb + ridge * eye_cap, g_b, rcond=None)[0]
+            dir_deriv = -float(np.dot(g_b, step_b))
+            if dir_deriv >= 0.0:
+                break
+            alpha_ls = 1.0; accepted = False
+            cand_g = cand_H = None
+            for _ls in range(20):
+                cand_b = beta_cap + alpha_ls * step_b
+                # At alpha_ls == 1.0 (accepted ~99% of Newton steps), compute (nll, g, H) in ONE fused pass!
+                want_gh = (_ls == 0)
+                cand_nll, cg, cH, c_tot = _stream_nll_grad_hess(cand_b, need_gh=want_gh)
+                if cand_nll <= cur_nll + 1e-4 * alpha_ls * dir_deriv:
+                    beta_cap = cand_b; cur_nll = cand_nll; accepted = True
+                    if want_gh:
+                        cand_g, cand_H, tot_m_all = cg, cH, c_tot
+                    break
+                alpha_ls *= 0.5
+            if not accepted:
+                break
+            if float(np.max(np.abs(alpha_ls * step_b))) <= 1e-4 * (1.0 + float(np.max(np.abs(beta_cap)))):
+                break
+            if cand_g is not None:
+                g_b, H_bb = cand_g, cand_H
+            else:
+                cur_nll, g_b, H_bb, tot_m_all = _stream_nll_grad_hess(beta_cap, need_gh=True)
+
+    # Re-solve each donor's offset on ALL counts with UNIT weights via 1D Armijo damped Newton!
+    if n_nz <= 262144:
+        M_all = np.empty((n_nz, n_act_d), dtype=np.float64)
+        K_all = np.empty((n_nz, n_act_d), dtype=np.float64)
+        L0_all = np.empty((n_nz, n_act_d), dtype=np.float64)
+        for b0 in range(0, n_nz, BLK):
+            b1 = min(n_nz, b0 + BLK); bl = nz_idx[b0:b1]
+            M_all[b0:b1] = X_dAB_nz[:, b0:b1].toarray().T
+            K_all[b0:b1] = X_dA_nz[:, b0:b1].toarray().T
+            eA_d, eB_d, _, _ = _eval_block_e(b0, b1, beta_cap, need_jac=False)
+            L0_all[b0:b1] = _cap_logit_mat(eA_d, eB_d)
+        for idx_d, d in enumerate(act_d):
+            delta_d_full[int(d)] = _solve_1d_armijo_offset(L0_all[:, idx_d], M_all[:, idx_d], K_all[:, idx_d])
+    else:
+        # Compact float32 L0_f32 (~57 MiB on 2.38M bins x 6 donors) -> 1 single streaming pass!
+        L0_f32 = np.empty((n_nz, n_act_d), dtype=np.float32)
+        for b0 in range(0, n_nz, BLK):
+            b1 = min(n_nz, b0 + BLK)
+            eA_d, eB_d, _, _ = _eval_block_e(b0, b1, beta_cap, need_jac=False)
+            L0_f32[b0:b1] = _cap_logit_mat(eA_d, eB_d).astype(np.float32)
+        X_dA_csr = X_dA.tocsr(); X_dAB_csr = X_dAB.tocsr()
+        X_dA_csr.sort_indices(); X_dAB_csr.sort_indices()
+        for idx_d, d in enumerate(act_d):
+            d_i = int(d)
+            r0, r1 = int(X_dAB_csr.indptr[d_i]), int(X_dAB_csr.indptr[d_i + 1])
+            if r1 <= r0:
+                continue
+            cols = X_dAB_csr.indices[r0:r1]
+            m_raw = X_dAB_csr.data[r0:r1].astype(np.float64)
+            a0, a1 = int(X_dA_csr.indptr[d_i]), int(X_dA_csr.indptr[d_i + 1])
+            k_raw = np.zeros(cols.size, dtype=np.float64)
+            if a1 > a0:
+                pos = np.searchsorted(cols, X_dA_csr.indices[a0:a1])
+                k_raw[pos] = X_dA_csr.data[a0:a1].astype(np.float64)
+            loc_d = nz_pm_c[cols]
+            l0_v = np.where(loc_d >= 0, L0_f32[np.maximum(loc_d, 0), idx_d].astype(np.float64), float(np.log(n_dA[d_i] / n_dB[d_i])))
+            delta_d_full[d_i] = _solve_1d_armijo_offset(l0_v, m_raw, k_raw)
+        del L0_f32
+
+    if beta_cap is not None:
+        half_lr = 0.5 * (beta_cap[0] + P_leaf @ beta_cap[1:])
+        return np.exp(half_lr), np.exp(-half_lr), delta_d_full, beta_cap
+    return np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64), delta_d_full, None
 
 def _censored_poisson_g_dg(mu: np.ndarray, C: int) -> Tuple[np.ndarray, np.ndarray]:
     """Exact censored-Poisson expectation g_C(mu) = E[min(Pois(mu), C)] and derivative g_C'(mu) for any integer C >= 1.
@@ -329,7 +634,8 @@ def _precompute_capped_poisson_null(
     ab_depth: np.ndarray,
     cap_C: int,
     n_bins: int = 32,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return_rates: bool = False,
+):
     """Precompute exact censored-Poisson expected count table g_C(lam_j * c_b) ONCE for all cells in A U B.
 
     Because the pooled cell set A U B and pooled counts cnt_AB are invariant across every permutation mirror,
@@ -343,7 +649,10 @@ def _precompute_capped_poisson_null(
     n_pos = int(pos_m.sum())
     nz = cnt_AB > 0.0
     if n_pos == 0 or not np.any(nz):
-        return nz, np.zeros(ab_depth.size, dtype=np.int32), np.zeros((0, 1), dtype=np.float64)
+        empty_g = np.zeros((0, 1), dtype=np.float64)
+        if return_rates:
+            return nz, np.zeros(ab_depth.size, dtype=np.int32), empty_g, np.zeros(0, dtype=np.float64), np.ones(1, dtype=np.float64)
+        return nz, np.zeros(ab_depth.size, dtype=np.int32), empty_g
 
     # Bin all cells in A U B by depth into n_b quantile bins (same bins for every mirror!)
     pos_d = ab_depth[pos_m]
@@ -401,6 +710,8 @@ def _precompute_capped_poisson_null(
             break
 
     g_mat, _ = _g_dg(l_cur[:, None] * c_cur[None, :], cap_C)
+    if return_rates:
+        return nz, cell_bin, g_mat, l_cur, c_cur
     return nz, cell_bin, g_mat
 
 
@@ -531,10 +842,14 @@ def differential_accessibility(
         ind_ab = np.zeros(n_cells, dtype=np.float64)
         ind_ab[i_ab] = inv_fano
         cnt_ab_pool = X_in.dot_left(ind_ab) if is_store else np.asarray(ind_ab @ X_csr_ref).ravel().astype(np.float64)
-        nz_c0, cell_bin_c0, g_mat_c0 = _precompute_capped_poisson_null(cnt_ab_pool, ab_depth, cap_C_active, n_bins=32)
+        nz_c0, cell_bin_c0, g_mat_c0, l_cur_c0, c_cur_c0 = _precompute_capped_poisson_null(
+            cnt_ab_pool, ab_depth, cap_C_active, n_bins=32, return_rates=True
+        )
         nz_pos_map = np.full(n_leaves, -1, dtype=np.int32)
         nz_pos_map[nz_c0] = np.arange(int(nz_c0.sum()), dtype=np.int32)
-        cap_cache = (nz_c0, cell_bin_c0, g_mat_c0, nz_pos_map)
+        max_cap_sum_c0 = float(cap_C_active) * float(np.sum(ab_depth > 0.0))
+        target_nz_c0 = np.minimum(cnt_ab_pool[nz_c0], max_cap_sum_c0 * (1.0 - 1e-7))
+        cap_cache = (nz_c0, cell_bin_c0, g_mat_c0, nz_pos_map, l_cur_c0, c_cur_c0, cap_C_active, target_nz_c0)
 
     L_eff_bp = float(sum(int(dataset.chrom_lengths[c]) for c in dataset.chroms))
     base_step = max(1, int(dataset.physics.leaf_bp))
@@ -688,17 +1003,10 @@ def differential_accessibility(
         cnt_AB_leaf = cnt_A_leaf + cnt_B_leaf
         if design == "paired_donor":
             X_dAB_csr = (X_dA_cur + X_dB_cur).tocsr()
-            hA_leaf, hB_leaf, delta_d_paired = _fit_conditional_gc_p0_paired(
-                X_dA_cur, X_dAB_csr, n_dA_cur, n_dB_cur, bg_leaf_w, P_leaf, n_gcb
-            )
-            half_dd = np.clip(0.5 * delta_d_paired, -6.0, 6.0)
-            eA_eff_d = n_dA_cur * np.exp(half_dd)
-            eB_eff_d = n_dB_cur * np.exp(-half_dd)
-            # Exact donor-stratified Stage-1 null expectation: sum_d (X_dA + X_dB) * p0_{d,j}
-            ea_leaf = np.zeros(n_leaves, dtype=np.float64)
             w_dA_cap, w_dB_cap = None, None
+            cap_args_paired = None
             if cap_cache is not None and cap_cache[2].shape[0] > 0:
-                nz_cap, cell_bin_cap, g_mat_cap, nz_pos_map = cap_cache
+                nz_cap, cell_bin_cap, g_mat_cap, nz_pos_map, l_cur_cap, c_cur_cap, cap_C_c, target_nz_cap = cap_cache
                 n_b_cap = g_mat_cap.shape[1]
                 w_dA_cap = np.zeros((n_donors_eff, n_b_cap), dtype=np.float64)
                 w_dB_cap = np.zeros((n_donors_eff, n_b_cap), dtype=np.float64)
@@ -711,32 +1019,60 @@ def differential_accessibility(
                         w_dA_cap[d_i] = np.bincount(cb_d[ma_d], minlength=n_b_cap)
                     if np.any(mb_d):
                         w_dB_cap[d_i] = np.bincount(cb_d[mb_d], minlength=n_b_cap)
-            for d_i in range(n_donors_eff):
-                r0_d, r1_d = int(X_dAB_csr.indptr[d_i]), int(X_dAB_csr.indptr[d_i + 1])
-                if r1_d <= r0_d:
-                    continue
-                cols_d = X_dAB_csr.indices[r0_d:r1_d]
-                vals_d = X_dAB_csr.data[r0_d:r1_d].astype(np.float64)
-                if w_dA_cap is not None:
-                    loc_d = nz_pos_map[cols_d]
-                    ok_l = loc_d >= 0
-                    eAd_c = np.zeros(cols_d.size, dtype=np.float64)
-                    eBd_c = np.zeros(cols_d.size, dtype=np.float64)
-                    if np.any(ok_l):
-                        eAd_c[ok_l] = (g_mat_cap[loc_d[ok_l]] @ w_dA_cap[d_i]) * hA_leaf[cols_d[ok_l]]
-                        eBd_c[ok_l] = (g_mat_cap[loc_d[ok_l]] @ w_dB_cap[d_i]) * hB_leaf[cols_d[ok_l]]
-                    p0_dj = np.clip(eAd_c / np.maximum(eAd_c + eBd_c, 1e-15), 1e-12, 1.0 - 1e-12)
-                else:
-                    eAd = float(eA_eff_d[d_i])
-                    eBd = float(eB_eff_d[d_i])
-                    num_d = eAd * hA_leaf[cols_d]
-                    p0_dj = np.clip(num_d / np.maximum(num_d + eBd * hB_leaf[cols_d], 1e-12), 1e-12, 1.0 - 1e-12)
-                ea_leaf[cols_d] += vals_d * p0_dj
+                cap_args_paired = (nz_cap, nz_pos_map, g_mat_cap, l_cur_cap, c_cur_cap, cap_C_c, target_nz_cap, w_dA_cap, w_dB_cap)
+            hA_leaf, hB_leaf, delta_d_paired, beta_cap_paired = _fit_conditional_gc_p0_paired(
+                X_dA_cur, X_dAB_csr, n_dA_cur, n_dB_cur, bg_leaf_w, P_leaf, n_gcb,
+                cap_args=cap_args_paired,
+            )
+            log_gc_leaf = np.log(np.maximum(hA_leaf, 1e-300)) - np.log(np.maximum(hB_leaf, 1e-300))
+            logit_base_d = np.where(
+                (n_dA_cur > 0.0) & (n_dB_cur > 0.0),
+                np.log(np.maximum(n_dA_cur, 1e-300) / np.maximum(n_dB_cur, 1e-300)) + delta_d_paired,
+                np.where(n_dA_cur > 0.0, 30.0, -30.0),
+            )
+            # Exact donor-stratified Stage-1 null expectation: sum_d (X_dA + X_dB) * p0_{d,j}
+            ea_leaf = np.zeros(n_leaves, dtype=np.float64)
+            if w_dA_cap is not None:
+                nz_idx_s1 = np.flatnonzero(nz_cap)
+                n_nz_s1 = int(nz_idx_s1.size)
+                w_dA_T_s1 = np.ascontiguousarray(w_dA_cap.T, dtype=np.float64)
+                w_dB_T_s1 = np.ascontiguousarray(w_dB_cap.T, dtype=np.float64)
+                wA_tot_s1 = np.sum(w_dA_cap, axis=0)
+                wB_tot_s1 = np.sum(w_dB_cap, axis=0)
+                X_dAB_csc_s1 = (X_dA_cur + X_dB_cur).tocsc()[:, nz_idx_s1].tocsc()
+                dd_pos = np.where(delta_d_paired >= 0.0, 1.0, np.exp(np.minimum(delta_d_paired, 0.0)))[None, :]
+                dd_neg = np.where(delta_d_paired >= 0.0, np.exp(-np.maximum(delta_d_paired, 0.0)), 1.0)[None, :]
+                for b0 in range(0, n_nz_s1, 16384):
+                    b1 = min(n_nz_s1, b0 + 16384)
+                    bl = nz_idx_s1[b0:b1]
+                    if beta_cap_paired is None or not np.any(beta_cap_paired):
+                        g_blk = g_mat_cap[b0:b1]
+                        eA_m = (g_blk @ w_dA_T_s1) * dd_pos
+                        eB_m = (g_blk @ w_dB_T_s1) * dd_neg
+                    else:
+                        eta_b = beta_cap_paired[0] + P_leaf[bl] @ beta_cap_paired[1:]
+                        eA_m, eB_m, _, _ = _solve_censored_gc_block(
+                            l_cur_cap[b0:b1], c_cur_cap, eta_b, wA_tot_s1, wB_tot_s1,
+                            target_nz_cap[b0:b1], cap_C_c, w_dA_T_s1, w_dB_T_s1, need_jac=False,
+                        )
+                        eA_m *= dd_pos; eB_m *= dd_neg
+                    p0_m = np.clip(eA_m / np.maximum(eA_m + eB_m, 1e-15), 1e-12, 1.0 - 1e-12)
+                    M_blk = X_dAB_csc_s1[:, b0:b1].toarray().T.astype(np.float64)
+                    ea_leaf[bl] = np.sum(M_blk * p0_m, axis=1)
+            else:
+                for d_i in range(n_donors_eff):
+                    r0_d, r1_d = int(X_dAB_csr.indptr[d_i]), int(X_dAB_csr.indptr[d_i + 1])
+                    if r1_d <= r0_d:
+                        continue
+                    cols_d = X_dAB_csr.indices[r0_d:r1_d]
+                    vals_d = X_dAB_csr.data[r0_d:r1_d].astype(np.float64)
+                    p0_dj = np.clip(expit(float(logit_base_d[d_i]) + log_gc_leaf[cols_d]), 1e-12, 1.0 - 1e-12)
+                    ea_leaf[cols_d] += vals_d * p0_dj
             p0_leaf = np.where(cnt_AB_leaf > 0.0, np.clip(ea_leaf / np.maximum(cnt_AB_leaf, 1e-12), 1e-12, 1.0 - 1e-12), 0.5)
         else:
             p0_leaf, hA_leaf, hB_leaf = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb)
             if cap_cache is not None:
-                nz_cap, cell_bin_cap, g_mat_cap, _ = cap_cache
+                nz_cap, cell_bin_cap, g_mat_cap = cap_cache[0], cap_cache[1], cap_cache[2]
                 n_b_cap = g_mat_cap.shape[1]
                 if g_mat_cap.shape[0] > 0:
                     c_is_a_eff = u_is_a[cell_d] if design == "nested_donor" else c_is_a
@@ -806,6 +1142,41 @@ def differential_accessibility(
             if design == "paired_donor":
                 X_cA = X_dA_cur[:, lidx]
                 X_cB = X_dB_cur[:, lidx]
+                pref_ea_chr_cap = None
+                if w_dA_cap is not None:
+                    # Compute exact per-donor expected A-counts ONCE per chromosome in 16,384-leaf blocks
+                    # strictly over leaves covered by candidate intervals, then read each interval in O(1)!
+                    chr_cov = np.zeros(lidx.size, dtype=bool)
+                    for _iv in valid_ivs:
+                        chr_cov[_iv[3]:_iv[4]] = True
+                    u_chr = np.flatnonzero(chr_cov)
+                    ea_chr_d = np.zeros((lidx.size, n_donors_eff), dtype=np.float64)
+                    if u_chr.size > 0:
+                        X_cAB_u = (X_cA[:, u_chr] + X_cB[:, u_chr]).tocsc()
+                        for u0 in range(0, u_chr.size, 16384):
+                            u1 = min(u_chr.size, u0 + 16384)
+                            uc_blk = u_chr[u0:u1]
+                            g_u = lidx[uc_blk]
+                            loc_u = nz_pos_map[g_u]
+                            ok_u = loc_u >= 0
+                            p0_u_mat = np.full((uc_blk.size, n_donors_eff), 0.5, dtype=np.float64)
+                            if np.any(ok_u):
+                                lu_ok = loc_u[ok_u]
+                                if beta_cap_paired is None or not np.any(beta_cap_paired):
+                                    g_iv = g_mat_cap[lu_ok]
+                                    eA_iv = (g_iv @ w_dA_T_s1) * dd_pos
+                                    eB_iv = (g_iv @ w_dB_T_s1) * dd_neg
+                                else:
+                                    eta_iv = beta_cap_paired[0] + P_leaf[g_u[ok_u]] @ beta_cap_paired[1:]
+                                    eA_iv, eB_iv, _, _ = _solve_censored_gc_block(
+                                        l_cur_cap[lu_ok], c_cur_cap, eta_iv, wA_tot_s1, wB_tot_s1,
+                                        target_nz_cap[lu_ok], cap_C_c, w_dA_T_s1, w_dB_T_s1, need_jac=False,
+                                    )
+                                    eA_iv *= dd_pos; eB_iv *= dd_neg
+                                p0_u_mat[ok_u] = np.clip(eA_iv / np.maximum(eA_iv + eB_iv, 1e-15), 1e-12, 1.0 - 1e-12)
+                            M_u = X_cAB_u[:, u0:u1].toarray().T.astype(np.float64)
+                            ea_chr_d[uc_blk] = M_u * p0_u_mat
+                    pref_ea_chr_cap = np.vstack([np.zeros((1, n_donors_eff), dtype=np.float64), np.cumsum(ea_chr_d, axis=0)])
             else:
                 X_cU = X_unit_csc[:, lidx]
 
@@ -815,41 +1186,50 @@ def differential_accessibility(
                     X_iv_B = X_cB[:, l0:l1]
                     yA_d = np.asarray(X_iv_A.sum(axis=1)).ravel().astype(np.float64)
                     yB_d = np.asarray(X_iv_B.sum(axis=1)).ravel().astype(np.float64)
-                    eA_d, eB_d = eA_eff_d, eB_eff_d
                     m_d = yA_d + yB_d
-                    X_iv_AB = X_iv_A + X_iv_B
-                    if w_dA_cap is not None:
-                        iv_leaves = lidx[l0:l1]
-                        loc_iv = nz_pos_map[iv_leaves]
-                        ok_iv = loc_iv >= 0
-                        if np.any(ok_iv):
-                            g_iv = g_mat_cap[loc_iv[ok_iv]]
-                            hA_iv = hA_leaf[iv_leaves[ok_iv]]
-                            hB_iv = hB_leaf[iv_leaves[ok_iv]]
-                            # Exact donor-specific capped-Poisson expected counts summed over interval leaves!
-                            eA_iv_d = (w_dA_cap @ (g_iv.T @ hA_iv))
-                            eB_iv_d = (w_dB_cap @ (g_iv.T @ hB_iv))
-                            p0_d = np.clip(eA_iv_d / np.maximum(eA_iv_d + eB_iv_d, 1e-15), 1e-12, 1.0 - 1e-12)
-                        else:
-                            p0_d = np.full(n_donors_eff, 0.5, dtype=np.float64)
+                    if pref_ea_chr_cap is not None:
+                        ea_iv_d = pref_ea_chr_cap[l1] - pref_ea_chr_cap[l0]
                     else:
-                        hA_sub = hA_leaf[lidx[l0:l1]]
-                        hB_sub = hB_leaf[lidx[l0:l1]]
-                        hA_d = np.where(m_d > 0.0, np.asarray(X_iv_AB @ hA_sub).ravel() / np.maximum(m_d, 1e-12), 1.0)
-                        hB_d = np.where(m_d > 0.0, np.asarray(X_iv_AB @ hB_sub).ravel() / np.maximum(m_d, 1e-12), 1.0)
-                        p0_d = np.clip((eA_d * hA_d) / np.maximum(eA_d * hA_d + eB_d * hB_d, 1e-12), 1e-12, 1.0 - 1e-12)
+                        X_iv_AB = (X_iv_A + X_iv_B).tocsr()
+                        iv_leaves = lidx[l0:l1]
+                        ea_iv_d = np.zeros(n_donors_eff, dtype=np.float64)
+                        lgc_sub = log_gc_leaf[iv_leaves]
+                        for d_i in range(n_donors_eff):
+                            r0_i, r1_i = int(X_iv_AB.indptr[d_i]), int(X_iv_AB.indptr[d_i + 1])
+                            if r1_i <= r0_i:
+                                continue
+                            c_loc = X_iv_AB.indices[r0_i:r1_i]
+                            v_loc = X_iv_AB.data[r0_i:r1_i].astype(np.float64)
+                            p0_loc = np.clip(expit(float(logit_base_d[d_i]) + lgc_sub[c_loc]), 1e-12, 1.0 - 1e-12)
+                            ea_iv_d[d_i] = float(np.dot(v_loc, p0_loc))
+                    p0_d = np.where(m_d > 0.0, np.clip(ea_iv_d / np.maximum(m_d, 1e-12), 1e-12, 1.0 - 1e-12), 0.5)
                     logit0 = np.log(p0_d / (1.0 - p0_d))
                     delta = 0.0
                     k_A_d_sum = float(np.sum(yA_d))
-                    for _ in range(6):
-                        p1_d = 1.0 / (1.0 + np.exp(-np.clip(logit0 + delta, -15.0, 15.0)))
-                        g_dl = k_A_d_sum - float(np.sum(m_d * p1_d))
-                        h_dl = float(np.sum(m_d * p1_d * (1.0 - p1_d))) + 1e-9
-                        step_dl = np.clip(g_dl / h_dl, -3.0, 3.0)
-                        delta += step_dl
-                        if abs(step_dl) < 1e-6:
+                    eps_d = 1e-9
+                    def _nll_1d(dl: float) -> float:
+                        et = logit0 + dl
+                        return float(np.sum(m_d * np.logaddexp(0.0, et))) - k_A_d_sum * dl + 0.5 * eps_d * dl * dl
+                    cur_1d = _nll_1d(delta)
+                    for _ in range(50):
+                        p1_d = expit(logit0 + delta)
+                        g_dl = k_A_d_sum - float(np.sum(m_d * p1_d)) - eps_d * delta
+                        if abs(g_dl) <= 1e-7 * (1.0 + m_AB):
                             break
-                    p1_d = np.clip(1.0 / (1.0 + np.exp(-np.clip(logit0 + delta, -15.0, 15.0))), 1e-12, 1.0 - 1e-12)
+                        h_dl = float(np.sum(m_d * p1_d * (1.0 - p1_d))) + eps_d
+                        step_dl = g_dl / h_dl
+                        a_ls = 1.0
+                        for _ls in range(25):
+                            c_dl = delta + a_ls * step_dl
+                            c_nll = _nll_1d(c_dl)
+                            if c_nll <= cur_1d - 1e-4 * a_ls * g_dl * step_dl:
+                                delta = c_dl
+                                cur_1d = c_nll
+                                break
+                            a_ls *= 0.5
+                        if abs(a_ls * step_dl) <= 1e-8 * (1.0 + abs(delta)):
+                            break
+                    p1_d = np.clip(expit(logit0 + delta), 1e-12, 1.0 - 1e-12)
                     e_d = yA_d - m_d * p1_d
                     D_eff = float(e_d.size)
                     v_exp_1 = float(np.sum(m_d * p1_d * (1.0 - p1_d)))
@@ -874,14 +1254,31 @@ def differential_accessibility(
                     # Common within-donor conditional log2 rate ratio with 0.5-count null-centered shrinkage
                     logit_s = float(np.log(p0_strat / (1.0 - p0_strat)))
                     delta_fc = float(delta)
-                    for _ in range(10):
-                        p1_fc = 1.0 / (1.0 + np.exp(-np.clip(logit0 + delta_fc, -15.0, 15.0)))
-                        p_pr = 1.0 / (1.0 + np.exp(-np.clip(logit_s + delta_fc, -15.0, 15.0)))
+                    def _nll_fc(dl: float) -> float:
+                        return (
+                            float(np.sum(m_d * np.logaddexp(0.0, logit0 + dl)))
+                            + 0.5 * float(np.logaddexp(0.0, logit_s + dl))
+                            - (k_A_d_sum + 0.5 * p0_strat) * dl
+                        )
+                    cur_fc = _nll_fc(delta_fc)
+                    for _ in range(50):
+                        p1_fc = expit(logit0 + delta_fc)
+                        p_pr = float(expit(logit_s + delta_fc))
                         g_fc = (k_A_d_sum + 0.5 * p0_strat) - float(np.sum(m_d * p1_fc)) - 0.5 * p_pr
+                        if abs(g_fc) <= 1e-7 * (1.0 + m_AB):
+                            break
                         h_fc = float(np.sum(m_d * p1_fc * (1.0 - p1_fc))) + 0.5 * p_pr * (1.0 - p_pr) + 1e-9
-                        st_fc = float(np.clip(g_fc / h_fc, -3.0, 3.0))
-                        delta_fc += st_fc
-                        if abs(st_fc) < 1e-6:
+                        st_fc = g_fc / h_fc
+                        a_ls = 1.0
+                        for _ls in range(25):
+                            c_fc = delta_fc + a_ls * st_fc
+                            c_nll = _nll_fc(c_fc)
+                            if c_nll <= cur_fc - 1e-4 * a_ls * g_fc * st_fc:
+                                delta_fc = c_fc
+                                cur_fc = c_nll
+                                break
+                            a_ls *= 0.5
+                        if abs(a_ls * st_fc) <= 1e-8 * (1.0 + abs(delta_fc)):
                             break
                     l2fc = float(delta_fc / np.log(2.0))
                 else:

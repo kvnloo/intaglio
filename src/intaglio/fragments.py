@@ -1192,6 +1192,39 @@ def from_fragments_fast(
     if any((not x) or ("\0" in x) for x in bc_list) or any((not x) or ("\0" in x) for x in chroms):
         raise ValueError("empty or NUL-containing barcode or chromosome name.")
 
+    # Detect valid plain (non-BGZF) gzip files and fall back cleanly to ingest_fragments();
+    # non-gzip files and malformed/truncated BGZF files still raise ValueError.
+    with open(fragments_path, "rb") as _fh_hdr:
+        _hdr = _fh_hdr.read(18)
+    _is_gzip = len(_hdr) >= 10 and _hdr[0] == 0x1F and _hdr[1] == 0x8B and _hdr[2] == 0x08
+    _is_bgzf_hdr = False
+    if _is_gzip and (_hdr[3] & 0x04) != 0 and len(_hdr) >= 16:
+        _xlen = _hdr[10] | (_hdr[11] << 8)
+        with open(fragments_path, "rb") as _fh_ex:
+            _ex_buf = _fh_ex.read(12 + _xlen)
+        _t = 12
+        while _t + 4 <= len(_ex_buf):
+            _slen = _ex_buf[_t + 2] | (_ex_buf[_t + 3] << 8)
+            if _ex_buf[_t] == ord("B") and _ex_buf[_t + 1] == ord("C") and _slen == 2:
+                _is_bgzf_hdr = True
+                break
+            _t += 4 + _slen
+    if _is_gzip and not _is_bgzf_hdr:
+        try:
+            # Verify plain-gzip CRC/EOF integrity before fallback so truncated SRA downloads fail loudly
+            with gzip.open(fragments_path, "rb") as _gz_chk:
+                while _gz_chk.read(1 << 20):
+                    pass
+            return ingest_fragments(
+                fragments_path,
+                barcodes=bc_list,
+                chrom_sizes=cs,
+                min_leaf_count=min_leaf_count,
+                leaf_bp=leaf_bp,
+            )
+        except Exception as exc:
+            raise ValueError(f"failed to read plain-gzip fragments file: {exc}") from exc
+
     bcs_flat = ("\0".join(bc_list) + "\0").encode("utf-8")
     chroms_flat = ("\0".join(chroms) + "\0").encode("utf-8")
     lens = np.ascontiguousarray([cs[c] for c in chroms], dtype=np.int64)

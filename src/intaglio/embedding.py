@@ -282,8 +282,37 @@ class IntaglioEmbedding:
 
     @property
     def doublet_posterior(self) -> np.ndarray:
-        """Backward-compatible alias returning sigmoid-mapped diploid collision score."""
-        return (1.0 / (1.0 + np.exp(-np.clip(self.doublet_collision_z - 3.0, -20.0, 20.0)))).astype(np.float32)
+        """Conjugate Normal-vs-Half-Normal Empirical-Bayes doublet posterior from allelic collision z-score.
+
+        Models H0: z ~ N(0, 1) against H1: z | mu ~ N(mu, 1), mu ~ HalfNormal(0, tau^2), with prior
+        doublet rate estimated from Benjamini-Yekutieli (2001) discovery mass (floor 1/N) and scale
+        tau^2 from the excess second moment of the BY-weighted positive tail (unit-information floor 1).
+        Strictly monotone in z (preserving exact AUROC) and identically 0 when no positive excess exists.
+        """
+        import math
+        from scipy.special import expit, log_ndtr
+        from scipy.stats import norm
+
+        z64 = np.asarray(self.doublet_collision_z, dtype=np.float64)
+        n = z64.size
+        if n == 0 or not np.any(z64 > 0.0):
+            return np.zeros(n, dtype=np.float32)
+        p = norm.sf(z64)
+        h_by = math.log(max(n, 2)) + 0.5772156649015329
+        ord_p = np.argsort(p)
+        ranks = np.arange(1, n + 1, dtype=np.float64)
+        q_s = np.minimum(1.0, np.minimum.accumulate((p[ord_p] * float(n) * h_by / ranks)[::-1])[::-1])
+        q_by = np.empty(n, dtype=np.float64)
+        q_by[ord_p] = q_s
+        w_disc = np.where(z64 > 0.0, 1.0 - q_by, 0.0)
+        pi1 = float(np.clip(np.mean(w_disc), 1.0 / float(max(n, 2)), 0.5))
+        w_sum = float(np.sum(w_disc))
+        tau2 = max(1.0, float(np.sum(w_disc * z64 * z64) / w_sum) - 1.0) if w_sum > 1e-6 else 1.0
+        r = tau2 / (1.0 + tau2)
+        sr = math.sqrt(r)
+        log_bf = math.log(2.0) - 0.5 * math.log(1.0 + tau2) + 0.5 * r * (z64 * z64) + log_ndtr(sr * z64)
+        log_odds = math.log(pi1 / (1.0 - pi1)) + log_bf
+        return expit(log_odds).astype(np.float32)
 
     def transform(
         self,

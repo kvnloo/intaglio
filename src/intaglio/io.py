@@ -209,6 +209,103 @@ def load_chrom_sizes(path: str | Path, canonical_only: bool = True) -> Dict[str,
     return canon_out if canon_out else all_out
 
 
+def _parse_gtf_attr(attr: str, key: str) -> Optional[str]:
+    m = re.search(rf'(?:^|;\s*){re.escape(key)}\s+"([^"]+)"', attr)
+    if m is not None:
+        return m.group(1)
+    m2 = re.search(rf'(?:^|;\s*){re.escape(key)}=([^;\s]+)', attr)
+    return m2.group(1) if m2 is not None else None
+
+
 def load_tss_table(path: str | Path) -> pd.DataFrame:
-    """Load GENCODE/Ensembl TSS table (chrom, tss, gene_start, gene_end, strand, gene_name)."""
-    return pd.read_csv(path, sep="\t")
+    """Load a GENCODE/Ensembl TSS table from either a TSV file or a GTF / GTF.gz annotation.
+
+    Returns a DataFrame with at least ``chrom, tss, gene_start, gene_end, strand, gene_name``
+    using 0-based coordinates (``tss = start - 1`` on ``+`` strand, ``end - 1`` on ``-`` strand).
+    """
+    import gzip
+
+    if not isinstance(path, (str, Path)):
+        df = pd.read_csv(path, sep="\t")
+        if "tss" not in df.columns or "chrom" not in df.columns:
+            raise ValueError("TSS table must contain 'chrom', 'tss', and 'gene_name' columns.")
+        return df
+    p = Path(path)
+    low = p.name.lower()
+    is_gtf = low.endswith((".gtf", ".gtf.gz", ".gff", ".gff.gz", ".gff3", ".gff3.gz"))
+    if not is_gtf:
+        opener = gzip.open if low.endswith(".gz") else open
+        with opener(p, "rt", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if not ln or ln.startswith("#"):
+                    continue
+                parts = ln.rstrip("\r\n").split("\t")
+                if len(parts) == 9 and parts[6] in ("+", "-", ".") and parts[3].isdigit() and parts[4].isdigit():
+                    is_gtf = True
+                break
+    if not is_gtf:
+        return pd.read_csv(p, sep="\t")
+
+    opener = gzip.open if low.endswith(".gz") else open
+    gene_rows: List[Tuple[str, int, int, int, str, str, str, str]] = []
+    tx_bounds: Dict[str, Tuple[str, int, int, str, str, str]] = {}
+    with opener(p, "rt", encoding="utf-8", errors="replace") as fh:
+        for ln in fh:
+            if not ln or ln.startswith("#"):
+                continue
+            parts = ln.rstrip("\r\n").split("\t")
+            if len(parts) < 9:
+                continue
+            ftype = parts[2]
+            is_gene_feat = (ftype == "gene" or ftype.endswith("_gene") or ftype == "pseudogene")
+            if not is_gene_feat and ftype not in ("transcript", "mRNA"):
+                continue
+            chrom = parts[0]
+            try:
+                g_start = max(0, int(parts[3]) - 1)
+                g_end = int(parts[4])
+            except ValueError:
+                continue
+            strand = parts[6] if parts[6] in ("+", "-") else "+"
+            attr = parts[8]
+            gid = _parse_gtf_attr(attr, "gene_id") or _parse_gtf_attr(attr, "ID") or ""
+            gname = (
+                _parse_gtf_attr(attr, "gene_name")
+                or _parse_gtf_attr(attr, "gene")
+                or _parse_gtf_attr(attr, "Name")
+                or gid
+            )
+            if not gname:
+                continue
+            gtype = (
+                _parse_gtf_attr(attr, "gene_type")
+                or _parse_gtf_attr(attr, "gene_biotype")
+                or _parse_gtf_attr(attr, "biotype")
+                or ""
+            )
+            if is_gene_feat:
+                tss = g_start if strand == "+" else max(0, g_end - 1)
+                gene_rows.append((chrom, tss, g_start, g_end, strand, gname, gid, gtype))
+            elif not gene_rows:
+                # Key strictly by (gid/gname, chrom, strand) so paralogs across chromosomes/strands never merge
+                key = (gid or gname, chrom, strand)
+                tx_bounds.setdefault(key, []).append((g_start, g_end, gname, gid, gtype))
+
+    if not gene_rows and tx_bounds:
+        for (_k, chrom, strand), spans in tx_bounds.items():
+            # Split distant disjoint loci (> 1 Mb gap) on the same chromosome into separate gene entries
+            spans.sort(key=lambda x: (x[0], x[1]))
+            cur_s, cur_e, cur_gn, cur_gid, cur_gt = spans[0]
+            for gs, ge, gn, gi, gt in spans[1:]:
+                if gs - cur_e > 1_000_000:
+                    tss = cur_s if strand == "+" else max(0, cur_e - 1)
+                    gene_rows.append((chrom, tss, cur_s, cur_e, strand, cur_gn, cur_gid, cur_gt))
+                    cur_s, cur_e, cur_gn, cur_gid, cur_gt = gs, ge, gn, gi, gt
+                else:
+                    if ge > cur_e:
+                        cur_e = ge
+            tss = cur_s if strand == "+" else max(0, cur_e - 1)
+            gene_rows.append((chrom, tss, cur_s, cur_e, strand, cur_gn, cur_gid, cur_gt))
+
+    cols = ["chrom", "tss", "gene_start", "gene_end", "strand", "gene_name", "gene_id", "gene_type"]
+    return pd.DataFrame(gene_rows, columns=cols)

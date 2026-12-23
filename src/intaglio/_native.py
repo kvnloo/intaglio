@@ -106,6 +106,22 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.intaglio_scan_pwm_one.restype = ctypes.c_int32
 
+    if hasattr(lib, "intaglio_link_chr_alltrans"):
+        lib.intaglio_link_chr_alltrans.argtypes = [
+            c_i64_p, c_i32_p,
+            c_i32_p, ctypes.c_int32,
+            c_i32_p, ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_int32,
+            c_f64_p, c_f64_p, c_f64_p,
+            c_f64_p, c_f64_p, ctypes.c_int32,
+            c_f64_p, c_f64_p, ctypes.c_double,
+            c_i32_p, c_i32_p, c_i32_p, c_i32_p,
+            c_f64_p, c_f64_p, c_f64_p,
+            c_f64_p, c_f64_p, c_i32_p,
+            c_f64_p, c_f64_p, c_i64_p,
+        ]
+        lib.intaglio_link_chr_alltrans.restype = None
+
     if hasattr(lib, "intaglio_aj2_draw"):
         vp = ctypes.c_void_p
         ci = ctypes.c_int32
