@@ -182,6 +182,8 @@ def _fit_compact_opk_transform(
     for s0, s1, Xc in _iter_chunks():
         Xc64 = Xc.astype(np.float64, copy=True)
         Xc64.sum_duplicates()
+        if Xc64.nnz > 0 and float(Xc64.data.min()) <= 0.0:
+            Xc64.eliminate_zeros()
         dc = np.asarray(Xc64.sum(axis=1)).ravel()
         d_cell[s0:s1] = dc
         inv_d = np.where(dc > 0.0, 1.0 / np.maximum(dc, 1.0), 0.0)
@@ -431,6 +433,9 @@ def fit_embedding(
 
     n_cells, n_input_leaves = dataset.X_leaf.shape
     X_csr = dataset.X_leaf.tocsr() if isinstance(dataset.X_leaf, CompactChromatinStore) else _coerce_to_csr(dataset.X_leaf, copy=False)
+    if X_csr.nnz > 0 and X_csr.dtype.kind in "buif" and float(X_csr.data.min()) == 0.0:
+        X_csr = X_csr.copy()
+        X_csr.eliminate_zeros()
     if X_csr.nnz == 0 or n_cells < 2 or n_input_leaves < 2:
         doublet_z = _compute_diploid_collision_score(dataset.cell_collisions, dataset.cell_nfrag)
         return IntaglioEmbedding(
@@ -540,7 +545,7 @@ def fit_embedding(
         sig_bio = np.concatenate(sig_parts)[:k_star] if sig_parts else np.maximum(ev_all[:k_star] - tau_edge, 0.0)
 
     opk_W, opk_b = _fit_compact_opk_transform(
-        dataset.X_leaf,
+        dataset.X_leaf if isinstance(dataset.X_leaf, CompactChromatinStore) else X_csr,
         Z_f32,
         batch_labels=batch_arr.tolist() if batch_arr is not None else None,
     )

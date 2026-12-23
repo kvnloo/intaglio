@@ -273,9 +273,12 @@ def link_enhancers_to_genes(
     # Binary element-accessibility indicator B_el = (X_el > 0) eliminates diploid/PCR single-cell
     # leverage spikes, and exact conditional Poisson GLR on variance-stabilized log1p-CPM gene activity
     # eliminates zero-inflation left-skewness and Cauchy-Schwarz variance self-cancellation!
-    B_el = X_el.copy()
-    if B_el.nnz > 0:
-        B_el.data = np.ones_like(B_el.data, dtype=np.float32)
+    if X_el.nnz > 0 and not X_el.has_canonical_format:
+        X_el_canon = X_el.copy()
+        X_el_canon.sum_duplicates()
+        B_el = (X_el_canon > 0).astype(np.float32)
+    else:
+        B_el = (X_el > 0).astype(np.float32)
 
     def _signed_pois_glr(K: np.ndarray, E: np.ndarray) -> np.ndarray:
         K_c = np.maximum(K, 0.0)
