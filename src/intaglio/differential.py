@@ -547,16 +547,13 @@ def differential_accessibility(
         if lidx.size == 0:
             continue
         st = dataset.leaf_start_bp[lidx].astype(np.int64)
-        wd = dataset.leaf_width_bp[lidx].astype(np.int64)
         ord_l = np.argsort(st)
-        lidx = lidx[ord_l]; st = st[ord_l]; wd = wd[ord_l]
-        en = st + wd
-        pref_max_en = np.maximum.accumulate(en)
+        lidx = lidx[ord_l]; st = st[ord_l]
         gb = (st // base_step).astype(np.int64)
         g_min = int(gb.min())
         gb_rel = (gb - g_min).astype(np.int32)
         n_grid = int(gb_rel.max()) + 1
-        chr_meta.append((cid, cname, lidx, st, en, pref_max_en, gb_rel, g_min, n_grid))
+        chr_meta.append((cid, cname, lidx, st, gb_rel, g_min, n_grid))
 
     def _cell_group_sums(c_is_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, float]:
         """Zero-copy O(nnz) CSR group sums using indicator @ X (never copies the full matrix!)."""
@@ -754,7 +751,7 @@ def differential_accessibility(
 
         records = []
         cell_pending = []
-        for cid, cname, lidx, st, en, pref_max_en, gb_rel, g_min, n_grid in chr_meta:
+        for cid, cname, lidx, st, gb_rel, g_min, n_grid in chr_meta:
             cA = cnt_A_leaf[lidx]
             cAB = cnt_AB_leaf[lidx]
             if float(cAB.sum()) < 3.0:
@@ -787,7 +784,7 @@ def differential_accessibility(
                 st_bp = int((int(sb) + g_min) * base_step)
                 en_bp = int((int(eb) + g_min) * base_step)
                 width_bp = max(base_step, en_bp - st_bp)
-                l0 = int(np.searchsorted(pref_max_en, st_bp, side="right"))
+                l0 = int(np.searchsorted(st, st_bp, side="left"))
                 l1 = int(np.searchsorted(st, en_bp, side="left"))
                 if l1 <= l0:
                     continue
