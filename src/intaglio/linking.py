@@ -67,25 +67,29 @@ def link_enhancers_to_genes(
                 ord_c = np.argsort(st_c)
                 lidx = lidx[ord_c]; st_c = st_c[ord_c]
                 en_c = st_c + dataset.leaf_width_bp[lidx].astype(np.int64)
-                chr_leaves[cid] = (lidx, st_c, np.maximum.accumulate(en_c))
+                chr_leaves[cid] = (lidx, st_c, en_c, np.maximum.accumulate(en_c), bool(np.all(en_c > st_c)))
 
         for row in elements_df.itertuples(index=False):
             ch = str(row.chrom)
             if ch not in chr_to_cid or chr_to_cid[ch] not in chr_leaves:
                 continue
             cid = chr_to_cid[ch]
-            lidx, st_c, pmax_e = chr_leaves[cid]
-            i0 = int(np.searchsorted(pmax_e, int(row.start), side="right"))
+            lidx, st_c, en_c, pmax_e, all_pos = chr_leaves[cid]
+            st_q = int(row.start)
+            i0 = int(np.searchsorted(pmax_e, st_q, side="right"))
             i1 = int(np.searchsorted(st_c, int(row.end), side="left"))
             if i1 <= i0:
                 continue
+            iv = lidx[i0:i1] if (all_pos and int(st_c[i0]) >= st_q) else lidx[i0 + np.flatnonzero(en_c[i0:i1] > st_q)]
+            if iv.size == 0:
+                continue
             eid = len(el_cids)
             el_cids.append(cid)
-            el_st.append(int(row.start))
+            el_st.append(st_q)
             el_en.append(int(row.end))
-            el_gc_list.append(float(dataset.leaf_gc[lidx[i0:i1]].mean()))
-            rows_m.append(lidx[i0:i1].astype(np.int32))
-            cols_m.append(np.full(i1 - i0, eid, dtype=np.int32))
+            el_gc_list.append(float(dataset.leaf_gc[iv].mean()))
+            rows_m.append(iv.astype(np.int32))
+            cols_m.append(np.full(iv.size, eid, dtype=np.int32))
         if not el_cids:
             return pd.DataFrame(columns=_EMPTY_LINK_COLS)
         M_el = sp.csc_matrix(
@@ -121,13 +125,14 @@ def link_enhancers_to_genes(
     if n_el < 5:
         return pd.DataFrame(columns=_EMPTY_LINK_COLS)
 
-    ord_el = np.lexsort((el_st, el_cids))
+    el_mid = el_st + ((el_en - el_st) >> 1)
+    ord_el = np.lexsort((el_en, el_st, el_mid, el_cids))
     X_el = X_el[:, ord_el].tocsc()
     el_cids = el_cids[ord_el]
     el_st = el_st[ord_el]
     el_en = el_en[ord_el]
+    el_mid = el_mid[ord_el]
     el_gc = el_gc[ord_el]
-    el_mid = el_st + ((el_en - el_st) >> 1)
 
     el_tot = np.asarray(X_el.sum(axis=0)).ravel().astype(np.float64)
     pi_el_full = el_tot / tot_depth_full
@@ -195,7 +200,7 @@ def link_enhancers_to_genes(
                 ord_c = np.argsort(st_c)
                 lidx = lidx[ord_c]; st_c = st_c[ord_c]
                 en_c = st_c + dataset.leaf_width_bp[lidx].astype(np.int64)
-                chr_l[cid] = (lidx, st_c, np.maximum.accumulate(en_c))
+                chr_l[cid] = (lidx, st_c, en_c, np.maximum.accumulate(en_c), bool(np.all(en_c > st_c)))
 
         rows_t, cols_t = [], []
         cand_genes = []
@@ -205,15 +210,19 @@ def link_enhancers_to_genes(
                 continue
             cid = chr_to_cid[ch]
             tpos = int(row.tss)
-            lidx, st_c, pmax_e = chr_l[cid]
-            i0 = int(np.searchsorted(pmax_e, tpos - 1000, side="right"))
+            lidx, st_c, en_c, pmax_e, all_pos = chr_l[cid]
+            lo = tpos - 1000
+            i0 = int(np.searchsorted(pmax_e, lo, side="right"))
             i1 = int(np.searchsorted(st_c, tpos + 1000, side="left"))
             if i1 <= i0:
                 continue
+            iv = lidx[i0:i1] if (all_pos and int(st_c[i0]) >= lo) else lidx[i0 + np.flatnonzero(en_c[i0:i1] > lo)]
+            if iv.size == 0:
+                continue
             gid = len(cand_genes)
             cand_genes.append((str(row.gene_name), cid, tpos, gid))
-            rows_t.append(lidx[i0:i1].astype(np.int32))
-            cols_t.append(np.full(i1 - i0, gid, dtype=np.int32))
+            rows_t.append(iv.astype(np.int32))
+            cols_t.append(np.full(iv.size, gid, dtype=np.int32))
         if not cand_genes:
             return pd.DataFrame(columns=_EMPTY_LINK_COLS)
         M_tss = sp.csc_matrix(
