@@ -564,7 +564,8 @@ def test_single_motif_deviation_calibration_and_continuous_p_bind():
     zf = rng.standard_normal(n_bg + 1); zv = rng.standard_normal(n_bg + 1); za = rng.standard_normal(n_bg + 1)
     zf[0], zv[0], za[0] = 6.0, 5.0, 8.0
     qv = np.minimum(1.0, _norm.sf(zf) * (n_bg + 1) * np.log(n_bg + 1))
-    pb, _ = _compute_sbb_binding_posterior(zf, zv, za, qv, np.ones(n_bg + 1, bool), np.full(n_bg + 1, 20.0))
+    cl = np.ones(n_bg + 1, bool); cl[0] = False
+    pb, _ = _compute_sbb_binding_posterior(zf, zv, za, qv, cl, np.full(n_bg + 1, 20.0))
     assert pb[0] > 0.80 and pb[1:].mean() < 0.05
 
 
@@ -652,7 +653,8 @@ def test_sparse_low_count_linking_null_and_deconvolved_p_bind_separation():
 
     zf2 = np.concatenate([[5.5, -0.8], zf]); zv2 = np.concatenate([[4.0, -0.2], zv]); za2 = np.concatenate([[12.0, 12.0], za])
     qv2 = np.minimum(1.0, _norm.sf(zf2) * (n_bg + 2) * np.log(n_bg + 2))
-    pb2, _ = _compute_sbb_binding_posterior(zf2, zv2, za2, qv2, np.ones(n_bg + 2, bool), np.full(n_bg + 2, 20.0))
+    cl2 = np.ones(n_bg + 2, bool); cl2[:2] = False
+    pb2, _ = _compute_sbb_binding_posterior(zf2, zv2, za2, qv2, cl2, np.full(n_bg + 2, 20.0))
     assert pb2[0] >= 0.70, f"Lone strong bound site p_bind clipped too low: {pb2[0]:.3f}"
     assert pb2[1] <= 0.05, f"Unbound open-dome site falsely scored high p_bind: {pb2[1]:.3f}"
 
@@ -720,7 +722,8 @@ def test_p_bind_nan_and_extreme_outlier_robustness():
     zv = np.zeros_like(zf)
     za = np.concatenate([[0.0, 0.0, 12.0, 12.0, 12.0, 12.0], np.zeros_like(bg)])
     qv = np.concatenate([[np.nan, np.inf, 1e-20, 1e-12, 1e-8, 1e-5], np.ones_like(bg)])
-    pb, occ = _compute_sbb_binding_posterior(zf, zv, za, qv, np.ones(zf.size, bool), np.full(zf.size, 20.0))
+    cl = np.ones(zf.size, bool); cl[:6] = False
+    pb, occ = _compute_sbb_binding_posterior(zf, zv, za, qv, cl, np.full(zf.size, 20.0))
     assert np.all(np.isfinite(pb)) and np.all(np.isfinite(occ))
     assert pb[0] <= 0.05 and pb[1] <= 0.05 and occ[0] == 0.0 and occ[1] == 0.0
     assert pb[2] >= 0.99 and pb[3] >= 0.99 and pb[4] >= 0.95 and pb[5] >= 0.90
@@ -4027,6 +4030,8 @@ def test_nfr_partition_kernel_double_parity_and_motif_kl_zero_prob():
 
     for W in (1, 6, 8, 9, 12, 19, 33):
         lo_f = rng.normal(-1.5, 1.8, size=(W, 4)).astype(np.float32)
+        if W >= 6:
+            lo_f[0, 3] = -np.inf  # hard-zero base entry exercises -inf parity in both kernels
         lo_r = np.ascontiguousarray(lo_f[::-1, ::-1], dtype=np.float32)
         for L_nfr in (80, 150, 1500):
             ref = _nfr_partition_sites_numpy(lut, ctrs, lo_f, lo_r, L_nfr)
@@ -4086,7 +4091,7 @@ def test_closed_polya_repeats_and_cell_mask_empty_closed_footprints(tmp_path):
         prob18[j, b] = 0.985
     lo18 = np.log2(prob18 / 0.25)
     max_s18 = float(lo18.max(1).sum())
-    mot18 = MotifPWM("STRICT18", "STRICT18", prob18, lo18, np.sum(prob18 * lo18, axis=1), max_s18, max_s18 - 0.5)
+    mot18 = MotifPWM("STRICT22", "STRICT22", prob18, lo18, np.sum(prob18 * lo18, axis=1), max_s18, max_s18 - 0.5)
     cons18 = "".join("ACGT"[int(np.argmax(prob18[j]))] for j in range(22))
     b18_ctrs = np.arange(180_000, 180_000 + 20 * 6_000, 6_000)
     u18_ctrs = np.arange(183_000, 183_000 + 20 * 6_000, 6_000)
@@ -4132,7 +4137,7 @@ def test_closed_polya_repeats_and_cell_mask_empty_closed_footprints(tmp_path):
     ds = intaglio.ingest_fragments(fp_p, barcodes=bcs, chrom_sizes={"chr1": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh")
     tn5 = intaglio.fit_tn5_bias_model(ds, fasta_path=fa_p)
 
-    # Closed poly-A repeats must not silence open bound sites bound open calls despite dense closed 30-bp poly-A tracts, with 0 closed/unbound calls
+    # Closed 30-bp poly-A repeats must not silence open bound sites or shift their p_bind, with 0 closed/unbound calls
     df8, _ = intaglio.footprint_tfs(ds, tn5, [mot8])
     c8 = df8["center"].to_numpy(int)
     pb8 = df8["p_bind"].to_numpy(float)
@@ -4144,7 +4149,36 @@ def test_closed_polya_repeats_and_cell_mask_empty_closed_footprints(tmp_path):
     assert int((pb8[is_u8] >= 0.5).sum()) == 0
     assert int((pb8[cl8] >= 0.5).sum()) == 0
 
-    # 20% cell_mask subset with strictly 0 closed controls (STRICT18) recovers bound calls with 0 unbound calls
+    # Decoupled closed-control invariance (genuinely FAILS on v0.9.0 and on coupled closed-sequence mutants!):
+    from intaglio.footprinting import _compute_sbb_binding_posterior
+    rng_dc = np.random.default_rng(77)
+    n_c_dc = 200
+    zf_dc = np.concatenate([np.full(10, 4.2), rng_dc.normal(0.0, 0.5, n_c_dc)])
+    zv_dc = np.concatenate([np.full(10, 3.0), rng_dc.normal(0.0, 0.5, n_c_dc)])
+    za_dc = np.concatenate([np.full(10, 3.5), rng_dc.normal(0.0, 0.5, n_c_dc)])
+    zb_dc = np.concatenate([np.full(10, 3.2), rng_dc.normal(0.0, 0.5, n_c_dc)])
+    sc_dc = np.concatenate([np.full(10, 4.5), rng_dc.normal(0.5, 0.4, n_c_dc)])
+    q_dc = np.concatenate([np.full(10, 1e-4), np.ones(n_c_dc)])
+    cl_dc = np.concatenate([np.zeros(10, bool), np.ones(n_c_dc, bool)])
+    m_dc = np.full(10 + n_c_dc, 40.0)
+    seq_clean = np.concatenate([np.full(10, 2.0), np.zeros(n_c_dc)])
+    seq_polya = np.concatenate([np.full(10, 2.0), np.full(n_c_dc, 12.0)])
+    pb_clean, _ = _compute_sbb_binding_posterior(zf_dc, zv_dc, za_dc, q_dc, cl_dc, m_dc, z_abs=zb_dc, s_chrom=sc_dc, seq_term=seq_clean)
+    pb_polya, _ = _compute_sbb_binding_posterior(zf_dc, zv_dc, za_dc, q_dc, cl_dc, m_dc, z_abs=zb_dc, s_chrom=sc_dc, seq_term=seq_polya)
+    assert float(np.max(np.abs(pb_clean[:10] - pb_polya[:10]))) == 0.0
+    assert float(np.min(pb_polya[:10])) >= 0.70 and float(np.max(pb_polya[10:])) <= 0.05
+    # Verify pure min(z_rel, z_abs) without w_abs jump on n_closed=0 vs n_closed=200 (neutral controls)
+    pb_0cl, _ = _compute_sbb_binding_posterior(zf_dc[:10], zv_dc[:10], za_dc[:10], q_dc[:10], np.zeros(10, bool), m_dc[:10], z_abs=np.full(10, 0.5), s_chrom=sc_dc[:10], seq_term=seq_clean[:10])
+    pb_200cl, _ = _compute_sbb_binding_posterior(
+        np.concatenate([zf_dc[:10], np.zeros(200)]), np.concatenate([zv_dc[:10], np.zeros(200)]),
+        np.concatenate([za_dc[:10], np.zeros(200)]), np.concatenate([q_dc[:10], np.ones(200)]),
+        np.concatenate([np.zeros(10, bool), np.ones(200, bool)]), np.full(210, 40.0),
+        z_abs=np.concatenate([np.full(10, 0.5), np.zeros(200)]),
+        s_chrom=np.concatenate([sc_dc[:10], np.zeros(200)]), seq_term=seq_clean,
+    )
+    assert float(np.max(np.abs(pb_0cl - pb_200cl[:10]))) < 1e-12
+
+    # 20% cell_mask subset with strictly 0 closed controls (STRICT22) recovers bound calls with 0 unbound calls
     sub_mask = np.arange(20) < 4  # 20% of cells
     df18, _ = intaglio.footprint_tfs(ds, tn5, [mot18], cell_mask=sub_mask, calibrate_to_genome_gc=False)
     c18 = df18["center"].to_numpy(int)
@@ -4156,7 +4190,7 @@ def test_closed_polya_repeats_and_cell_mask_empty_closed_footprints(tmp_path):
     assert int((pb18[is_u18] >= 0.5).sum()) == 0
 
     # End-to-end asymmetric Motif-RC parity must be bit-exact 0.0
-    mot18_rc = MotifPWM("STRICT18", "STRICT18", prob18[::-1, ::-1].copy(), lo18[::-1, ::-1].copy(), mot18.ic[::-1].copy(), mot18.max_score, mot18.threshold)
+    mot18_rc = MotifPWM("STRICT22", "STRICT22", prob18[::-1, ::-1].copy(), lo18[::-1, ::-1].copy(), mot18.ic[::-1].copy(), mot18.max_score, mot18.threshold)
     df18_rc, _ = intaglio.footprint_tfs(ds, tn5, [mot18_rc], cell_mask=sub_mask, calibrate_to_genome_gc=False)
     a18 = df18.sort_values("center").reset_index(drop=True)
     b18 = df18_rc.sort_values("center").reset_index(drop=True)
@@ -4255,3 +4289,146 @@ def test_v0100_asymmetric_motif_rc_and_store_backed_cell_mask(tmp_path):
     assert sm["center"].equals(sd["center"])
     assert float(np.max(np.abs(sm["z_diff"].to_numpy(float) - sd["z_diff"].to_numpy(float)))) == 0.0
     assert float(np.max(np.abs(tf_mem["z_tf_diff"].to_numpy(float) - tf_disk["z_tf_diff"].to_numpy(float)))) == 0.0
+
+
+def test_v0110_linking_strong_p_monotonicity_and_cpp_py_parity():
+    """Verify forward contiguous super-block scan bound prevents strong-p split self-collapse and keeps C++/Python parity."""
+    import ctypes
+    from intaglio import linking as LK
+    from intaglio._native import get_native_lib
+
+    rng = np.random.default_rng(7)
+    p_bg = rng.uniform(0.01, 0.5, 9998).astype(np.float32)
+    z_all = np.concatenate([[6.0, 5.5], rng.uniform(0.1, 2.0, 9998)]).astype(np.float32)
+    w_all = np.ones(10_000, dtype=np.float32)
+
+    vals = []
+    lib = get_native_lib()
+    for p0 in (6.5e-8, 6.0e-8, 5.0e-8, 2.0e-8, 1.0e-8):
+        p_arr = np.concatenate([[np.float32(p0), np.float32(7.0e-8)], p_bg]).astype(np.float32)
+        q_py, pl_py, ord_py = LK._bh_and_grenander_py(p_arr, z_all, w_all, 20_000, alpha=0.05, return_order=True)
+        vals.append(float(pl_py[0]))
+        if lib is not None and hasattr(lib, "intaglio_bh_and_grenander_f32"):
+            q_c = np.empty_like(q_py)
+            pl_c = np.empty_like(pl_py)
+            ord_c = np.empty(p_arr.size, dtype=np.int32)
+            rc = lib.intaglio_bh_and_grenander_f32(
+                p_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                z_all.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                w_all.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_int64(p_arr.size),
+                ctypes.c_double(20_000.0),
+                ctypes.c_double(0.05),
+                q_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                pl_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ord_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+            assert rc == 0
+            assert float(np.max(np.abs(q_c - q_py))) <= 1e-6
+            assert float(np.max(np.abs(pl_c - pl_py))) <= 1e-6
+            assert np.array_equal(ord_c, ord_py.astype(np.int32))
+    assert min(vals) >= 0.95, f"Strong-p single-block split collapsed p_link[0]: {vals}"
+    for a, b in zip(vals, vals[1:]):
+        assert b >= a - 1e-6, f"p_link[0] decreased as p0 strengthened: {vals}"
+
+
+def test_v0110_linking_sparse_10k_scaffold_memory_and_exact_parity():
+    """Verify sparse scaffold distance-prior histogram handles 10,000 scaffolds in tiny memory without dense 2.2 GB allocation."""
+    import tracemalloc
+    rng = np.random.default_rng(1101)
+    n_cells = 120
+    n_scaf = 10_000
+    chroms_list = [f"scaf_{i}" for i in range(n_scaf)]
+    el_ch = np.array([f"scaf_{i % 3}" for i in range(90)] + chroms_list, dtype=object)
+    el_st = np.concatenate([
+        np.tile(np.arange(1_000, 31_000, 1_000, dtype=np.int64), 3),
+        np.full(n_scaf, 5_000, dtype=np.int64),
+    ])
+    el_wi = np.full(el_st.size, 500, dtype=np.int64)
+    n_el = el_st.size
+    Xa_rnd = sp.random(n_cells, n_el, density=0.02, format="coo", random_state=rng, dtype=np.float32)
+    r_one = rng.integers(0, n_cells, size=n_el, dtype=np.int32)
+    c_one = np.arange(n_el, dtype=np.int32)
+    Xa = sp.coo_matrix((np.concatenate([rng.integers(1, 4, size=Xa_rnd.nnz).astype(np.float32), np.ones(n_el, dtype=np.float32)]),
+                        (np.concatenate([Xa_rnd.row, r_one]), np.concatenate([Xa_rnd.col, c_one]))),
+                       shape=(n_cells, n_el), dtype=np.float32).tocsr()
+    Xr = sp.random(n_cells, 6, density=0.3, format="csc", random_state=rng, dtype=np.float32)
+    Xr.data[:] = rng.integers(1, 5, size=Xr.nnz).astype(np.float32)
+    genes = np.array([f"G{i}" for i in range(6)], dtype=object)
+    tss = pd.DataFrame({
+        "gene_name": genes,
+        "chrom": [f"scaf_{i % 3}" for i in range(6)],
+        "tss": [10_000 + 500 * i for i in range(6)],
+    })
+    ds = intaglio.from_tile_matrix(Xa, el_ch, el_st, el_wi, min_leaf_count=1)
+    assert len(ds.chroms) == n_scaf
+    tracemalloc.start()
+    lk = intaglio.link_enhancers_to_genes(ds, tss, rna_counts=Xr, rna_gene_names=genes, embedding=None, max_cis_bp=1_000_000)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_bytes < 150 * 1024 * 1024, f"10,000-scaffold linking peaked at {peak_bytes / 1e6:.1f} MB (expected < 150 MB vs 2.2 GB dense)"
+    assert isinstance(lk, pd.DataFrame) and len(lk) > 0
+
+
+def test_v0110_footprinting_kl_motif_rc_exact_zero_and_sorted_brentq():
+    """Verify _motif_kl_nats is bit-identical under Motif-RC and sorted brentq gives exact 0.0 site-order invariance."""
+    from intaglio.footprinting import _motif_kl_nats, _compute_sbb_binding_posterior
+    from intaglio.io import MotifPWM
+
+    rng = np.random.default_rng(2026)
+    for W in (7, 12, 19, 25):
+        p = rng.dirichlet(np.full(4, 0.5), size=W)
+        lo = np.log2(np.maximum(p, 1e-12) / 0.25)
+        m_f = MotifPWM(f"M{W}", f"M{W}", p, lo, np.zeros(W), float(lo.max(1).sum()), 0.0)
+        m_r = MotifPWM(f"M{W}", f"M{W}", p[::-1, ::-1].copy(), lo[::-1, ::-1].copy(), np.zeros(W), float(lo.max(1).sum()), 0.0)
+        assert _motif_kl_nats(m_f) == _motif_kl_nats(m_r), f"Motif-RC KL diff at W={W}"
+
+    n = 400
+    zf = rng.normal(0.0, 2.0, n); zv = rng.normal(0.0, 2.0, n); za = rng.normal(0.0, 2.0, n)
+    zb = rng.normal(0.0, 2.0, n); sc = rng.normal(1.0, 1.5, n); sq = rng.normal(0.0, 1.0, n)
+    qv = rng.uniform(1e-6, 1.0, n); cl = rng.random(n) < 0.6; ma = np.full(n, 30.0)
+    pb1, _ = _compute_sbb_binding_posterior(zf, zv, za, qv, cl, ma, z_abs=zb, s_chrom=sc, seq_term=sq)
+    perm = rng.permutation(n)
+    pb2, _ = _compute_sbb_binding_posterior(zf[perm], zv[perm], za[perm], qv[perm], cl[perm], ma[perm], z_abs=zb[perm], s_chrom=sc[perm], seq_term=sq[perm])
+    assert float(np.max(np.abs(pb1[perm] - pb2))) == 0.0
+
+
+def test_v0110_darwin_dylib_loader_resolution(monkeypatch, tmp_path):
+    """Verify _native.get_native_lib resolves bundled and cached .dylib paths under simulated macOS (Darwin)."""
+    import platform as _plat
+    from intaglio import _native as NAT
+
+    monkeypatch.setattr(_plat, "system", lambda: "Darwin")
+    monkeypatch.setattr(NAT, "_LIB", None)
+    monkeypatch.setattr(NAT, "_TRIED", False)
+
+    seen_paths = []
+    sentinel = object()
+
+    def _fake_try_load(path):
+        seen_paths.append(Path(path).name)
+        if Path(path).name.endswith(".dylib"):
+            return sentinel
+        return None
+
+    monkeypatch.setattr(NAT, "_try_load", _fake_try_load)
+    lib = NAT.get_native_lib(compile_if_missing=False)
+    assert lib is sentinel
+    assert "libintaglio_core.dylib" in seen_paths
+
+    # Also verify cache compilation path selects .dylib extension under Darwin when no bundled lib exists
+    seen_cache = []
+    monkeypatch.setattr(NAT, "_LIB", None)
+    monkeypatch.setattr(NAT, "_TRIED", False)
+    monkeypatch.setenv("INTAGLIO_CACHE_DIR", str(tmp_path / "cache"))
+
+    def _fake_try_load_cache(path):
+        seen_cache.append(Path(path).name)
+        if Path(path).name.startswith("libintaglio_core_") and Path(path).name.endswith(".dylib"):
+            return sentinel
+        return None
+
+    monkeypatch.setattr(NAT, "_try_load", _fake_try_load_cache)
+    lib2 = NAT.get_native_lib(compile_if_missing=True)
+    assert lib2 is sentinel
+    assert any(n.startswith("libintaglio_core_") and n.endswith(".dylib") for n in seen_cache), f"Expected cached .dylib probe, saw {seen_cache}"

@@ -147,40 +147,48 @@ def _bh_and_grenander_py(
         cur_F = float(e_r) / M
         dp = max(pv - prev_p, 1e-15)
         df_v = cur_F - prev_F
-        seg = [dp, df_v, float(s_r), float(e_r)]
+        seg = [dp, df_v, float(s_r), float(e_r), prev_p, pv]
         while stk and (stk[-1][1] / stk[-1][0]) <= (seg[1] / seg[0]):
             top = stk.pop()
             seg[0] += top[0]
             seg[1] += top[1]
             seg[2] = top[2]
+            seg[4] = top[4]
         stk.append(seg)
         prev_p = pv
         prev_F = cur_F
     if prev_p < 1.0:
         dp = max(1.0 - prev_p, 1e-15)
         df_v = 1.0 - prev_F
-        seg = [dp, df_v, float(n_cand), float(n_cand)]
+        seg = [dp, df_v, float(n_cand), float(n_cand), prev_p, 1.0]
         while stk and (stk[-1][1] / stk[-1][0]) <= (seg[1] / seg[0]):
             top = stk.pop()
             seg[0] += top[0]
             seg[1] += top[1]
             seg[2] = top[2]
+            seg[4] = top[4]
         stk.append(seg)
 
+    blks = [(s[0], int(s[2]), min(int(s[3]), n_cand), s[4], s[5]) for s in stk if min(int(s[3]), n_cand) > int(s[2])]
+    n_blks = len(blks)
     b_sr: List[int] = []
     b_er: List[int] = []
     b_lf: List[float] = []
     b_wt: List[float] = []
-    for dp_s, _df_s, sr_f, er_f in stk:
-        sr_i = int(sr_f)
-        er_i = min(int(er_f), n_cand)
-        k_cnt = er_i - sr_i
-        if k_cnt <= 0:
-            continue
-        k_blk = float(k_cnt)
+    for bi, (dp_s, sr_i, er_i, p_start, _p_end) in enumerate(blks):
+        k_blk = float(er_i - sr_i)
         e_blk = M * dp_s
         rate_ratio = min(1.0, e_blk / k_blk)
         p_fluct = min(1.0, M * _gammainc_p_exact(k_blk, e_blk)) if e_blk > 0.0 else 0.0
+        for bj in range(bi + 1, n_blks):
+            k_sup = float(blks[bj][2] - sr_i)
+            dp_sup = max(blks[bj][4] - p_start, 1e-15)
+            e_sup = M * dp_sup
+            if e_sup >= k_sup:
+                break
+            pf_sup = min(1.0, M * _gammainc_p_exact(k_sup, e_sup))
+            if pf_sup < p_fluct:
+                p_fluct = pf_sup
         b_sr.append(sr_i)
         b_er.append(er_i)
         b_lf.append(min(1.0, max(rate_ratio, p_fluct, float(q_p[sr_i]))))
@@ -493,7 +501,7 @@ def link_enhancers_to_genes(
             lidx = np.flatnonzero(dataset.leaf_chrom_idx == cid)
             if lidx.size > 0:
                 st_c = dataset.leaf_start_bp[lidx].astype(np.int64)
-                ord_c = np.argsort(st_c)
+                ord_c = np.argsort(st_c, kind="stable")
                 lidx = lidx[ord_c]
                 st_c = st_c[ord_c]
                 en_c = st_c + dataset.leaf_width_bp[lidx].astype(np.int64)
@@ -604,7 +612,7 @@ def link_enhancers_to_genes(
             lidx = np.flatnonzero(dataset.leaf_chrom_idx == cid)
             if lidx.size > 0:
                 st_c = dataset.leaf_start_bp[lidx].astype(np.int64)
-                ord_c = np.argsort(st_c)
+                ord_c = np.argsort(st_c, kind="stable")
                 lidx = lidx[ord_c]
                 st_c = st_c[ord_c]
                 en_c = st_c + dataset.leaf_width_bp[lidx].astype(np.int64)
@@ -727,7 +735,9 @@ def link_enhancers_to_genes(
 
     n_chroms = len(dataset.chroms)
     n_ld_hist = int(math.ceil(math.log1p(float(max_cis_bp)) * 1000.0)) + 2
-    neg_cnt_chr_ld = np.zeros((n_chroms, n_ld_hist), dtype=np.int64)
+    tot_cnt_ld = np.zeros(n_ld_hist, dtype=np.int64)
+    neg_chr_sparse: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+    chr_cand_span: Dict[int, Tuple[int, int]] = {}
     n_total_cis_tested = 0
 
     pos_rd = rna_depth[rna_depth > 0.0]
@@ -869,6 +879,8 @@ def link_enhancers_to_genes(
     c_f64_p = ctypes.POINTER(ctypes.c_double)
 
     for g_cid, chr_genes in sorted(genes_by_chr.items()):
+        c_cand_start = n_cand_running
+        c_neg_chunks: List[np.ndarray] = []
         c_lo, c_hi = el_chr_bounds[g_cid]
         chr_el = np.ascontiguousarray(all_idx[c_lo:c_hi], dtype=np.int32)
         tr_all = np.ascontiguousarray(all_idx[(all_idx < c_lo) | (all_idx >= c_hi)], dtype=np.int32)
@@ -991,7 +1003,7 @@ def link_enhancers_to_genes(
                 pm = zc > 0.0
                 if not np.all(pm):
                     d_nb = np.clip((np.log1p(d[~pm].astype(np.float64)) * 1000.0).astype(np.int32), 0, n_ld_hist - 1)
-                    np.add.at(neg_cnt_chr_ld[g_cid], d_nb, 1)
+                    c_neg_chunks.append(d_nb)
                 if np.any(pm):
                     n_p = int(pm.sum())
                     gid_v = gene_vocab_map.get(gn)
@@ -1023,6 +1035,15 @@ def link_enhancers_to_genes(
                     cand_pdist_gate.append(pdist_g.astype(np.float32))
                     cand_cid.append(np.full(n_p, g_cid, dtype=np.int16 if n_chroms < 32767 else np.int32))
                     n_cand_running += n_p
+        if c_neg_chunks:
+            nb_all = c_neg_chunks[0] if len(c_neg_chunks) == 1 else np.concatenate(c_neg_chunks)
+            ub, uc = np.unique(nb_all, return_counts=True)
+            ub_i32 = ub.astype(np.int32, copy=False)
+            uc_i64 = uc.astype(np.int64, copy=False)
+            neg_chr_sparse[g_cid] = (ub_i32, uc_i64)
+            tot_cnt_ld[ub_i32] += uc_i64
+        if n_cand_running > c_cand_start:
+            chr_cand_span[g_cid] = (c_cand_start, n_cand_running)
 
     del B_csr, indptr64, indices32, UB_norm, Y_csc
 
@@ -1057,31 +1078,47 @@ def link_enhancers_to_genes(
     #    Under H0, U = -log(p) ~ Exp(1) => E[U - 1 | p <= 0.5] = ln(2), E[U - 1 | p > 0.5] = -ln(2) -> exact 0 null mean!
     p_floor = 1.0 / max(float(pool_trans_tot) + 1.0, 1e6)
     y_neg_val = -math.log(2.0)
-    cnt_chr_ld = neg_cnt_chr_ld
-    sumy_chr_ld = neg_cnt_chr_ld.astype(np.float64) * y_neg_val
+    tot_sumy_ld = tot_cnt_ld.astype(np.float64) * y_neg_val
     ld_cand = np.clip((np.log1p(dist_all.astype(np.float64)) * 1000.0).astype(np.int32), 0, n_ld_hist - 1)
-    # Chunked accumulation of y_cand = -log(max(p_emp, p_floor)) - 1.0 (0 full-length float64 temporary!)
+    # Chunked 1D global accumulation of y_cand = -log(max(p_emp, p_floor)) - 1.0 (O(1) scaffold memory!)
     for i0 in range(0, p_emp.size, 1_048_576):
         i1 = min(p_emp.size, i0 + 1_048_576)
         yc_blk = -np.log(np.maximum(p_emp[i0:i1].astype(np.float64), p_floor)) - 1.0
-        np.add.at(cnt_chr_ld, (cid_all[i0:i1], ld_cand[i0:i1]), 1)
-        np.add.at(sumy_chr_ld, (cid_all[i0:i1], ld_cand[i0:i1]), yc_blk)
+        ld_blk = ld_cand[i0:i1]
+        np.add.at(tot_cnt_ld, ld_blk, 1)
+        np.add.at(tot_sumy_ld, ld_blk, yc_blk)
 
-    tot_cnt_ld = cnt_chr_ld.sum(axis=0)
-    tot_sumy_ld = sumy_chr_ld.sum(axis=0)
-    active_cids = np.flatnonzero(cnt_chr_ld.sum(axis=1) > 0)
+    active_cids = sorted(set(neg_chr_sparse.keys()) | set(chr_cand_span.keys()))
+    n_active_chrs = len(active_cids)
     x_grid = np.arange(n_ld_hist, dtype=np.float64)
     eps0 = 1.0 / math.sqrt(max(float(n_total_cis_tested), 100.0))
     iso = IsotonicRegression(increasing=False, y_min=0.0, y_max=None, out_of_bounds="clip")
 
+    cnt_c = np.zeros(n_ld_hist, dtype=np.int64)
+    sumy_c = np.zeros(n_ld_hist, dtype=np.float64)
     pi_cis_d = np.zeros(p_emp.size, dtype=np.float32)
     w_cand = np.ones(p_emp.size, dtype=np.float32)
     for c in active_cids:
-        mc = (cid_all == c)
-        if not np.any(mc):
+        span = chr_cand_span.get(c)
+        if span is None:
             continue
-        c_oo = (tot_cnt_ld - cnt_chr_ld[c]) if active_cids.size > 1 else tot_cnt_ld
-        s_oo = (tot_sumy_ld - sumy_chr_ld[c]) if active_cids.size > 1 else tot_sumy_ld
+        s_c, e_c = span
+        cnt_c.fill(0)
+        sumy_c.fill(0.0)
+        neg_pair = neg_chr_sparse.get(c)
+        if neg_pair is not None:
+            ub_c, uc_c = neg_pair
+            cnt_c[ub_c] = uc_c
+            sumy_c[ub_c] = uc_c.astype(np.float64) * y_neg_val
+        ld_c = ld_cand[s_c:e_c]
+        for i0 in range(s_c, e_c, 1_048_576):
+            i1 = min(e_c, i0 + 1_048_576)
+            yc_blk = -np.log(np.maximum(p_emp[i0:i1].astype(np.float64), p_floor)) - 1.0
+            ld_blk = ld_cand[i0:i1]
+            np.add.at(cnt_c, ld_blk, 1)
+            np.add.at(sumy_c, ld_blk, yc_blk)
+        c_oo = (tot_cnt_ld - cnt_c) if n_active_chrs > 1 else tot_cnt_ld
+        s_oo = (tot_sumy_ld - sumy_c) if n_active_chrs > 1 else tot_sumy_ld
         nz_oo = c_oo > 0
         if int(np.count_nonzero(nz_oo)) >= 2:
             y_mean = s_oo[nz_oo] / c_oo[nz_oo]
@@ -1103,13 +1140,12 @@ def link_enhancers_to_genes(
             pi_curve = np.zeros(n_ld_hist, dtype=np.float64)
         pi_c_clip = np.minimum(pi_curve, 20.0)
         raw_w_curve = np.expm1(pi_c_clip) + eps0
-        mw = float(np.sum(cnt_chr_ld[c] * raw_w_curve)) / max(float(cnt_chr_ld[c].sum()), 1.0)
+        mw = float(np.sum(cnt_c * raw_w_curve)) / max(float(cnt_c.sum()), 1.0)
         w_curve = (raw_w_curve / max(mw, 1e-12)).astype(np.float32)
         pi_disp = (np.expm1(pi_c_clip) / np.exp(pi_c_clip)).astype(np.float32)
-        ld_mc = ld_cand[mc]
-        pi_cis_d[mc] = pi_disp[ld_mc]
-        w_cand[mc] = w_curve[ld_mc]
-    del ld_cand, cnt_chr_ld, sumy_chr_ld, tot_cnt_ld, tot_sumy_ld, x_grid
+        pi_cis_d[s_c:e_c] = pi_disp[ld_c]
+        w_cand[s_c:e_c] = w_curve[ld_c]
+    del tot_cnt_ld, tot_sumy_ld, cnt_c, sumy_c, neg_chr_sparse, chr_cand_span, ld_cand, x_grid
 
     # 7 & 8. Unconditional weighted BH q-values + local per-segment scan-guarded Grenander local FDR
     #        (C++20 O(4n)-byte kernel bounds sorting overhead to 4 bytes per candidate with exact Python twin parity!)
@@ -1220,7 +1256,7 @@ def to_nomos_prior(
         if len(lk_c) == 0:
             continue
         ctrs = fp_c["center"].to_numpy(dtype=np.int64)
-        ord_f = np.argsort(ctrs)
+        ord_f = np.argsort(ctrs, kind="stable")
         ctrs = ctrs[ord_f]
         tfs_c = np.array([tf_to_i[str(t)] for t in fp_c["tf_name"].iloc[ord_f]], dtype=np.int32)
         pbs_c = fp_c["p_bind"].to_numpy(dtype=np.float64)[ord_f]

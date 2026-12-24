@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -73,7 +74,7 @@ def _steric_kernel_for_motif(motif: MotifPWM, R_nfr: int, sigma_tn5: float = 4.5
 
 
 def _merge_spans(region_starts: np.ndarray, region_ends: np.ndarray, seq_len: int) -> Tuple[np.ndarray, np.ndarray]:
-    order = np.argsort(region_starts)
+    order = np.argsort(region_starts, kind="stable")
     rs = region_starts[order]
     re_ = region_ends[order]
     merged_s = [int(max(0, rs[0]))]
@@ -207,13 +208,15 @@ def _dataset_empirical_gc(dataset: ChromatinDataset) -> float:
 def _motif_kl_nats(motif: MotifPWM) -> float:
     """Exact motif Kullback-Leibler information content ``D_KL(P || bg)`` in nats (``0 * ln 0 = 0``)."""
     P = np.maximum(np.asarray(motif.prob, dtype=np.float64), 0.0)
-    row_sums = P.sum(axis=1, keepdims=True)
+    row_sums = np.sort(P, axis=1).sum(axis=1, keepdims=True)
     P = np.divide(P, row_sums, out=np.full_like(P, 0.25), where=row_sums > 0.0)
     lo_nats = np.asarray(motif.log_odds, dtype=np.float64) * np.log(2.0)
     pos = P > 0.0
     if not np.any(pos):
         return 0.0
-    kl = float(np.sum(P[pos] * np.maximum(lo_nats[pos], -700.0)))
+    terms = np.where(pos, P * np.maximum(lo_nats, -700.0), 0.0)
+    row_kl = np.sum(np.sort(terms, axis=1), axis=1)
+    kl = float(math.fsum(np.sort(row_kl).tolist()))
     return kl if kl > 1e-12 else 0.0
 
 
@@ -332,10 +335,8 @@ def _compute_sbb_binding_posterior(
     2. Thermodynamic mass-action occupancy ``P(occ_i) = expit((s_chrom_i - c_chrom) + seq_term_i)`` where
        ``c_chrom`` solves ``mean_{ctrl u {s_chrom_bg}} expit(s_chrom - c_chrom) = alpha`` strictly on
        chromatin cleavage density and ``seq_term_i`` is centered at its 1D-DP mean-field i.i.d.-base focal
-       exceedance baseline. When ``z_abs`` is supplied, ``z_open`` smoothly blends conservative
-       ``min(z_rel, z_abs)`` with ``max(z_rel, z_abs)`` via ``w_abs = 1 / (1 + n_closed)`` so sparse
-       or zero-control subsets retain openness sensitivity while populated closed-control panels require
-       both local and absolute enrichment.
+       exceedance baseline. When ``z_abs`` is supplied, ``z_open = min(z_rel, z_abs)`` requires both
+       local and absolute openness enrichment across all control counts.
     3. Direct steric footprint detection ``p_A = P(open_i) * [pi_i * (1 - B(q_i))] / [pi_i + (1 - pi_i) * B(q_i)]``
        with Sellke-Bayarri-Berger ``B(q) = min(1, -e * q * ln(q))`` for ``q < 1/e`` (``1`` for ``q >= 1/e``)
        and mass-action prior ``pi_i = alpha * (0.5 + P(occ_i))``, combined via the Law of Total Probability
@@ -366,25 +367,25 @@ def _compute_sbb_binding_posterior(
     z_rel = np.maximum(z_a_clean, z_v_clean)
 
     cl = np.asarray(is_closed_ctrl, dtype=bool) & np.isfinite(z_rel)
-    w_abs = 1.0 / (1.0 + float(np.sum(cl)))
     if z_abs is not None:
         z_ab_clean = np.where(np.isfinite(z_abs), np.asarray(z_abs, dtype=np.float64), 0.0)
-        z_open = (1.0 - w_abs) * np.minimum(z_rel, z_ab_clean) + w_abs * np.maximum(z_rel, z_ab_clean)
+        z_open = np.minimum(z_rel, z_ab_clean)
     else:
         z_open = z_rel
 
-    z_ctrl = np.concatenate(([0.0], z_open[cl]))
-    lo_op = float(np.min(z_ctrl)) - 0.5 * logit_1ma - 4.0
-    hi_op = float(np.max(z_ctrl)) + 0.5 * logit_1ma + 4.0
-    c_open = float(_brentq_sbb(lambda c: float(np.mean(_expit_sbb(2.0 * (z_ctrl - c)))) - a_prior, lo_op, hi_op))
+    _rtol = 4.0 * float(np.finfo(np.float64).eps)
+    z_ctrl = np.sort(np.concatenate(([0.0], z_open[cl])))
+    lo_op = float(z_ctrl[0]) - 0.5 * logit_1ma - 4.0
+    hi_op = float(z_ctrl[-1]) + 0.5 * logit_1ma + 4.0
+    c_open = float(_brentq_sbb(lambda c: float(np.mean(_expit_sbb(2.0 * (z_ctrl - c)))) - a_prior, lo_op, hi_op, xtol=1e-15, rtol=_rtol))
     p_open = _expit_sbb(2.0 * (z_open - c_open))
 
     sch = z_rel if s_chrom is None else np.where(np.isfinite(s_chrom), np.asarray(s_chrom, dtype=np.float64), float(s_chrom_bg))
     seq_t = np.zeros(n, dtype=np.float64) if seq_term is None else np.where(np.isfinite(seq_term), np.asarray(seq_term, dtype=np.float64), 0.0)
-    sc_ctrl = np.concatenate(([float(s_chrom_bg)], sch[cl]))
-    lo_ch = float(np.min(sc_ctrl)) - logit_1ma - 4.0
-    hi_ch = float(np.max(sc_ctrl)) + logit_1ma + 4.0
-    c_chrom = float(_brentq_sbb(lambda c: float(np.mean(_expit_sbb(sc_ctrl - c))) - a_prior, lo_ch, hi_ch))
+    sc_ctrl = np.sort(np.concatenate(([float(s_chrom_bg)], sch[cl])))
+    lo_ch = float(sc_ctrl[0]) - logit_1ma - 4.0
+    hi_ch = float(sc_ctrl[-1]) + logit_1ma + 4.0
+    c_chrom = float(_brentq_sbb(lambda c: float(np.mean(_expit_sbb(sc_ctrl - c))) - a_prior, lo_ch, hi_ch, xtol=1e-15, rtol=_rtol))
     p_occ = _expit_sbb((sch - c_chrom) + seq_t)
 
     sbb_b = np.where(q_clip < (1.0 / np.e), np.minimum(1.0, -np.e * q_clip * np.log(q_clip)), 1.0)
@@ -531,7 +532,7 @@ def footprint_tfs(
             s_tL = tL[smask]
             s_tR = tR[smask]
             s_mid = s_tL + ((s_tR - s_tL) >> 1)
-            sord = np.argsort(s_mid)
+            sord = np.argsort(s_mid, kind="stable")
             s_mid = np.ascontiguousarray(s_mid[sord], dtype=np.int32)
             s_tL = np.ascontiguousarray(s_tL[sord], dtype=np.int32)
             s_tR = np.ascontiguousarray(s_tR[sord], dtype=np.int32)
@@ -725,7 +726,7 @@ def footprint_tfs(
             p_t = norm.sf(zf_m[t_m])
             m_t = p_t.size
             H_m = float(np.log(max(m_t, 2)) + 0.5772156649)
-            ord_p = np.argsort(p_t)
+            ord_p = np.argsort(p_t, kind="stable")
             ranks = np.arange(1, m_t + 1, dtype=np.float64)
             q_s = np.minimum(1.0, np.minimum.accumulate((p_t[ord_p] * float(m_t) * H_m / ranks)[::-1])[::-1])
             q_m = np.empty(m_t, dtype=np.float64)
@@ -767,7 +768,7 @@ def footprint_tfs(
     p_bind = np.zeros(len(df), dtype=np.float64)
     occ_score = np.zeros(len(df), dtype=np.float64)
     order_m = np.argsort(midx_all, kind="mergesort")
-    uniq_m, split_m = np.unique(midx_all[order_m], return_index=True)
+    _, split_m = np.unique(midx_all[order_m], return_index=True)
     for idx_m in np.split(order_m, split_m[1:]):
         pb_m, occ_m = _compute_sbb_binding_posterior(
             z_fp[idx_m],
@@ -897,7 +898,7 @@ def differential_footprinting(
     q_site = np.ones(len(m_df), dtype=np.float64)
     if np.any(ok):
         pt = p_site[ok]
-        ord_p = np.argsort(pt)
+        ord_p = np.argsort(pt, kind="stable")
         ranks = np.arange(1, pt.size + 1, dtype=np.float64)
         qs = np.minimum(1.0, np.minimum.accumulate((pt[ord_p] * float(pt.size) / ranks)[::-1])[::-1])
         qt = np.empty_like(qs)
@@ -931,7 +932,7 @@ def differential_footprinting(
     tf_df = pd.DataFrame(tf_rows, columns=["tf_name", "motif_id", "n_tested_sites", "mean_delta_fp", "z_tf_diff", "pvalue"])
     if len(tf_df) > 0:
         pt = tf_df["pvalue"].to_numpy(dtype=np.float64)
-        ord_p = np.argsort(pt)
+        ord_p = np.argsort(pt, kind="stable")
         ranks = np.arange(1, pt.size + 1, dtype=np.float64)
         qs = np.minimum(1.0, np.minimum.accumulate((pt[ord_p] * float(pt.size) / ranks)[::-1])[::-1])
         qt = np.empty_like(qs)

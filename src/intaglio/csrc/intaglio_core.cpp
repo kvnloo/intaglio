@@ -2916,6 +2916,8 @@ int32_t intaglio_bh_and_grenander_f32(
         double df;
         int64_t start_r;
         int64_t end_r;
+        double p_start;
+        double p_end;
     };
     std::vector<Seg> stk;
     stk.reserve(1024);
@@ -2933,11 +2935,12 @@ int32_t intaglio_bh_and_grenander_f32(
         double dp = pv - prev_p;
         const double df = cur_F - prev_F;
         if (dp < 1e-15) dp = 1e-15;
-        Seg seg{dp, df, i, j};
+        Seg seg{dp, df, i, j, prev_p, pv};
         while (!stk.empty() && (stk.back().df / stk.back().dp) <= (seg.df / seg.dp)) {
             seg.dp += stk.back().dp;
             seg.df += stk.back().df;
             seg.start_r = stk.back().start_r;
+            seg.p_start = stk.back().p_start;
             stk.pop_back();
         }
         stk.push_back(seg);
@@ -2949,31 +2952,55 @@ int32_t intaglio_bh_and_grenander_f32(
         double dp = 1.0 - prev_p;
         const double df = 1.0 - prev_F;
         if (dp < 1e-15) dp = 1e-15;
-        Seg seg{dp, df, n_cand, n_cand};
+        Seg seg{dp, df, n_cand, n_cand, prev_p, 1.0};
         while (!stk.empty() && (stk.back().df / stk.back().dp) <= (seg.df / seg.dp)) {
             seg.dp += stk.back().dp;
             seg.df += stk.back().df;
             seg.start_r = stk.back().start_r;
+            seg.p_start = stk.back().p_start;
             stk.pop_back();
         }
         stk.push_back(seg);
     }
 
-    // 2. Local per-segment Poisson scan bound + Efron cumulative q_p[sr] floor (ZERO dataset-wide switch!)
-    //    Compute exact Efron cumulative q_p at segment start ranks in one O(n_cand) backward sweep (O(1) extra memory!).
-    std::vector<int64_t> b_sr, b_er;
-    std::vector<double> b_lf, b_wt;
-    b_sr.reserve(stk.size()); b_er.reserve(stk.size()); b_lf.reserve(stk.size()); b_wt.reserve(stk.size());
+    // 2. Local forward super-block Poisson scan bound + Efron cumulative q_p[sr] floor (ZERO dataset-wide switch!)
+    //    Checking contiguous forward super-blocks [sr_i, er_j) (never borrowing from earlier blocks!) prevents
+    //    single-block split self-collapse when a link strengthens while preserving exact opened-gate null control.
+    struct Blk {
+        double dp;
+        int64_t sr;
+        int64_t er;
+        double p_start;
+        double p_end;
+    };
+    std::vector<Blk> blks;
+    blks.reserve(stk.size());
     for (const auto& s : stk) {
         const int64_t er_c = (s.end_r < n_cand) ? s.end_r : n_cand;
-        const int64_t k_cnt = (er_c > s.start_r) ? (er_c - s.start_r) : 0;
-        if (k_cnt <= 0) continue;
-        const double k_blk = static_cast<double>(k_cnt);
-        const double e_blk = M * s.dp;
+        if (er_c > s.start_r) {
+            blks.push_back(Blk{s.dp, s.start_r, er_c, s.p_start, s.p_end});
+        }
+    }
+    const size_t n_blks = blks.size();
+    std::vector<int64_t> b_sr, b_er;
+    std::vector<double> b_lf, b_wt;
+    b_sr.reserve(n_blks); b_er.reserve(n_blks); b_lf.reserve(n_blks); b_wt.reserve(n_blks);
+    for (size_t bi = 0; bi < n_blks; ++bi) {
+        const double k_blk = static_cast<double>(blks[bi].er - blks[bi].sr);
+        const double e_blk = M * blks[bi].dp;
         const double rr = (e_blk < k_blk) ? (e_blk / k_blk) : 1.0;
-        const double pf_b = (e_blk > 0.0) ? std::min(1.0, M * intaglio_gammainc_p(k_blk, e_blk)) : 0.0;
-        b_sr.push_back(s.start_r);
-        b_er.push_back(er_c);
+        double pf_b = (e_blk > 0.0) ? std::min(1.0, M * intaglio_gammainc_p(k_blk, e_blk)) : 0.0;
+        for (size_t bj = bi + 1; bj < n_blks; ++bj) {
+            const double k_sup = static_cast<double>(blks[bj].er - blks[bi].sr);
+            double dp_sup = blks[bj].p_end - blks[bi].p_start;
+            if (dp_sup < 1e-15) dp_sup = 1e-15;
+            const double e_sup = M * dp_sup;
+            if (e_sup >= k_sup) break;
+            const double pf_sup = std::min(1.0, M * intaglio_gammainc_p(k_sup, e_sup));
+            if (pf_sup < pf_b) pf_b = pf_sup;
+        }
+        b_sr.push_back(blks[bi].sr);
+        b_er.push_back(blks[bi].er);
         b_lf.push_back(std::min(1.0, std::max(rr, pf_b)));
         b_wt.push_back(k_blk);
     }

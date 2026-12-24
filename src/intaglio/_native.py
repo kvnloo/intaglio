@@ -225,7 +225,7 @@ def get_native_lib(compile_if_missing: bool = True) -> Optional[ctypes.CDLL]:
             st = os.stat(cache_dir)
             if st.st_uid != uid or (st.st_mode & 0o022):
                 safe_cache = False
-        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        ext = ".dylib" if (sys.platform == "darwin" or _plat.system() == "Darwin") else ".so"
         cached_so = cache_dir / f"libintaglio_core_{src_hash}{ext}"
         lib = _try_load(cached_so) if safe_cache else None
         if lib is None and safe_cache:

@@ -770,7 +770,7 @@ def _estimate_noise_variance_function(
         return max(1.0, float(vj.sum() / max(float(c_ok.sum()), 1e-30))), 0.0
 
     def _wmed(vals: np.ndarray, weights: np.ndarray) -> float:
-        o = np.argsort(vals)
+        o = np.argsort(vals, kind="stable")
         v = vals[o]
         w = np.maximum(weights[o], 0.0)
         tot_w = float(w.sum())
@@ -1094,7 +1094,7 @@ def compute_gene_activity(
         lidx = np.flatnonzero(dataset.leaf_chrom_idx == cid)
         if lidx.size > 0:
             st_c = dataset.leaf_start_bp[lidx].astype(np.int64)
-            ord_c = np.argsort(st_c)
+            ord_c = np.argsort(st_c, kind="stable")
             lidx = lidx[ord_c]
             st_c = st_c[ord_c]
             en_c = st_c + dataset.leaf_width_bp[lidx].astype(np.int64)

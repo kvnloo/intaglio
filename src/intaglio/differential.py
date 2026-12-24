@@ -155,7 +155,7 @@ def _pooled_permutation_qvalues(
     if n_obs == 0:
         return np.zeros(0, dtype=np.float64)
     M = max(1, int(n_mirrors))
-    ord_o = np.argsort(obs_abs_scores)[::-1]
+    ord_o = np.argsort(obs_abs_scores, kind="stable")[::-1]
     s_o = obs_abs_scores[ord_o]
     s_n = np.sort(null_abs_scores)
     idx_n = np.searchsorted(s_n, s_o, side="left")
@@ -781,7 +781,7 @@ def differential_accessibility(
 
     i_ab = np.concatenate([idx_a, idx_b])
     is_a_ab = np.concatenate([np.ones(idx_a.size, dtype=bool), np.zeros(idx_b.size, dtype=bool)])
-    ord_ab = np.argsort(i_ab)
+    ord_ab = np.argsort(i_ab, kind="stable")
     i_ab = i_ab[ord_ab]
     is_a_ab = is_a_ab[ord_ab]
 
@@ -862,7 +862,7 @@ def differential_accessibility(
         if lidx.size == 0:
             continue
         st = dataset.leaf_start_bp[lidx].astype(np.int64)
-        ord_l = np.argsort(st)
+        ord_l = np.argsort(st, kind="stable")
         lidx = lidx[ord_l]; st = st[ord_l]
         gb = (st // base_step).astype(np.int64)
         g_min = int(gb.min())
@@ -1489,7 +1489,7 @@ def call_accessible_elements(
         if not summit_p_el:
             return pd.DataFrame(columns=cols_out)
         sp_arr = np.asarray(summit_p_el, dtype=np.float64)
-        ord_sp = np.argsort(sp_arr)
+        ord_sp = np.argsort(sp_arr, kind="stable")
         ranks_sp = np.arange(1, sp_arr.size + 1, dtype=np.float64)
         q_s = np.minimum(1.0, np.minimum.accumulate((sp_arr[ord_sp] * n_ind_el * H_by_el / ranks_sp)[::-1])[::-1])
         q_all = np.empty_like(sp_arr)
@@ -1705,7 +1705,7 @@ def call_accessible_elements(
     df = pd.DataFrame(recs, columns=cols_out[:9])
     # Exact one-sided p-value from Dumbgen-Spokoiny calibrated multiscale score
     pvals = norm.sf(df["score"].to_numpy(dtype=np.float64))
-    ord_p = np.argsort(pvals)
+    ord_p = np.argsort(pvals, kind="stable")
     ranks = np.arange(1, pvals.size + 1, dtype=np.float64)
     q_s = np.minimum(1.0, np.minimum.accumulate((pvals[ord_p] * float(pvals.size) / ranks)[::-1])[::-1])
     qvals = np.empty_like(pvals)
