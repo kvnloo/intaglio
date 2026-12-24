@@ -338,15 +338,33 @@ def _solve_censored_gc_block(
     return eA_d, eB_d, J_exact, None
 
 
+def _csc_raw_parts(X: sp.spmatrix):
+    """Return zero-copy contiguous (indptr_i64, indices_i32, data_arr, is_f32) for a CSC matrix."""
+    Xc = X if sp.isspmatrix_csc(X) else X.tocsc()
+    indptr = np.ascontiguousarray(Xc.indptr, dtype=np.int64)
+    indices = np.ascontiguousarray(Xc.indices, dtype=np.int32)
+    if Xc.data.dtype == np.float32:
+        data = np.ascontiguousarray(Xc.data, dtype=np.float32)
+        is_f32 = 1
+    else:
+        data = np.ascontiguousarray(Xc.data, dtype=np.float64)
+        is_f32 = 0
+    return indptr, indices, data, is_f32
+
+
 def _fit_conditional_gc_p0_paired(
     X_dA: sp.spmatrix,
-    X_dAB: sp.spmatrix,
+    X_dAB: Optional[sp.spmatrix],
     n_dA: np.ndarray,
     n_dB: np.ndarray,
     bg_leaf_w: np.ndarray,
     P_leaf: np.ndarray,
     n_gcb: int,
     cap_args: Optional[Tuple] = None,
+    X_dB: Optional[sp.spmatrix] = None,
+    out_ea_leaf: Optional[np.ndarray] = None,
+    ab_csc_parts: Optional[Tuple] = None,
+    out_l_solved: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
     """Donor-stratified conditional Binomial damped Newton for within-donor GC log-odds and offsets.
 
@@ -456,6 +474,137 @@ def _fit_conditional_gc_p0_paired(
     n_nz = int(nz_idx.size)
     act_d = np.flatnonzero((n_dA > 0.0) & (n_dB > 0.0))
     if n_nz == 0 or act_d.size == 0:
+        return np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64), delta_d_full, None
+
+    lib_c = get_native_lib()
+    if (
+        lib_c is not None
+        and hasattr(lib_c, "intaglio_censored_gc_nll_gh")
+        and (ab_csc_parts is not None or X_dB is not None)
+    ):
+        if ab_csc_parts is not None:
+            a_ip, a_ix, a_da, a_f32, b_ip, b_ix, b_da, b_f32 = ab_csc_parts
+        else:
+            a_ip, a_ix, a_da, a_f32 = _csc_raw_parts(X_dA)
+            b_ip, b_ix, b_da, b_f32 = _csc_raw_parts(X_dB)
+        nz_i32 = np.ascontiguousarray(nz_idx, dtype=np.int32)
+        l_base_f = np.ascontiguousarray(l_base_c, dtype=np.float64)
+        target_f = np.ascontiguousarray(target_nz_c, dtype=np.float64)
+        c_bin_f = np.ascontiguousarray(c_bin_c, dtype=np.float64)
+        wdA_f = np.ascontiguousarray(wdA_c, dtype=np.float64)
+        wdB_f = np.ascontiguousarray(wdB_c, dtype=np.float64)
+        act_m = np.ascontiguousarray((n_dA > 0.0) & (n_dB > 0.0), dtype=np.int8)
+        bg_w_f = np.ascontiguousarray(bg_leaf_w, dtype=np.float64)
+        P_f = np.ascontiguousarray(P_leaf, dtype=np.float64)
+        n_b_c = int(c_bin_f.size)
+
+        c_i64_p = ctypes.POINTER(ctypes.c_int64)
+        c_i32_p = ctypes.POINTER(ctypes.c_int32)
+        c_i8_p = ctypes.POINTER(ctypes.c_int8)
+        c_f64_p = ctypes.POINTER(ctypes.c_double)
+
+        beta_cap: Optional[np.ndarray] = None
+        l_warm_arr = out_l_solved if (out_l_solved is not None and out_l_solved.size == n_nz) else (np.full(n_nz, -1.0, dtype=np.float64) if n_gcb > 1 else None)
+        l_warm_valid = False
+        if n_gcb > 1:
+            D_cap = D + 1
+            beta_cap = np.zeros(D_cap, dtype=np.float64)
+            eye_cap = np.eye(D_cap, dtype=np.float64)
+            eps_reg = 1e-6
+            out_nll_c = ctypes.c_double(0.0)
+            out_tot_c = ctypes.c_double(0.0)
+            g_buf = np.zeros(D_cap, dtype=np.float64)
+            H_buf = np.zeros((D_cap, D_cap), dtype=np.float64)
+            lw_ptr_call = ctypes.c_void_p(l_warm_arr.ctypes.data) if l_warm_arr is not None else ctypes.c_void_p(0)
+
+            def _nat_nll_gh(bet_v: np.ndarray, need_gh: bool):
+                bet_c = np.ascontiguousarray(bet_v, dtype=np.float64)
+                is_z = 0 if np.any(bet_c) else 1
+                lib_c.intaglio_censored_gc_nll_gh(
+                    a_ip.ctypes.data_as(c_i64_p), a_ix.ctypes.data_as(c_i32_p), ctypes.c_void_p(a_da.ctypes.data), a_f32,
+                    b_ip.ctypes.data_as(c_i64_p), b_ix.ctypes.data_as(c_i32_p), ctypes.c_void_p(b_da.ctypes.data), b_f32,
+                    nz_i32.ctypes.data_as(c_i32_p), n_nz,
+                    l_base_f.ctypes.data_as(c_f64_p), target_f.ctypes.data_as(c_f64_p),
+                    c_bin_f.ctypes.data_as(c_f64_p), n_b_c, int(cap_C_c),
+                    wdA_f.ctypes.data_as(c_f64_p), wdB_f.ctypes.data_as(c_f64_p), act_m.ctypes.data_as(c_i8_p), n_donors,
+                    bg_w_f.ctypes.data_as(c_f64_p), P_f.ctypes.data_as(c_f64_p), D,
+                    bet_c.ctypes.data_as(c_f64_p), is_z, 1 if need_gh else 0,
+                    ctypes.byref(out_nll_c), ctypes.byref(out_tot_c),
+                    g_buf.ctypes.data_as(c_f64_p), H_buf.ctypes.data_as(c_f64_p),
+                    lw_ptr_call,
+                )
+                nll_v = float(out_nll_c.value) + 0.5 * eps_reg * float(np.dot(bet_c, bet_c))
+                if not need_gh:
+                    return nll_v, None, None, float(out_tot_c.value)
+                return (
+                    nll_v,
+                    g_buf.copy() - eps_reg * bet_c,
+                    H_buf.copy() + eps_reg * eye_cap,
+                    float(out_tot_c.value),
+                )
+
+            cur_nll, g_b, H_bb, tot_m_all = _nat_nll_gh(beta_cap, need_gh=True)
+            l_warm_valid = True
+            for _ in range(30):
+                if float(np.max(np.abs(g_b))) <= 1e-6 * (1.0 + tot_m_all):
+                    break
+                ridge = max(1e-10, 1e-8 * float(np.trace(H_bb)) / float(D_cap))
+                try:
+                    step_b = np.linalg.solve(H_bb + ridge * eye_cap, g_b)
+                except np.linalg.LinAlgError:
+                    step_b = np.linalg.lstsq(H_bb + ridge * eye_cap, g_b, rcond=None)[0]
+                dir_deriv = -float(np.dot(g_b, step_b))
+                if dir_deriv >= 0.0:
+                    break
+                alpha_ls = 1.0
+                accepted = False
+                cand_g = cand_H = None
+                for _ls in range(20):
+                    cand_b = beta_cap + alpha_ls * step_b
+                    want_gh = (_ls == 0)
+                    cand_nll, cg, cH, c_tot = _nat_nll_gh(cand_b, need_gh=want_gh)
+                    if cand_nll <= cur_nll + 1e-4 * alpha_ls * dir_deriv:
+                        beta_cap = cand_b
+                        cur_nll = cand_nll
+                        accepted = True
+                        l_warm_valid = True
+                        if want_gh:
+                            cand_g, cand_H, tot_m_all = cg, cH, c_tot
+                        break
+                    alpha_ls *= 0.5
+                if not accepted:
+                    l_warm_valid = False
+                    break
+                if float(np.max(np.abs(alpha_ls * step_b))) <= 1e-4 * (1.0 + float(np.max(np.abs(beta_cap)))):
+                    break
+                if cand_g is not None:
+                    g_b, H_bb = cand_g, cand_H
+                else:
+                    cur_nll, g_b, H_bb, tot_m_all = _nat_nll_gh(beta_cap, need_gh=True)
+                    l_warm_valid = True
+
+        bet_final = np.zeros(D + 1, dtype=np.float64) if beta_cap is None else np.ascontiguousarray(beta_cap, dtype=np.float64)
+        is_z_final = 0 if (beta_cap is not None and np.any(bet_final)) else 1
+        if l_warm_arr is not None and not l_warm_valid:
+            l_warm_arr.fill(-1.0)
+        lw_ptr_use = ctypes.c_void_p(l_warm_arr.ctypes.data) if (l_warm_valid and l_warm_arr is not None and not is_z_final) else ctypes.c_void_p(0)
+        ea_ptr = ctypes.c_void_p(0) if out_ea_leaf is None else ctypes.c_void_p(out_ea_leaf.ctypes.data)
+        lib_c.intaglio_censored_gc_offsets_and_ea(
+            a_ip.ctypes.data_as(c_i64_p), a_ix.ctypes.data_as(c_i32_p), ctypes.c_void_p(a_da.ctypes.data), a_f32,
+            b_ip.ctypes.data_as(c_i64_p), b_ix.ctypes.data_as(c_i32_p), ctypes.c_void_p(b_da.ctypes.data), b_f32,
+            nz_i32.ctypes.data_as(c_i32_p), n_nz,
+            l_base_f.ctypes.data_as(c_f64_p), target_f.ctypes.data_as(c_f64_p),
+            c_bin_f.ctypes.data_as(c_f64_p), n_b_c, int(cap_C_c),
+            wdA_f.ctypes.data_as(c_f64_p), wdB_f.ctypes.data_as(c_f64_p), act_m.ctypes.data_as(c_i8_p), n_donors,
+            P_f.ctypes.data_as(c_f64_p), D,
+            bet_final.ctypes.data_as(c_f64_p), is_z_final,
+            lw_ptr_use,
+            delta_d_full.ctypes.data_as(c_f64_p),
+            ea_ptr,
+        )
+        if beta_cap is not None:
+            half_lr = 0.5 * (beta_cap[0] + P_leaf @ beta_cap[1:])
+            return np.exp(np.minimum(half_lr, 40.0)), np.exp(np.minimum(-half_lr, 40.0)), delta_d_full, beta_cap
         return np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64), delta_d_full, None
 
     X_dA_nz = X_dA.tocsr()[act_d][:, nz_idx].tocsc()
@@ -635,6 +784,7 @@ def _precompute_capped_poisson_null(
     cap_C: int,
     n_bins: int = 32,
     return_rates: bool = False,
+    compute_g_mat: bool = True,
 ):
     """Precompute exact censored-Poisson expected count table g_C(lam_j * c_b) ONCE for all cells in A U B.
 
@@ -683,6 +833,31 @@ def _precompute_capped_poisson_null(
     max_cap_sum = float(cap_C) * float(w_bin.sum())
     target = np.minimum(cnt_AB[nz], max_cap_sum * (1.0 - 1e-7))
 
+    lib_p = get_native_lib()
+    if lib_p is not None and hasattr(lib_p, "intaglio_precompute_capped_poisson_null"):
+        c_f64_p = ctypes.POINTER(ctypes.c_double)
+        n_nz_p = int(target.size)
+        n_b_p = int(c_cur.size)
+        target_c = np.ascontiguousarray(target, dtype=np.float64)
+        w_bin_c = np.ascontiguousarray(w_bin, dtype=np.float64)
+        tbs_c = np.ascontiguousarray(target_bin_sum, dtype=np.float64)
+        l_cur = np.ascontiguousarray(l_cur, dtype=np.float64)
+        c_cur = np.ascontiguousarray(c_cur, dtype=np.float64)
+        if compute_g_mat:
+            g_mat = np.empty((n_nz_p, n_b_p), dtype=np.float64)
+            g_ptr = ctypes.c_void_p(g_mat.ctypes.data)
+        else:
+            g_mat = np.zeros((0, n_b_p), dtype=np.float64)
+            g_ptr = ctypes.c_void_p(0)
+        lib_p.intaglio_precompute_capped_poisson_null(
+            target_c.ctypes.data_as(c_f64_p), n_nz_p,
+            w_bin_c.ctypes.data_as(c_f64_p), tbs_c.ctypes.data_as(c_f64_p), n_b_p, int(cap_C),
+            l_cur.ctypes.data_as(c_f64_p), c_cur.ctypes.data_as(c_f64_p), g_ptr,
+        )
+        if return_rates:
+            return nz, cell_bin, g_mat, l_cur, c_cur
+        return nz, cell_bin, g_mat
+
     for _outer in range(50):
         l_prev = l_cur.copy()
         c_prev = c_cur.copy()
@@ -709,7 +884,7 @@ def _precompute_capped_poisson_null(
         if max(rel_l, rel_c) < 1e-10:
             break
 
-    g_mat, _ = _g_dg(l_cur[:, None] * c_cur[None, :], cap_C)
+    g_mat = _g_dg(l_cur[:, None] * c_cur[None, :], cap_C)[0] if compute_g_mat else np.zeros((0, int(c_cur.size)), dtype=np.float64)
     if return_rates:
         return nz, cell_bin, g_mat, l_cur, c_cur
     return nz, cell_bin, g_mat
@@ -838,12 +1013,20 @@ def differential_accessibility(
     cap_cache = None
     X_csr_ref = None if is_store else (X_in if (sp.isspmatrix_csr(X_in) and X_in.dtype == np.float32) else X_in.tocsr().astype(np.float32))
     ab_depth = n_frag[i_ab]
+    lib_cap_da = get_native_lib()
+    has_nat_cap_da = (
+        lib_cap_da is not None
+        and hasattr(lib_cap_da, "intaglio_censored_gc_nll_gh")
+        and hasattr(lib_cap_da, "intaglio_censored_gc_offsets_and_ea")
+        and hasattr(lib_cap_da, "intaglio_censored_gc_eval_subset")
+    )
     if cap_C_active > 0:
         ind_ab = np.zeros(n_cells, dtype=np.float64)
         ind_ab[i_ab] = inv_fano
         cnt_ab_pool = X_in.dot_left(ind_ab) if is_store else np.asarray(ind_ab @ X_csr_ref).ravel().astype(np.float64)
+        need_gmat_c0 = not (design == "paired_donor" and has_nat_cap_da)
         nz_c0, cell_bin_c0, g_mat_c0, l_cur_c0, c_cur_c0 = _precompute_capped_poisson_null(
-            cnt_ab_pool, ab_depth, cap_C_active, n_bins=32, return_rates=True
+            cnt_ab_pool, ab_depth, cap_C_active, n_bins=32, return_rates=True, compute_g_mat=need_gmat_c0
         )
         nz_pos_map = np.full(n_leaves, -1, dtype=np.int32)
         nz_pos_map[nz_c0] = np.arange(int(nz_c0.sum()), dtype=np.int32)
@@ -1002,12 +1185,12 @@ def differential_accessibility(
 
         cnt_AB_leaf = cnt_A_leaf + cnt_B_leaf
         if design == "paired_donor":
-            X_dAB_csr = (X_dA_cur + X_dB_cur).tocsr()
             w_dA_cap, w_dB_cap = None, None
             cap_args_paired = None
-            if cap_cache is not None and cap_cache[2].shape[0] > 0:
+            ab_csc_parts = None
+            if cap_cache is not None and cap_cache[4].size > 0:
                 nz_cap, cell_bin_cap, g_mat_cap, nz_pos_map, l_cur_cap, c_cur_cap, cap_C_c, target_nz_cap = cap_cache
-                n_b_cap = g_mat_cap.shape[1]
+                n_b_cap = int(c_cur_cap.size)
                 w_dA_cap = np.zeros((n_donors_eff, n_b_cap), dtype=np.float64)
                 w_dB_cap = np.zeros((n_donors_eff, n_b_cap), dtype=np.float64)
                 for d_i in range(n_donors_eff):
@@ -1020,9 +1203,22 @@ def differential_accessibility(
                     if np.any(mb_d):
                         w_dB_cap[d_i] = np.bincount(cb_d[mb_d], minlength=n_b_cap)
                 cap_args_paired = (nz_cap, nz_pos_map, g_mat_cap, l_cur_cap, c_cur_cap, cap_C_c, target_nz_cap, w_dA_cap, w_dB_cap)
+            use_nat_cap = cap_args_paired is not None and has_nat_cap_da
+            if use_nat_cap:
+                ab_csc_parts = (*_csc_raw_parts(X_dA_cur), *_csc_raw_parts(X_dB_cur))
+                X_dAB_csr = None
+            else:
+                X_dAB_csr = (X_dA_cur + X_dB_cur).tocsr()
+            # Exact donor-stratified Stage-1 null expectation: sum_d (X_dA + X_dB) * p0_{d,j}
+            ea_leaf = np.zeros(n_leaves, dtype=np.float64)
+            l_solved_nat = np.full(int(cap_cache[4].size), -1.0, dtype=np.float64) if use_nat_cap else None
             hA_leaf, hB_leaf, delta_d_paired, beta_cap_paired = _fit_conditional_gc_p0_paired(
                 X_dA_cur, X_dAB_csr, n_dA_cur, n_dB_cur, bg_leaf_w, P_leaf, n_gcb,
                 cap_args=cap_args_paired,
+                X_dB=X_dB_cur if use_nat_cap else None,
+                out_ea_leaf=ea_leaf if use_nat_cap else None,
+                ab_csc_parts=ab_csc_parts,
+                out_l_solved=l_solved_nat,
             )
             log_gc_leaf = np.log(np.maximum(hA_leaf, 1e-300)) - np.log(np.maximum(hB_leaf, 1e-300))
             logit_base_d = np.where(
@@ -1030,35 +1226,34 @@ def differential_accessibility(
                 np.log(np.maximum(n_dA_cur, 1e-300) / np.maximum(n_dB_cur, 1e-300)) + delta_d_paired,
                 np.where(n_dA_cur > 0.0, 30.0, -30.0),
             )
-            # Exact donor-stratified Stage-1 null expectation: sum_d (X_dA + X_dB) * p0_{d,j}
-            ea_leaf = np.zeros(n_leaves, dtype=np.float64)
             if w_dA_cap is not None:
-                nz_idx_s1 = np.flatnonzero(nz_cap)
-                n_nz_s1 = int(nz_idx_s1.size)
-                w_dA_T_s1 = np.ascontiguousarray(w_dA_cap.T, dtype=np.float64)
-                w_dB_T_s1 = np.ascontiguousarray(w_dB_cap.T, dtype=np.float64)
-                wA_tot_s1 = np.sum(w_dA_cap, axis=0)
-                wB_tot_s1 = np.sum(w_dB_cap, axis=0)
-                X_dAB_csc_s1 = (X_dA_cur + X_dB_cur).tocsc()[:, nz_idx_s1].tocsc()
-                dd_pos = np.where(delta_d_paired >= 0.0, 1.0, np.exp(np.minimum(delta_d_paired, 0.0)))[None, :]
-                dd_neg = np.where(delta_d_paired >= 0.0, np.exp(-np.maximum(delta_d_paired, 0.0)), 1.0)[None, :]
-                for b0 in range(0, n_nz_s1, 16384):
-                    b1 = min(n_nz_s1, b0 + 16384)
-                    bl = nz_idx_s1[b0:b1]
-                    if beta_cap_paired is None or not np.any(beta_cap_paired):
-                        g_blk = g_mat_cap[b0:b1]
-                        eA_m = (g_blk @ w_dA_T_s1) * dd_pos
-                        eB_m = (g_blk @ w_dB_T_s1) * dd_neg
-                    else:
-                        eta_b = beta_cap_paired[0] + P_leaf[bl] @ beta_cap_paired[1:]
-                        eA_m, eB_m, _, _ = _solve_censored_gc_block(
-                            l_cur_cap[b0:b1], c_cur_cap, eta_b, wA_tot_s1, wB_tot_s1,
-                            target_nz_cap[b0:b1], cap_C_c, w_dA_T_s1, w_dB_T_s1, need_jac=False,
-                        )
-                        eA_m *= dd_pos; eB_m *= dd_neg
-                    p0_m = np.clip(eA_m / np.maximum(eA_m + eB_m, 1e-15), 1e-12, 1.0 - 1e-12)
-                    M_blk = X_dAB_csc_s1[:, b0:b1].toarray().T.astype(np.float64)
-                    ea_leaf[bl] = np.sum(M_blk * p0_m, axis=1)
+                if not use_nat_cap:
+                    nz_idx_s1 = np.flatnonzero(nz_cap)
+                    n_nz_s1 = int(nz_idx_s1.size)
+                    w_dA_T_s1 = np.ascontiguousarray(w_dA_cap.T, dtype=np.float64)
+                    w_dB_T_s1 = np.ascontiguousarray(w_dB_cap.T, dtype=np.float64)
+                    wA_tot_s1 = np.sum(w_dA_cap, axis=0)
+                    wB_tot_s1 = np.sum(w_dB_cap, axis=0)
+                    X_dAB_csc_s1 = (X_dA_cur + X_dB_cur).tocsc()[:, nz_idx_s1].tocsc()
+                    dd_pos = np.where(delta_d_paired >= 0.0, 1.0, np.exp(np.minimum(delta_d_paired, 0.0)))[None, :]
+                    dd_neg = np.where(delta_d_paired >= 0.0, np.exp(-np.maximum(delta_d_paired, 0.0)), 1.0)[None, :]
+                    for b0 in range(0, n_nz_s1, 16384):
+                        b1 = min(n_nz_s1, b0 + 16384)
+                        bl = nz_idx_s1[b0:b1]
+                        if beta_cap_paired is None or not np.any(beta_cap_paired):
+                            g_blk = g_mat_cap[b0:b1]
+                            eA_m = (g_blk @ w_dA_T_s1) * dd_pos
+                            eB_m = (g_blk @ w_dB_T_s1) * dd_neg
+                        else:
+                            eta_b = beta_cap_paired[0] + P_leaf[bl] @ beta_cap_paired[1:]
+                            eA_m, eB_m, _, _ = _solve_censored_gc_block(
+                                l_cur_cap[b0:b1], c_cur_cap, eta_b, wA_tot_s1, wB_tot_s1,
+                                target_nz_cap[b0:b1], cap_C_c, w_dA_T_s1, w_dB_T_s1, need_jac=False,
+                            )
+                            eA_m *= dd_pos; eB_m *= dd_neg
+                        p0_m = np.clip(eA_m / np.maximum(eA_m + eB_m, 1e-15), 1e-12, 1.0 - 1e-12)
+                        M_blk = X_dAB_csc_s1[:, b0:b1].toarray().T.astype(np.float64)
+                        ea_leaf[bl] = np.sum(M_blk * p0_m, axis=1)
             else:
                 for d_i in range(n_donors_eff):
                     r0_d, r1_d = int(X_dAB_csr.indptr[d_i]), int(X_dAB_csr.indptr[d_i + 1])
@@ -1152,30 +1347,57 @@ def differential_accessibility(
                     u_chr = np.flatnonzero(chr_cov)
                     ea_chr_d = np.zeros((lidx.size, n_donors_eff), dtype=np.float64)
                     if u_chr.size > 0:
-                        X_cAB_u = (X_cA[:, u_chr] + X_cB[:, u_chr]).tocsc()
-                        for u0 in range(0, u_chr.size, 16384):
-                            u1 = min(u_chr.size, u0 + 16384)
-                            uc_blk = u_chr[u0:u1]
-                            g_u = lidx[uc_blk]
-                            loc_u = nz_pos_map[g_u]
-                            ok_u = loc_u >= 0
-                            p0_u_mat = np.full((uc_blk.size, n_donors_eff), 0.5, dtype=np.float64)
-                            if np.any(ok_u):
-                                lu_ok = loc_u[ok_u]
-                                if beta_cap_paired is None or not np.any(beta_cap_paired):
-                                    g_iv = g_mat_cap[lu_ok]
-                                    eA_iv = (g_iv @ w_dA_T_s1) * dd_pos
-                                    eB_iv = (g_iv @ w_dB_T_s1) * dd_neg
-                                else:
-                                    eta_iv = beta_cap_paired[0] + P_leaf[g_u[ok_u]] @ beta_cap_paired[1:]
-                                    eA_iv, eB_iv, _, _ = _solve_censored_gc_block(
-                                        l_cur_cap[lu_ok], c_cur_cap, eta_iv, wA_tot_s1, wB_tot_s1,
-                                        target_nz_cap[lu_ok], cap_C_c, w_dA_T_s1, w_dB_T_s1, need_jac=False,
-                                    )
-                                    eA_iv *= dd_pos; eB_iv *= dd_neg
-                                p0_u_mat[ok_u] = np.clip(eA_iv / np.maximum(eA_iv + eB_iv, 1e-15), 1e-12, 1.0 - 1e-12)
-                            M_u = X_cAB_u[:, u0:u1].toarray().T.astype(np.float64)
-                            ea_chr_d[uc_blk] = M_u * p0_u_mat
+                        if use_nat_cap:
+                            a_ip, a_ix, a_da, a_f32, b_ip, b_ix, b_da, b_f32 = ab_csc_parts
+                            u_chr_i32 = np.ascontiguousarray(u_chr, dtype=np.int32)
+                            lidx_i32 = np.ascontiguousarray(lidx, dtype=np.int32)
+                            P_f = np.ascontiguousarray(P_leaf, dtype=np.float64)
+                            D_s2 = int(P_f.shape[1]) if P_f.ndim == 2 else 0
+                            bet_s2 = np.zeros(D_s2 + 1, dtype=np.float64) if beta_cap_paired is None else np.ascontiguousarray(beta_cap_paired, dtype=np.float64)
+                            is_z_s2 = 0 if (beta_cap_paired is not None and np.any(bet_s2)) else 1
+                            c_i64_p = ctypes.POINTER(ctypes.c_int64)
+                            c_i32_p = ctypes.POINTER(ctypes.c_int32)
+                            c_f64_p = ctypes.POINTER(ctypes.c_double)
+                            lib_cap_da.intaglio_censored_gc_eval_subset(
+                                a_ip.ctypes.data_as(c_i64_p), a_ix.ctypes.data_as(c_i32_p), ctypes.c_void_p(a_da.ctypes.data), a_f32,
+                                b_ip.ctypes.data_as(c_i64_p), b_ix.ctypes.data_as(c_i32_p), ctypes.c_void_p(b_da.ctypes.data), b_f32,
+                                u_chr_i32.ctypes.data_as(c_i32_p), int(u_chr_i32.size),
+                                lidx_i32.ctypes.data_as(c_i32_p),
+                                nz_pos_map.ctypes.data_as(c_i32_p),
+                                l_cur_cap.ctypes.data_as(c_f64_p), target_nz_cap.ctypes.data_as(c_f64_p),
+                                c_cur_cap.ctypes.data_as(c_f64_p), int(c_cur_cap.size), int(cap_C_c),
+                                w_dA_cap.ctypes.data_as(c_f64_p), w_dB_cap.ctypes.data_as(c_f64_p),
+                                delta_d_paired.ctypes.data_as(c_f64_p), n_donors_eff,
+                                P_f.ctypes.data_as(c_f64_p), D_s2,
+                                bet_s2.ctypes.data_as(c_f64_p), is_z_s2,
+                                ctypes.c_void_p(l_solved_nat.ctypes.data) if (l_solved_nat is not None and not is_z_s2) else ctypes.c_void_p(0),
+                                ea_chr_d.ctypes.data_as(c_f64_p),
+                            )
+                        else:
+                            X_cAB_u = (X_cA[:, u_chr] + X_cB[:, u_chr]).tocsc()
+                            for u0 in range(0, u_chr.size, 16384):
+                                u1 = min(u_chr.size, u0 + 16384)
+                                uc_blk = u_chr[u0:u1]
+                                g_u = lidx[uc_blk]
+                                loc_u = nz_pos_map[g_u]
+                                ok_u = loc_u >= 0
+                                p0_u_mat = np.full((uc_blk.size, n_donors_eff), 0.5, dtype=np.float64)
+                                if np.any(ok_u):
+                                    lu_ok = loc_u[ok_u]
+                                    if beta_cap_paired is None or not np.any(beta_cap_paired):
+                                        g_iv = g_mat_cap[lu_ok]
+                                        eA_iv = (g_iv @ w_dA_T_s1) * dd_pos
+                                        eB_iv = (g_iv @ w_dB_T_s1) * dd_neg
+                                    else:
+                                        eta_iv = beta_cap_paired[0] + P_leaf[g_u[ok_u]] @ beta_cap_paired[1:]
+                                        eA_iv, eB_iv, _, _ = _solve_censored_gc_block(
+                                            l_cur_cap[lu_ok], c_cur_cap, eta_iv, wA_tot_s1, wB_tot_s1,
+                                            target_nz_cap[lu_ok], cap_C_c, w_dA_T_s1, w_dB_T_s1, need_jac=False,
+                                        )
+                                        eA_iv *= dd_pos; eB_iv *= dd_neg
+                                    p0_u_mat[ok_u] = np.clip(eA_iv / np.maximum(eA_iv + eB_iv, 1e-15), 1e-12, 1.0 - 1e-12)
+                                M_u = X_cAB_u[:, u0:u1].toarray().T.astype(np.float64)
+                                ea_chr_d[uc_blk] = M_u * p0_u_mat
                     pref_ea_chr_cap = np.vstack([np.zeros((1, n_donors_eff), dtype=np.float64), np.cumsum(ea_chr_d, axis=0)])
             else:
                 X_cU = X_unit_csc[:, lidx]

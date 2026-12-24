@@ -139,6 +139,61 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.intaglio_bh_and_grenander_f32.restype = ctypes.c_int32
 
+    if hasattr(lib, "intaglio_precompute_capped_poisson_null"):
+        lib.intaglio_precompute_capped_poisson_null.argtypes = [
+            c_f64_p, ctypes.c_int32,
+            c_f64_p, c_f64_p, ctypes.c_int32, ctypes.c_int32,
+            c_f64_p, c_f64_p, ctypes.c_void_p,
+        ]
+        lib.intaglio_precompute_capped_poisson_null.restype = None
+
+    if hasattr(lib, "intaglio_censored_gc_nll_gh"):
+        lib.intaglio_censored_gc_nll_gh.argtypes = [
+            c_i64_p, c_i32_p, ctypes.c_void_p, ctypes.c_int32,
+            c_i64_p, c_i32_p, ctypes.c_void_p, ctypes.c_int32,
+            c_i32_p, ctypes.c_int32,
+            c_f64_p, c_f64_p,
+            c_f64_p, ctypes.c_int32, ctypes.c_int32,
+            c_f64_p, c_f64_p, c_i8_p, ctypes.c_int32,
+            c_f64_p, c_f64_p, ctypes.c_int32,
+            c_f64_p, ctypes.c_int32, ctypes.c_int32,
+            c_f64_p, c_f64_p, c_f64_p, c_f64_p,
+            ctypes.c_void_p,
+        ]
+        lib.intaglio_censored_gc_nll_gh.restype = None
+
+    if hasattr(lib, "intaglio_censored_gc_offsets_and_ea"):
+        lib.intaglio_censored_gc_offsets_and_ea.argtypes = [
+            c_i64_p, c_i32_p, ctypes.c_void_p, ctypes.c_int32,
+            c_i64_p, c_i32_p, ctypes.c_void_p, ctypes.c_int32,
+            c_i32_p, ctypes.c_int32,
+            c_f64_p, c_f64_p,
+            c_f64_p, ctypes.c_int32, ctypes.c_int32,
+            c_f64_p, c_f64_p, c_i8_p, ctypes.c_int32,
+            c_f64_p, ctypes.c_int32,
+            c_f64_p, ctypes.c_int32,
+            ctypes.c_void_p,
+            c_f64_p, ctypes.c_void_p,
+        ]
+        lib.intaglio_censored_gc_offsets_and_ea.restype = None
+
+    if hasattr(lib, "intaglio_censored_gc_eval_subset"):
+        lib.intaglio_censored_gc_eval_subset.argtypes = [
+            c_i64_p, c_i32_p, ctypes.c_void_p, ctypes.c_int32,
+            c_i64_p, c_i32_p, ctypes.c_void_p, ctypes.c_int32,
+            c_i32_p, ctypes.c_int32,
+            c_i32_p,
+            c_i32_p,
+            c_f64_p, c_f64_p,
+            c_f64_p, ctypes.c_int32, ctypes.c_int32,
+            c_f64_p, c_f64_p, c_f64_p, ctypes.c_int32,
+            c_f64_p, ctypes.c_int32,
+            c_f64_p, ctypes.c_int32,
+            ctypes.c_void_p,
+            c_f64_p,
+        ]
+        lib.intaglio_censored_gc_eval_subset.restype = None
+
     if hasattr(lib, "intaglio_aj2_draw"):
         vp = ctypes.c_void_p
         ci = ctypes.c_int32

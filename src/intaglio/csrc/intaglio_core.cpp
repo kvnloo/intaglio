@@ -3098,4 +3098,1494 @@ int32_t intaglio_bh_and_grenander_f32(
 }
 } // extern "C"
 
+
+// =============================================================================
+// Exact Censored-Poisson Paired-Donor GC Kernels (v0.8.0+ fast path)
+// =============================================================================
+
+namespace {
+
+constexpr int K_POLY = 11;
+constexpr double POLY_MU_MAX = 0.1;
+
+inline double read_csc_val(const void* data, int64_t idx, int32_t is_f32) noexcept {
+    return is_f32 ? static_cast<double>(static_cast<const float*>(data)[idx])
+                  : static_cast<const double*>(data)[idx];
+}
+
+inline double stable_expit(double x) noexcept {
+    if (x >= 0.0) {
+        const double z = std::exp(-x);
+        return 1.0 / (1.0 + z);
+    }
+    const double z = std::exp(x);
+    return z / (1.0 + z);
+}
+
+inline double stable_log1pexp(double x) noexcept {
+    if (x > 0.0) return x + std::log1p(std::exp(-x));
+    return std::log1p(std::exp(x));
+}
+
+inline uint64_t double_bits(double x) noexcept {
+    if (x == 0.0) x = 0.0; // canonicalize -0.0
+    uint64_t b = 0;
+    std::memcpy(&b, &x, sizeof(b));
+    return b;
+}
+
+struct CapPolyCoeffs {
+    int32_t cap_C = 1;
+    int k_max = K_POLY;
+    double coef[K_POLY + 1]{};
+    double lgamma_c1 = 0.0;
+    double lgamma_c = 0.0;
+    double mu_tiny = 0.0;
+
+    void init(int32_t c_in) noexcept {
+        cap_C = c_in < 1 ? 1 : c_in;
+        for (int k = 0; k <= K_POLY; ++k) coef[k] = 0.0;
+        coef[1] = 1.0;
+        if (cap_C >= K_POLY) {
+            k_max = 1;
+        } else {
+            k_max = K_POLY;
+            // Exact Taylor series of g_C(mu) = mu + sum_{k=C+1}^inf (-1)^(k-C) * C(k-2, C-1) / k! * mu^k
+            // Truncation error at mu <= 0.1 is <= 2^10 / 12! * 0.1^12 < 2.2e-18 (below float64 ULP).
+            double fact = 1.0;
+            for (int k = 2; k <= K_POLY; ++k) {
+                fact *= static_cast<double>(k);
+                if (k <= cap_C) continue;
+                double binom = 1.0;
+                const int n_b = k - 2;
+                const int r_b = cap_C - 1;
+                const int r_eff = r_b < (n_b - r_b) ? r_b : (n_b - r_b);
+                for (int j = 1; j <= r_eff; ++j) {
+                    binom = binom * static_cast<double>(n_b - r_eff + j) / static_cast<double>(j);
+                }
+                const double sgn = ((k - cap_C) & 1) ? -1.0 : 1.0;
+                coef[k] = sgn * binom / fact;
+            }
+        }
+        const double cd = static_cast<double>(cap_C);
+        lgamma_c1 = std::lgamma(cd + 1.0);
+        lgamma_c = std::lgamma(cd);
+        // For C >= 3, mu^C / C! < exp(-40) ~= 4.2e-18 => g_C(mu) = mu, dg_C(mu) = 1 to float64 precision.
+        mu_tiny = (cap_C >= 3) ? std::exp((-40.0 + lgamma_c1) / cd) : 0.0;
+    }
+};
+
+inline void censored_poisson_g_dg(
+    double mu,
+    const CapPolyCoeffs& cp,
+    double& g,
+    double& dg
+) noexcept {
+    if (mu <= 0.0) {
+        g = 0.0;
+        dg = 1.0;
+        return;
+    }
+    if (mu <= POLY_MU_MAX) {
+        if (cp.k_max == 1) {
+            g = mu;
+            dg = 1.0;
+            return;
+        }
+        double gv = 0.0;
+        double dgv = 0.0;
+        for (int k = cp.k_max; k >= 1; --k) {
+            const double ck = cp.coef[k];
+            gv = gv * mu + ck;
+            dgv = dgv * mu + static_cast<double>(k) * ck;
+        }
+        g = gv * mu;
+        dg = dgv;
+        return;
+    }
+    const int32_t cap_C = cp.cap_C;
+    if (cap_C <= 1) {
+        dg = std::exp(-mu);
+        g = 1.0 - dg;
+        return;
+    }
+    if (cap_C == 2) {
+        const double e = std::exp(-mu);
+        dg = std::clamp(e * (1.0 + mu), 0.0, 1.0);
+        g = std::clamp(2.0 - e * (2.0 + mu), 0.0, 2.0);
+        return;
+    }
+    if (mu <= cp.mu_tiny) {
+        g = mu;
+        dg = 1.0;
+        return;
+    }
+    const double cd = static_cast<double>(cap_C);
+    if (mu < cd) {
+        const double log_tc = cd * std::log(mu) - mu - cp.lgamma_c1;
+        if (log_tc < -745.0) {
+            g = mu;
+            dg = 1.0;
+            return;
+        }
+        double t = std::exp(log_tc);
+        double p_ge_c = t;
+        double exc = 0.0;
+        for (int64_t k = static_cast<int64_t>(cap_C) + 1; ; ++k) {
+            t *= mu / static_cast<double>(k);
+            p_ge_c += t;
+            const double d_exc = static_cast<double>(k - cap_C) * t;
+            exc += d_exc;
+            if (t <= 1e-16 * p_ge_c && d_exc <= 1e-16 * (exc + mu)) break;
+        }
+        dg = std::clamp(1.0 - p_ge_c, 0.0, 1.0);
+        g = std::clamp(mu - exc, 0.0, cd);
+        return;
+    }
+    const double log_tcm1 = static_cast<double>(cap_C - 1) * std::log(mu) - mu - cp.lgamma_c;
+    if (log_tcm1 < -745.0) {
+        g = cd;
+        dg = 0.0;
+        return;
+    }
+    double t = std::exp(log_tcm1);
+    double q_cm1 = t;
+    double def = t;
+    for (int32_t k = cap_C - 2; k >= 0; --k) {
+        t *= static_cast<double>(k + 1) / mu;
+        q_cm1 += t;
+        const double d_def = static_cast<double>(cap_C - k) * t;
+        def += d_def;
+        if (d_def <= 1e-16 * def && t <= 1e-16 * q_cm1) break;
+    }
+    dg = std::clamp(q_cm1, 0.0, 1.0);
+    g = std::clamp(cd - def, 0.0, cd);
+}
+
+struct MomentCtx {
+    CapPolyCoeffs cp;
+    double c_max = 0.0;
+    double inv_c_max = 0.0;
+    double MA[K_POLY + 1]{};
+    double MB[K_POLY + 1]{};
+    std::vector<double> MdA; // n_donors * (K_POLY + 1)
+    std::vector<double> MdB; // n_donors * (K_POLY + 1)
+
+    void init(
+        const double* c_bin, int32_t n_b, int32_t cap_C,
+        const double* wA_tot, const double* wB_tot,
+        const double* wdA, const double* wdB, int32_t n_donors
+    ) {
+        cp.init(cap_C);
+        c_max = 0.0;
+        for (int32_t b = 0; b < n_b; ++b) {
+            if (c_bin[b] > c_max) c_max = c_bin[b];
+        }
+        inv_c_max = (c_max > 0.0) ? (1.0 / c_max) : 0.0;
+        const int km = cp.k_max;
+        std::vector<double> cn_pow(static_cast<size_t>(n_b) * static_cast<size_t>(km + 1), 0.0);
+        for (int32_t b = 0; b < n_b; ++b) {
+            const double cn = c_bin[b] * inv_c_max;
+            double p = cn;
+            for (int k = 1; k <= km; ++k) {
+                cn_pow[static_cast<size_t>(b) * static_cast<size_t>(km + 1) + static_cast<size_t>(k)] = p;
+                p *= cn;
+            }
+        }
+        for (int k = 0; k <= K_POLY; ++k) { MA[k] = 0.0; MB[k] = 0.0; }
+        for (int k = 1; k <= km; ++k) {
+            const double ck = cp.coef[k];
+            if (ck == 0.0) continue;
+            double sA = 0.0, sB = 0.0;
+            for (int32_t b = 0; b < n_b; ++b) {
+                const double cpw = cn_pow[static_cast<size_t>(b) * static_cast<size_t>(km + 1) + static_cast<size_t>(k)];
+                sA += wA_tot[b] * cpw;
+                sB += wB_tot[b] * cpw;
+            }
+            MA[k] = ck * sA;
+            MB[k] = ck * sB;
+        }
+        MdA.assign(static_cast<size_t>(n_donors) * static_cast<size_t>(K_POLY + 1), 0.0);
+        MdB.assign(static_cast<size_t>(n_donors) * static_cast<size_t>(K_POLY + 1), 0.0);
+        for (int32_t d = 0; d < n_donors; ++d) {
+            const double* rA = wdA + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+            const double* rB = wdB + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+            double* mA = MdA.data() + static_cast<size_t>(d) * static_cast<size_t>(K_POLY + 1);
+            double* mB = MdB.data() + static_cast<size_t>(d) * static_cast<size_t>(K_POLY + 1);
+            for (int k = 1; k <= km; ++k) {
+                const double ck = cp.coef[k];
+                if (ck == 0.0) continue;
+                double sA = 0.0, sB = 0.0;
+                for (int32_t b = 0; b < n_b; ++b) {
+                    const double cpw = cn_pow[static_cast<size_t>(b) * static_cast<size_t>(km + 1) + static_cast<size_t>(k)];
+                    sA += rA[b] * cpw;
+                    sB += rB[b] * cpw;
+                }
+                mA[k] = ck * sA;
+                mB[k] = ck * sB;
+            }
+        }
+    }
+};
+
+// Solve leaf censored-GC equation for non-zero beta.
+// Returns true if converged solution lies in the exact moment-polynomial regime (max(tA, tB) <= POLY_MU_MAX),
+// filling (tA_out, tB_out, SA_tot_out, SB_tot_out); otherwise returns false and fills (gA, gB, muA, dgA, muB, dgB).
+inline bool solve_leaf_censored_gc_fast(
+    double l_base,
+    double target,
+    const double* c_bin,
+    int32_t n_b,
+    const double* wA_tot,
+    const double* wB_tot,
+    double hA,
+    double hB,
+    const MomentCtx& mctx,
+    int32_t need_jac,
+    double& l_t_out,
+    double& tA_out,
+    double& tB_out,
+    double& SA_tot_out,
+    double& SB_tot_out,
+    double* gA,
+    double* gB,
+    double* muA,
+    double* dgA,
+    double* muB,
+    double* dgB
+) noexcept {
+    const double sA1 = mctx.MA[1];
+    const double sB1 = mctx.MB[1];
+    const double denom1 = std::max(sA1 * hA + sB1 * hB, 1e-300);
+    const double mix_h = (sA1 + sB1 > 0.0) ? std::max(denom1 / (sA1 + sB1), 1e-12) : 1.0;
+    double l_t = std::max(l_base / mix_h, 1e-12);
+    const double h_max = hA > hB ? hA : hB;
+    const double c_max = mctx.c_max;
+    const int km = mctx.cp.k_max;
+
+    // Fast path: exact moment polynomial when max(lA, lB) * c_max <= POLY_MU_MAX (95%+ of leaves).
+    if (c_max > 0.0 && l_t * h_max * c_max <= POLY_MU_MAX) {
+        if (km == 1) {
+            // Exact linear regime (cap_C >= 11 and mu <= 0.1): g_C(mu) = mu to float64 precision.
+            const double t_lin = std::max(target / denom1, 1e-12 * c_max);
+            if (t_lin * h_max <= POLY_MU_MAX) {
+                l_t_out = t_lin * mctx.inv_c_max;
+                tA_out = t_lin * hA;
+                tB_out = t_lin * hB;
+                SA_tot_out = sA1 * tA_out;
+                SB_tot_out = sB1 * tB_out;
+                return true;
+            }
+        } else {
+            double t = l_t * c_max;
+            bool stayed_poly = true;
+            double sA_tot = 0.0, sB_tot = 0.0;
+            for (int it = 0; it < 8; ++it) {
+                const double tA = t * hA;
+                const double tB = t * hB;
+                if (tA > POLY_MU_MAX || tB > POLY_MU_MAX) {
+                    stayed_poly = false;
+                    l_t = t * mctx.inv_c_max;
+                    break;
+                }
+                double fA = 0.0, fB = 0.0, dA = 0.0, dB = 0.0;
+                for (int k = km; k >= 1; --k) {
+                    const double mAk = mctx.MA[k];
+                    const double mBk = mctx.MB[k];
+                    fA = fA * tA + mAk;
+                    fB = fB * tB + mBk;
+                    dA = dA * tA + static_cast<double>(k) * mAk;
+                    dB = dB * tB + static_cast<double>(k) * mBk;
+                }
+                const double fv = fA * tA + fB * tB - target;
+                const double dfv = std::max(dA * hA + dB * hB, 1e-30);
+                sA_tot = dA * tA;
+                sB_tot = dB * tB;
+                const double t_new = std::max(t - fv / dfv, 1e-12 * c_max);
+                const double rel = std::abs(t_new - t) / std::max(t, 1e-12 * c_max);
+                t = t_new;
+                if (rel <= 1e-10) {
+                    if (t * h_max <= POLY_MU_MAX) {
+                        if (need_jac && rel > 1e-12) {
+                            const double tAf = t * hA;
+                            const double tBf = t * hB;
+                            double dAf = 0.0, dBf = 0.0;
+                            for (int k = km; k >= 1; --k) {
+                                dAf = dAf * tAf + static_cast<double>(k) * mctx.MA[k];
+                                dBf = dBf * tBf + static_cast<double>(k) * mctx.MB[k];
+                            }
+                            sA_tot = dAf * tAf;
+                            sB_tot = dBf * tBf;
+                        }
+                        l_t_out = t * mctx.inv_c_max;
+                        tA_out = t * hA;
+                        tB_out = t * hB;
+                        SA_tot_out = sA_tot;
+                        SB_tot_out = sB_tot;
+                        return true;
+                    }
+                    stayed_poly = false;
+                    l_t = t * mctx.inv_c_max;
+                    break;
+                }
+            }
+            if (stayed_poly && t * h_max <= POLY_MU_MAX) {
+                l_t_out = t * mctx.inv_c_max;
+                tA_out = t * hA;
+                tB_out = t * hB;
+                SA_tot_out = sA_tot;
+                SB_tot_out = sB_tot;
+                return true;
+            }
+        }
+    }
+
+    // Exact per-bin censored-Poisson Newton fallback (for saturated / high-mu leaves).
+    auto eval_ab = [&](double lv, double& f_out, double& df_out) {
+        double fv = -target;
+        double dfA = 0.0, dfB = 0.0;
+        const double lA = lv * hA;
+        const double lB = lv * hB;
+        for (int32_t b = 0; b < n_b; ++b) {
+            const double cb = c_bin[b];
+            const double mA = lA * cb;
+            const double mB = lB * cb;
+            double gAv, dgAv, gBv, dgBv;
+            censored_poisson_g_dg(mA, mctx.cp, gAv, dgAv);
+            censored_poisson_g_dg(mB, mctx.cp, gBv, dgBv);
+            gA[b] = gAv;
+            gB[b] = gBv;
+            if (need_jac) {
+                muA[b] = mA;
+                dgA[b] = dgAv;
+                muB[b] = mB;
+                dgB[b] = dgBv;
+            }
+            fv += wA_tot[b] * gAv + wB_tot[b] * gBv;
+            dfA += wA_tot[b] * (dgAv * cb);
+            dfB += wB_tot[b] * (dgBv * cb);
+        }
+        f_out = fv;
+        df_out = std::max(dfA * hA + dfB * hB, 1e-30);
+    };
+
+    double f = 0.0, df = 1.0;
+    eval_ab(l_t, f, df);
+    double l_new = std::max(l_t - f / df, 1e-12);
+    const double rel0 = std::abs(l_new - l_t) / std::max(l_t, 1e-12);
+    l_t = l_new;
+    if (rel0 > 1e-7) {
+        double ra = rel0;
+        for (int it = 0; it < 6; ++it) {
+            eval_ab(l_t, f, df);
+            const double l_na = std::max(l_t - f / df, 1e-12);
+            ra = std::abs(l_na - l_t) / std::max(l_t, 1e-12);
+            l_t = l_na;
+            if (ra <= 1e-9) break;
+        }
+        if (ra > 1e-9 || rel0 > 1e-5) {
+            eval_ab(l_t, f, df);
+        }
+    }
+    l_t_out = l_t;
+    return false;
+}
+
+inline int32_t gather_col_ab(
+    int32_t col,
+    int32_t n_donors,
+    const int64_t* a_indptr, const int32_t* a_indices, const void* a_data, int32_t a_is_f32,
+    const int64_t* b_indptr, const int32_t* b_indices, const void* b_data, int32_t b_is_f32,
+    uint8_t* seen, int32_t* touched, double* k_buf, double* m_buf
+) noexcept {
+    int32_t n_touch = 0;
+    const int64_t a0 = a_indptr[col], a1 = a_indptr[col + 1];
+    for (int64_t p = a0; p < a1; ++p) {
+        const int32_t d = a_indices[p];
+        if (d < 0 || d >= n_donors) continue;
+        const double v = read_csc_val(a_data, p, a_is_f32);
+        if (v == 0.0) continue;
+        if (!seen[d]) {
+            seen[d] = 1;
+            touched[n_touch++] = d;
+        }
+        k_buf[d] += v;
+        m_buf[d] += v;
+    }
+    const int64_t b0 = b_indptr[col], b1 = b_indptr[col + 1];
+    for (int64_t p = b0; p < b1; ++p) {
+        const int32_t d = b_indices[p];
+        if (d < 0 || d >= n_donors) continue;
+        const double v = read_csc_val(b_data, p, b_is_f32);
+        if (v == 0.0) continue;
+        if (!seen[d]) {
+            seen[d] = 1;
+            touched[n_touch++] = d;
+        }
+        m_buf[d] += v;
+    }
+    for (int32_t i = 1; i < n_touch; ++i) {
+        const int32_t key = touched[i];
+        int32_t j = i - 1;
+        while (j >= 0 && touched[j] > key) {
+            touched[j + 1] = touched[j];
+            --j;
+        }
+        touched[j + 1] = key;
+    }
+    return n_touch;
+}
+
+inline double solve_1d_armijo_offset_cpp(
+    const double* l0_v,
+    const double* m_v,
+    size_t n_ent,
+    double tot_m,
+    double tot_k,
+    double eps_reg
+) noexcept {
+    if (tot_m <= 0.0 || n_ent == 0) return 0.0;
+    auto eval_nll = [&](double dl) -> double {
+        double s = 0.0;
+        for (size_t i = 0; i < n_ent; ++i) {
+            s += m_v[i] * stable_log1pexp(l0_v[i] + dl);
+        }
+        return s - tot_k * dl + 0.5 * eps_reg * dl * dl;
+    };
+    double dl = 0.0;
+    double cur = eval_nll(dl);
+    for (int it = 0; it < 50; ++it) {
+        double mp = 0.0, h = eps_reg;
+        for (size_t i = 0; i < n_ent; ++i) {
+            const double p = stable_expit(l0_v[i] + dl);
+            const double mi = m_v[i];
+            mp += mi * p;
+            h += mi * p * (1.0 - p);
+        }
+        const double g = tot_k - mp - eps_reg * dl;
+        if (std::abs(g) <= 1e-7 * (1.0 + tot_m)) break;
+        const double step = g / h;
+        const double dir_d = -g * step;
+        if (dir_d >= 0.0) break;
+        double a_ls = 1.0;
+        bool acc = false;
+        for (int ls = 0; ls < 30; ++ls) {
+            const double cand = dl + a_ls * step;
+            const double c_nll = eval_nll(cand);
+            if (c_nll <= cur + 1e-4 * a_ls * dir_d) {
+                dl = cand;
+                cur = c_nll;
+                acc = true;
+                break;
+            }
+            a_ls *= 0.5;
+        }
+        if (!acc || std::abs(a_ls * step) <= 1e-8 * (1.0 + std::abs(dl))) break;
+    }
+    return dl;
+}
+
+// Build deterministic sorted unique table for double values (exact bit identity).
+inline void build_unique_doubles(
+    const double* vals,
+    int32_t n,
+    std::vector<double>& uniq_vals,
+    std::vector<int32_t>& u_of_i,
+    std::vector<int32_t>* u_mult = nullptr
+) {
+    u_of_i.resize(static_cast<size_t>(n));
+    std::unordered_map<uint64_t, int32_t> seen;
+    seen.reserve(std::min<size_t>(static_cast<size_t>(n), 4096));
+    std::vector<double> raw_u;
+    raw_u.reserve(std::min<size_t>(static_cast<size_t>(n), 4096));
+    for (int32_t i = 0; i < n; ++i) {
+        const uint64_t b = double_bits(vals[i]);
+        auto it = seen.find(b);
+        if (it == seen.end()) {
+            const int32_t id = static_cast<int32_t>(raw_u.size());
+            seen.emplace(b, id);
+            raw_u.push_back(vals[i]);
+            u_of_i[static_cast<size_t>(i)] = id;
+        } else {
+            u_of_i[static_cast<size_t>(i)] = it->second;
+        }
+    }
+    const int32_t n_u = static_cast<int32_t>(raw_u.size());
+    std::vector<int32_t> order(static_cast<size_t>(n_u));
+    for (int32_t u = 0; u < n_u; ++u) order[static_cast<size_t>(u)] = u;
+    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        return raw_u[static_cast<size_t>(a)] < raw_u[static_cast<size_t>(b)];
+    });
+    std::vector<int32_t> remap(static_cast<size_t>(n_u));
+    uniq_vals.resize(static_cast<size_t>(n_u));
+    for (int32_t u = 0; u < n_u; ++u) {
+        const int32_t orig = order[static_cast<size_t>(u)];
+        uniq_vals[static_cast<size_t>(u)] = raw_u[static_cast<size_t>(orig)];
+        remap[static_cast<size_t>(orig)] = u;
+    }
+    if (u_mult) u_mult->assign(static_cast<size_t>(n_u), 0);
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t nu = remap[static_cast<size_t>(u_of_i[static_cast<size_t>(i)])];
+        u_of_i[static_cast<size_t>(i)] = nu;
+        if (u_mult) (*u_mult)[static_cast<size_t>(nu)] += 1;
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+void intaglio_precompute_capped_poisson_null(
+    const double* target,
+    int32_t n_nz,
+    const double* w_bin,
+    const double* target_bin_sum,
+    int32_t n_b,
+    int32_t cap_C,
+    double* l_cur,
+    double* c_cur,
+    double* out_g_mat
+) {
+    if (n_nz <= 0 || n_b <= 0) return;
+    CapPolyCoeffs cp;
+    cp.init(cap_C);
+
+    // Deduplicate identical (target[i], l_cur[i]) pairs: in scATAC-seq, 65k-2.3M leaves share
+    // only ~100-2000 unique target counts, reducing Newton work by 200x-1000x with exact parity.
+    std::vector<double> u_tgt;
+    std::vector<int32_t> u_of_i;
+    std::vector<int32_t> u_mult;
+    build_unique_doubles(target, n_nz, u_tgt, u_of_i, &u_mult);
+    const int32_t n_u = static_cast<int32_t>(u_tgt.size());
+
+    // Verify l_cur is also constant per unique target (always true for standard init); if not, solve directly.
+    std::vector<double> u_lcur(static_cast<size_t>(n_u), -1.0);
+    bool can_dedup = (n_u < n_nz);
+    if (can_dedup) {
+        for (int32_t i = 0; i < n_nz; ++i) {
+            const int32_t u = u_of_i[static_cast<size_t>(i)];
+            if (u_lcur[static_cast<size_t>(u)] < 0.0) {
+                u_lcur[static_cast<size_t>(u)] = l_cur[i];
+            } else if (u_lcur[static_cast<size_t>(u)] != l_cur[i]) {
+                can_dedup = false;
+                break;
+            }
+        }
+    }
+
+    const int32_t n_work = can_dedup ? n_u : n_nz;
+    const double* tgt_w = can_dedup ? u_tgt.data() : target;
+    double* l_w = can_dedup ? u_lcur.data() : l_cur;
+    const int32_t* mult_w = can_dedup ? u_mult.data() : nullptr;
+
+    constexpr int32_t CHUNK = 4096;
+    const int32_t n_chunks = (n_work + CHUNK - 1) / CHUNK;
+    std::vector<double> l_prev(static_cast<size_t>(n_work));
+    std::vector<double> c_prev(static_cast<size_t>(n_b));
+    std::vector<double> chunk_fb(static_cast<size_t>(n_chunks) * static_cast<size_t>(n_b));
+    std::vector<double> chunk_dfb(static_cast<size_t>(n_chunks) * static_cast<size_t>(n_b));
+
+    for (int outer = 0; outer < 50; ++outer) {
+        std::memcpy(l_prev.data(), l_w, static_cast<size_t>(n_work) * sizeof(double));
+        std::memcpy(c_prev.data(), c_cur, static_cast<size_t>(n_b) * sizeof(double));
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(n_work >= CHUNK)
+#endif
+        for (int32_t i = 0; i < n_work; ++i) {
+            double lv = l_w[i];
+            const double tgt = tgt_w[i];
+            for (int it = 0; it < 8; ++it) {
+                double fv = -tgt;
+                double dfv = 0.0;
+                for (int32_t b = 0; b < n_b; ++b) {
+                    double gv, dgv;
+                    censored_poisson_g_dg(lv * c_cur[b], cp, gv, dgv);
+                    const double wb = w_bin[b];
+                    fv += wb * gv;
+                    dfv += wb * dgv * c_cur[b];
+                }
+                const double denom = dfv > 1e-15 ? dfv : 1e-15;
+                const double step_l = fv / denom;
+                const double l_new = std::max(lv - step_l, 1e-12);
+                const double rel = std::abs(step_l) / std::max(l_new, 1e-12);
+                lv = l_new;
+                if (rel < 1e-10) break;
+            }
+            l_w[i] = lv;
+        }
+
+        for (int it = 0; it < 4; ++it) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(n_chunks > 1)
+#endif
+            for (int32_t ch = 0; ch < n_chunks; ++ch) {
+                const int32_t i0 = ch * CHUNK;
+                const int32_t i1 = std::min(n_work, i0 + CHUNK);
+                double* fb_loc = chunk_fb.data() + static_cast<size_t>(ch) * static_cast<size_t>(n_b);
+                double* dfb_loc = chunk_dfb.data() + static_cast<size_t>(ch) * static_cast<size_t>(n_b);
+                for (int32_t b = 0; b < n_b; ++b) {
+                    fb_loc[b] = 0.0;
+                    dfb_loc[b] = 0.0;
+                }
+                for (int32_t i = i0; i < i1; ++i) {
+                    const double lv = l_w[i];
+                    const double mw = mult_w ? static_cast<double>(mult_w[i]) : 1.0;
+                    for (int32_t b = 0; b < n_b; ++b) {
+                        double gv, dgv;
+                        censored_poisson_g_dg(lv * c_cur[b], cp, gv, dgv);
+                        fb_loc[b] += mw * gv;
+                        dfb_loc[b] += mw * dgv * lv;
+                    }
+                }
+            }
+
+            double max_rel_c = 0.0;
+            for (int32_t b = 0; b < n_b; ++b) {
+                double sum_g = 0.0, sum_dg_l = 0.0;
+                for (int32_t ch = 0; ch < n_chunks; ++ch) {
+                    sum_g += chunk_fb[static_cast<size_t>(ch) * static_cast<size_t>(n_b) + static_cast<size_t>(b)];
+                    sum_dg_l += chunk_dfb[static_cast<size_t>(ch) * static_cast<size_t>(n_b) + static_cast<size_t>(b)];
+                }
+                const double fb = sum_g - target_bin_sum[b];
+                const double dfb = std::max(sum_dg_l, 1e-15);
+                const double step_c = fb / dfb;
+                const double c_new = std::max(c_cur[b] - step_c, 1e-9);
+                const double rel = std::abs(step_c) / std::max(c_new, 1e-9);
+                if (rel > max_rel_c) max_rel_c = rel;
+                c_cur[b] = c_new;
+            }
+            if (max_rel_c < 1e-10) break;
+        }
+
+        double rel_l = 0.0;
+        for (int32_t i = 0; i < n_work; ++i) {
+            const double r = std::abs(l_w[i] - l_prev[static_cast<size_t>(i)]) / std::max(l_w[i], 1e-12);
+            if (r > rel_l) rel_l = r;
+        }
+        double rel_c = 0.0;
+        for (int32_t b = 0; b < n_b; ++b) {
+            const double r = std::abs(c_cur[b] - c_prev[static_cast<size_t>(b)]) / std::max(c_cur[b], 1e-9);
+            if (r > rel_c) rel_c = r;
+        }
+        if (std::max(rel_l, rel_c) < 1e-10) break;
+    }
+
+    if (can_dedup) {
+        for (int32_t i = 0; i < n_nz; ++i) {
+            l_cur[i] = u_lcur[static_cast<size_t>(u_of_i[static_cast<size_t>(i)])];
+        }
+        if (out_g_mat != nullptr) {
+            std::vector<double> g_u(static_cast<size_t>(n_u) * static_cast<size_t>(n_b));
+            for (int32_t u = 0; u < n_u; ++u) {
+                const double lv = u_lcur[static_cast<size_t>(u)];
+                double* row = g_u.data() + static_cast<size_t>(u) * static_cast<size_t>(n_b);
+                for (int32_t b = 0; b < n_b; ++b) {
+                    double gv, dgv;
+                    censored_poisson_g_dg(lv * c_cur[b], cp, gv, dgv);
+                    row[b] = gv;
+                }
+            }
+            for (int32_t i = 0; i < n_nz; ++i) {
+                const int32_t u = u_of_i[static_cast<size_t>(i)];
+                std::memcpy(
+                    out_g_mat + static_cast<size_t>(i) * static_cast<size_t>(n_b),
+                    g_u.data() + static_cast<size_t>(u) * static_cast<size_t>(n_b),
+                    static_cast<size_t>(n_b) * sizeof(double)
+                );
+            }
+        }
+    } else if (out_g_mat != nullptr) {
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(n_nz >= CHUNK)
+#endif
+        for (int32_t i = 0; i < n_nz; ++i) {
+            const double lv = l_cur[i];
+            double* row = out_g_mat + static_cast<size_t>(i) * static_cast<size_t>(n_b);
+            for (int32_t b = 0; b < n_b; ++b) {
+                double gv, dgv;
+                censored_poisson_g_dg(lv * c_cur[b], cp, gv, dgv);
+                row[b] = gv;
+            }
+        }
+    }
+}
+
+void intaglio_censored_gc_nll_gh(
+    const int64_t* a_indptr, const int32_t* a_indices, const void* a_data, int32_t a_is_f32,
+    const int64_t* b_indptr, const int32_t* b_indices, const void* b_data, int32_t b_is_f32,
+    const int32_t* nz_idx, int32_t n_nz,
+    const double* l_base, const double* target_nz,
+    const double* c_bin, int32_t n_b, int32_t cap_C,
+    const double* wdA, const double* wdB, const int8_t* act_mask, int32_t n_donors,
+    const double* bg_leaf_w, const double* P_leaf, int32_t D,
+    const double* beta, int32_t is_zero_beta, int32_t need_gh,
+    double* out_nll, double* out_tot_m, double* out_g, double* out_H,
+    double* out_l_t
+) {
+    const int32_t D_cap = D + 1;
+    *out_nll = 0.0;
+    *out_tot_m = 0.0;
+    if (need_gh) {
+        std::memset(out_g, 0, static_cast<size_t>(D_cap) * sizeof(double));
+        std::memset(out_H, 0, static_cast<size_t>(D_cap) * static_cast<size_t>(D_cap) * sizeof(double));
+    }
+    if (n_nz <= 0 || n_b <= 0 || n_donors <= 0) return;
+
+    std::vector<double> wA_tot(static_cast<size_t>(n_b), 0.0);
+    std::vector<double> wB_tot(static_cast<size_t>(n_b), 0.0);
+    for (int32_t d = 0; d < n_donors; ++d) {
+        const double* rA = wdA + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+        const double* rB = wdB + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+        for (int32_t b = 0; b < n_b; ++b) {
+            wA_tot[static_cast<size_t>(b)] += rA[b];
+            wB_tot[static_cast<size_t>(b)] += rB[b];
+        }
+    }
+
+    uint8_t seen_stk[64];
+    int32_t touch_stk[64];
+    double k_stk[64], m_stk[64];
+    std::vector<uint8_t> seen_heap;
+    std::vector<int32_t> touch_heap;
+    std::vector<double> km_heap;
+    uint8_t* seen = seen_stk;
+    int32_t* touched = touch_stk;
+    double *k_buf = k_stk, *m_buf = m_stk;
+    if (n_donors > 64) {
+        seen_heap.assign(static_cast<size_t>(n_donors), 0);
+        touch_heap.resize(static_cast<size_t>(n_donors));
+        km_heap.assign(static_cast<size_t>(n_donors) * 2, 0.0);
+        seen = seen_heap.data();
+        touched = touch_heap.data();
+        k_buf = km_heap.data();
+        m_buf = k_buf + n_donors;
+    } else {
+        std::memset(seen_stk, 0, static_cast<size_t>(n_donors));
+        std::memset(k_stk, 0, static_cast<size_t>(n_donors) * sizeof(double));
+        std::memset(m_stk, 0, static_cast<size_t>(n_donors) * sizeof(double));
+    }
+
+    std::vector<double> p_row(static_cast<size_t>(D_cap), 0.0);
+    double nll = 0.0;
+    double tot_m_bg = 0.0;
+
+    // Fast exact path for beta == 0: deduplicate l_base (~100-2000 unique values vs 65k-2.3M leaves)
+    // and precompute per-(unique_l, donor) expectations once in L1/L2 cache!
+    if (is_zero_beta) {
+        CapPolyCoeffs cp;
+        cp.init(cap_C);
+        std::vector<double> u_lb;
+        std::vector<int32_t> u_of_i;
+        build_unique_doubles(l_base, n_nz, u_lb, u_of_i);
+        const int32_t n_u = static_cast<int32_t>(u_lb.size());
+        const size_t ud_sz = static_cast<size_t>(n_u) * static_cast<size_t>(n_donors);
+        std::vector<double> l0_u(ud_sz, 0.0);
+        std::vector<double> J_u(need_gh ? ud_sz : 0, 0.0);
+        std::vector<double> g_tmp(static_cast<size_t>(n_b));
+        std::vector<double> s_tmp(static_cast<size_t>(n_b));
+
+        for (int32_t u = 0; u < n_u; ++u) {
+            const double lv = u_lb[static_cast<size_t>(u)];
+            double SA_t = 0.0, SB_t = 0.0;
+            for (int32_t b = 0; b < n_b; ++b) {
+                const double m = lv * c_bin[b];
+                double gv, dgv;
+                censored_poisson_g_dg(m, cp, gv, dgv);
+                g_tmp[static_cast<size_t>(b)] = gv;
+                if (need_gh) {
+                    const double sv = m * dgv;
+                    s_tmp[static_cast<size_t>(b)] = sv;
+                    SA_t += sv * wA_tot[static_cast<size_t>(b)];
+                    SB_t += sv * wB_tot[static_cast<size_t>(b)];
+                }
+            }
+            const double S_den = std::max(SA_t + SB_t, 1e-15);
+            const double fA = SB_t / S_den;
+            const double fB = SA_t / S_den;
+            for (int32_t d = 0; d < n_donors; ++d) {
+                if (!act_mask[d]) continue;
+                const double* rA = wdA + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+                const double* rB = wdB + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+                double eA = 0.0, eB = 0.0, sA = 0.0, sB = 0.0;
+                if (need_gh) {
+                    for (int32_t b = 0; b < n_b; ++b) {
+                        eA += g_tmp[static_cast<size_t>(b)] * rA[b];
+                        eB += g_tmp[static_cast<size_t>(b)] * rB[b];
+                        sA += s_tmp[static_cast<size_t>(b)] * rA[b];
+                        sB += s_tmp[static_cast<size_t>(b)] * rB[b];
+                    }
+                } else {
+                    for (int32_t b = 0; b < n_b; ++b) {
+                        eA += g_tmp[static_cast<size_t>(b)] * rA[b];
+                        eB += g_tmp[static_cast<size_t>(b)] * rB[b];
+                    }
+                }
+                const size_t idx_ud = static_cast<size_t>(u) * static_cast<size_t>(n_donors) + static_cast<size_t>(d);
+                l0_u[idx_ud] = (eA > 0.0 && eB > 0.0)
+                    ? std::log(std::max(eA, 1e-300) / std::max(eB, 1e-300))
+                    : (eA > 0.0 ? 30.0 : -30.0);
+                if (need_gh) {
+                    J_u[idx_ud] = (sA / std::max(eA, 1e-15)) * fA + (sB / std::max(eB, 1e-15)) * fB;
+                }
+            }
+        }
+
+        for (int32_t i = 0; i < n_nz; ++i) {
+            if (out_l_t != nullptr) out_l_t[i] = l_base[i];
+            const int32_t col = nz_idx[i];
+            const double w_bg = bg_leaf_w[col];
+            if (w_bg <= 0.0) continue;
+
+            const int32_t n_touch = gather_col_ab(
+                col, n_donors,
+                a_indptr, a_indices, a_data, a_is_f32,
+                b_indptr, b_indices, b_data, b_is_f32,
+                seen, touched, k_buf, m_buf
+            );
+            if (n_touch == 0) continue;
+
+            const size_t u_off = static_cast<size_t>(u_of_i[static_cast<size_t>(i)]) * static_cast<size_t>(n_donors);
+            double res_leaf = 0.0, w_leaf = 0.0;
+            bool any_active = false;
+            for (int32_t t = 0; t < n_touch; ++t) {
+                const int32_t d = touched[t];
+                const double k_d = k_buf[d];
+                const double m_d = m_buf[d];
+                seen[d] = 0;
+                k_buf[d] = 0.0;
+                m_buf[d] = 0.0;
+                if (!act_mask[d] || m_d == 0.0) continue;
+                any_active = true;
+                const double M_bg = m_d * w_bg;
+                const double K_bg = k_d * w_bg;
+                tot_m_bg += M_bg;
+                const double l0 = l0_u[u_off + static_cast<size_t>(d)];
+                nll += M_bg * stable_log1pexp(l0) - K_bg * l0;
+                if (need_gh) {
+                    const double p_m = stable_expit(l0);
+                    const double J = J_u[u_off + static_cast<size_t>(d)];
+                    res_leaf += (K_bg - M_bg * p_m) * J;
+                    w_leaf += (M_bg * p_m * (1.0 - p_m)) * (J * J);
+                }
+            }
+            if (need_gh && any_active) {
+                const double* P_c = P_leaf + static_cast<size_t>(col) * static_cast<size_t>(D);
+                p_row[0] = 1.0;
+                for (int32_t p = 0; p < D; ++p) p_row[1 + p] = P_c[p];
+                for (int32_t p = 0; p < D_cap; ++p) {
+                    const double rp = p_row[p];
+                    out_g[p] += rp * res_leaf;
+                    const double wrp = w_leaf * rp;
+                    double* H_row = out_H + static_cast<size_t>(p) * static_cast<size_t>(D_cap);
+                    for (int32_t q = 0; q < D_cap; ++q) H_row[q] += wrp * p_row[q];
+                }
+            }
+        }
+        *out_nll = nll;
+        *out_tot_m = tot_m_bg;
+        return;
+    }
+
+    // Non-zero beta path: exact scaled moment polynomial (95%+ leaves, zero exp()) + exact per-bin fallback.
+    MomentCtx mctx;
+    mctx.init(c_bin, n_b, cap_C, wA_tot.data(), wB_tot.data(), wdA, wdB, n_donors);
+    const int km = mctx.cp.k_max;
+
+    double gA_stk[64], gB_stk[64], muA_stk[64], dgA_stk[64], muB_stk[64], dgB_stk[64];
+    std::vector<double> b_heap;
+    double *gA = gA_stk, *gB = gB_stk, *muA = muA_stk, *dgA = dgA_stk, *muB = muB_stk, *dgB = dgB_stk;
+    if (n_b > 64) {
+        b_heap.resize(static_cast<size_t>(n_b) * 6);
+        gA = b_heap.data(); gB = gA + n_b;
+        muA = gB + n_b; dgA = muA + n_b;
+        muB = dgA + n_b; dgB = muB + n_b;
+    }
+
+    double pA[K_POLY + 1], pB[K_POLY + 1], qA[K_POLY + 1], qB[K_POLY + 1];
+
+    for (int32_t i = 0; i < n_nz; ++i) {
+        if (out_l_t != nullptr) out_l_t[i] = -1.0;
+        const int32_t col = nz_idx[i];
+        const double w_bg = bg_leaf_w[col];
+        if (w_bg <= 0.0) continue;
+
+        const int32_t n_touch = gather_col_ab(
+            col, n_donors,
+            a_indptr, a_indices, a_data, a_is_f32,
+            b_indptr, b_indices, b_data, b_is_f32,
+            seen, touched, k_buf, m_buf
+        );
+        if (n_touch == 0) continue;
+
+        bool has_active = false;
+        for (int32_t t = 0; t < n_touch; ++t) {
+            if (act_mask[touched[t]]) { has_active = true; break; }
+        }
+        if (!has_active) {
+            for (int32_t t = 0; t < n_touch; ++t) {
+                const int32_t d = touched[t];
+                seen[d] = 0; k_buf[d] = 0.0; m_buf[d] = 0.0;
+            }
+            continue;
+        }
+
+        const double* P_c = P_leaf + static_cast<size_t>(col) * static_cast<size_t>(D);
+        double eta = beta[0];
+        for (int32_t p = 0; p < D; ++p) eta += P_c[p] * beta[1 + p];
+        const double half_e = 0.5 * eta;
+        const double hA = std::exp(std::min(half_e, 40.0));
+        const double hB = std::exp(std::min(-half_e, 40.0));
+
+        double l_t_val = 0.0, tA = 0.0, tB = 0.0, SA_t = 0.0, SB_t = 0.0;
+        const bool is_poly = solve_leaf_censored_gc_fast(
+            l_base[i], target_nz[i], c_bin, n_b,
+            wA_tot.data(), wB_tot.data(), hA, hB, mctx, need_gh,
+            l_t_val, tA, tB, SA_t, SB_t,
+            gA, gB, muA, dgA, muB, dgB
+        );
+        if (out_l_t != nullptr) out_l_t[i] = l_t_val;
+
+        double fA = 0.0, fB = 0.0;
+        if (is_poly) {
+            double powA = tA, powB = tB;
+            for (int k = 1; k <= km; ++k) {
+                pA[k] = powA;
+                pB[k] = powB;
+                if (need_gh) {
+                    qA[k] = static_cast<double>(k) * powA;
+                    qB[k] = static_cast<double>(k) * powB;
+                }
+                powA *= tA;
+                powB *= tB;
+            }
+            if (need_gh) {
+                const double S_den = std::max(SA_t + SB_t, 1e-15);
+                fA = SB_t / S_den;
+                fB = SA_t / S_den;
+            }
+        } else if (need_gh) {
+            SA_t = 0.0; SB_t = 0.0;
+            for (int32_t b = 0; b < n_b; ++b) {
+                SA_t += (muA[b] * dgA[b]) * wA_tot[static_cast<size_t>(b)];
+                SB_t += (muB[b] * dgB[b]) * wB_tot[static_cast<size_t>(b)];
+            }
+            const double S_den = std::max(SA_t + SB_t, 1e-15);
+            fA = SB_t / S_den;
+            fB = SA_t / S_den;
+        }
+
+        double res_leaf = 0.0, w_leaf = 0.0;
+        for (int32_t t = 0; t < n_touch; ++t) {
+            const int32_t d = touched[t];
+            const double k_d = k_buf[d];
+            const double m_d = m_buf[d];
+            seen[d] = 0;
+            k_buf[d] = 0.0;
+            m_buf[d] = 0.0;
+            if (!act_mask[d] || m_d == 0.0) continue;
+
+            const double M_bg = m_d * w_bg;
+            const double K_bg = k_d * w_bg;
+            tot_m_bg += M_bg;
+
+            double eA = 0.0, eB = 0.0, sA = 0.0, sB = 0.0;
+            if (is_poly) {
+                const double* mA = mctx.MdA.data() + static_cast<size_t>(d) * static_cast<size_t>(K_POLY + 1);
+                const double* mB = mctx.MdB.data() + static_cast<size_t>(d) * static_cast<size_t>(K_POLY + 1);
+                if (!need_gh) {
+                    for (int k = 1; k <= km; ++k) {
+                        eA += mA[k] * pA[k];
+                        eB += mB[k] * pB[k];
+                    }
+                } else {
+                    for (int k = 1; k <= km; ++k) {
+                        eA += mA[k] * pA[k];
+                        eB += mB[k] * pB[k];
+                        sA += mA[k] * qA[k];
+                        sB += mB[k] * qB[k];
+                    }
+                }
+            } else {
+                const double* rA = wdA + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+                const double* rB = wdB + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+                if (!need_gh) {
+                    for (int32_t b = 0; b < n_b; ++b) {
+                        eA += gA[b] * rA[b];
+                        eB += gB[b] * rB[b];
+                    }
+                } else {
+                    for (int32_t b = 0; b < n_b; ++b) {
+                        eA += gA[b] * rA[b];
+                        eB += gB[b] * rB[b];
+                        sA += (muA[b] * dgA[b]) * rA[b];
+                        sB += (muB[b] * dgB[b]) * rB[b];
+                    }
+                }
+            }
+            const double l0 = (eA > 0.0 && eB > 0.0)
+                ? std::log(std::max(eA, 1e-300) / std::max(eB, 1e-300))
+                : (eA > 0.0 ? 30.0 : -30.0);
+            nll += M_bg * stable_log1pexp(l0) - K_bg * l0;
+            if (need_gh) {
+                const double p_m = stable_expit(l0);
+                const double J = (sA / std::max(eA, 1e-15)) * fA + (sB / std::max(eB, 1e-15)) * fB;
+                res_leaf += (K_bg - M_bg * p_m) * J;
+                w_leaf += (M_bg * p_m * (1.0 - p_m)) * (J * J);
+            }
+        }
+
+        if (need_gh) {
+            p_row[0] = 1.0;
+            for (int32_t p = 0; p < D; ++p) p_row[1 + p] = P_c[p];
+            for (int32_t p = 0; p < D_cap; ++p) {
+                const double rp = p_row[p];
+                out_g[p] += rp * res_leaf;
+                const double wrp = w_leaf * rp;
+                double* H_row = out_H + static_cast<size_t>(p) * static_cast<size_t>(D_cap);
+                for (int32_t q = 0; q < D_cap; ++q) H_row[q] += wrp * p_row[q];
+            }
+        }
+    }
+
+    *out_nll = nll;
+    *out_tot_m = tot_m_bg;
+}
+
+void intaglio_censored_gc_offsets_and_ea(
+    const int64_t* a_indptr, const int32_t* a_indices, const void* a_data, int32_t a_is_f32,
+    const int64_t* b_indptr, const int32_t* b_indices, const void* b_data, int32_t b_is_f32,
+    const int32_t* nz_idx, int32_t n_nz,
+    const double* l_base, const double* target_nz,
+    const double* c_bin, int32_t n_b, int32_t cap_C,
+    const double* wdA, const double* wdB, const int8_t* act_mask, int32_t n_donors,
+    const double* P_leaf, int32_t D,
+    const double* beta, int32_t is_zero_beta,
+    const double* l_warm,
+    double* out_delta_d,
+    double* out_ea_leaf
+) {
+    if (n_donors <= 0) return;
+    for (int32_t d = 0; d < n_donors; ++d) out_delta_d[d] = 0.0;
+    if (n_nz <= 0 || n_b <= 0) return;
+
+    std::vector<double> wA_tot(static_cast<size_t>(n_b), 0.0);
+    std::vector<double> wB_tot(static_cast<size_t>(n_b), 0.0);
+    for (int32_t d = 0; d < n_donors; ++d) {
+        const double* rA = wdA + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+        const double* rB = wdB + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+        for (int32_t b = 0; b < n_b; ++b) {
+            wA_tot[static_cast<size_t>(b)] += rA[b];
+            wB_tot[static_cast<size_t>(b)] += rB[b];
+        }
+    }
+
+    uint8_t seen_stk[64];
+    int32_t touch_stk[64];
+    double k_stk[64], m_stk[64];
+    std::vector<uint8_t> seen_heap;
+    std::vector<int32_t> touch_heap;
+    std::vector<double> km_heap;
+    uint8_t* seen = seen_stk;
+    int32_t* touched = touch_stk;
+    double *k_buf = k_stk, *m_buf = m_stk;
+    if (n_donors > 64) {
+        seen_heap.assign(static_cast<size_t>(n_donors), 0);
+        touch_heap.resize(static_cast<size_t>(n_donors));
+        km_heap.assign(static_cast<size_t>(n_donors) * 2, 0.0);
+        seen = seen_heap.data();
+        touched = touch_heap.data();
+        k_buf = km_heap.data();
+        m_buf = k_buf + n_donors;
+    } else {
+        std::memset(seen_stk, 0, static_cast<size_t>(n_donors));
+        std::memset(k_stk, 0, static_cast<size_t>(n_donors) * sizeof(double));
+        std::memset(m_stk, 0, static_cast<size_t>(n_donors) * sizeof(double));
+    }
+
+    std::vector<std::vector<double>> d_l0(static_cast<size_t>(n_donors));
+    std::vector<std::vector<double>> d_m(static_cast<size_t>(n_donors));
+    std::vector<std::vector<int32_t>> d_col(static_cast<size_t>(n_donors));
+    std::vector<double> d_tot_m(static_cast<size_t>(n_donors), 0.0);
+    std::vector<double> d_tot_k(static_cast<size_t>(n_donors), 0.0);
+
+    if (is_zero_beta) {
+        CapPolyCoeffs cp;
+        cp.init(cap_C);
+        std::vector<double> u_lb;
+        std::vector<int32_t> u_of_i;
+        build_unique_doubles(l_base, n_nz, u_lb, u_of_i);
+        const int32_t n_u = static_cast<int32_t>(u_lb.size());
+        const size_t ud_sz = static_cast<size_t>(n_u) * static_cast<size_t>(n_donors);
+        std::vector<double> l0_u(ud_sz, 0.0);
+        std::vector<double> p0_inact_u(ud_sz, 0.5);
+        std::vector<double> g_tmp(static_cast<size_t>(n_b));
+
+        for (int32_t u = 0; u < n_u; ++u) {
+            const double lv = u_lb[static_cast<size_t>(u)];
+            for (int32_t b = 0; b < n_b; ++b) {
+                double gv, dgv;
+                censored_poisson_g_dg(lv * c_bin[b], cp, gv, dgv);
+                g_tmp[static_cast<size_t>(b)] = gv;
+            }
+            for (int32_t d = 0; d < n_donors; ++d) {
+                const double* rA = wdA + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+                const double* rB = wdB + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+                double eA = 0.0, eB = 0.0;
+                for (int32_t b = 0; b < n_b; ++b) {
+                    eA += g_tmp[static_cast<size_t>(b)] * rA[b];
+                    eB += g_tmp[static_cast<size_t>(b)] * rB[b];
+                }
+                const size_t idx_ud = static_cast<size_t>(u) * static_cast<size_t>(n_donors) + static_cast<size_t>(d);
+                if (act_mask[d]) {
+                    l0_u[idx_ud] = (eA > 0.0 && eB > 0.0)
+                        ? std::log(std::max(eA, 1e-300) / std::max(eB, 1e-300))
+                        : (eA > 0.0 ? 30.0 : -30.0);
+                } else {
+                    p0_inact_u[idx_ud] = std::clamp(eA / std::max(eA + eB, 1e-15), 1e-12, 1.0 - 1e-12);
+                }
+            }
+        }
+
+        for (int32_t i = 0; i < n_nz; ++i) {
+            const int32_t col = nz_idx[i];
+            const int32_t n_touch = gather_col_ab(
+                col, n_donors,
+                a_indptr, a_indices, a_data, a_is_f32,
+                b_indptr, b_indices, b_data, b_is_f32,
+                seen, touched, k_buf, m_buf
+            );
+            if (n_touch == 0) continue;
+            const size_t u_off = static_cast<size_t>(u_of_i[static_cast<size_t>(i)]) * static_cast<size_t>(n_donors);
+            for (int32_t t = 0; t < n_touch; ++t) {
+                const int32_t d = touched[t];
+                const double k_d = k_buf[d];
+                const double m_d = m_buf[d];
+                seen[d] = 0; k_buf[d] = 0.0; m_buf[d] = 0.0;
+                if (m_d == 0.0) continue;
+                const size_t du = static_cast<size_t>(d);
+                if (act_mask[d]) {
+                    d_l0[du].push_back(l0_u[u_off + du]);
+                    d_m[du].push_back(m_d);
+                    if (out_ea_leaf != nullptr) d_col[du].push_back(col);
+                    d_tot_m[du] += m_d;
+                    d_tot_k[du] += k_d;
+                } else if (out_ea_leaf != nullptr) {
+                    out_ea_leaf[col] += m_d * p0_inact_u[u_off + du];
+                }
+            }
+        }
+    } else {
+        MomentCtx mctx;
+        mctx.init(c_bin, n_b, cap_C, wA_tot.data(), wB_tot.data(), wdA, wdB, n_donors);
+        const int km = mctx.cp.k_max;
+        const double c_max = mctx.c_max;
+
+        double gA_stk[64], gB_stk[64], muA_stk[64], dgA_stk[64], muB_stk[64], dgB_stk[64];
+        std::vector<double> b_heap;
+        double *gA = gA_stk, *gB = gB_stk, *muA = muA_stk, *dgA = dgA_stk, *muB = muB_stk, *dgB = dgB_stk;
+        if (n_b > 64) {
+            b_heap.resize(static_cast<size_t>(n_b) * 6);
+            gA = b_heap.data(); gB = gA + n_b;
+            muA = gB + n_b; dgA = muA + n_b;
+            muB = dgA + n_b; dgB = muB + n_b;
+        }
+        double pA[K_POLY + 1], pB[K_POLY + 1];
+
+        for (int32_t i = 0; i < n_nz; ++i) {
+            const int32_t col = nz_idx[i];
+            const int32_t n_touch = gather_col_ab(
+                col, n_donors,
+                a_indptr, a_indices, a_data, a_is_f32,
+                b_indptr, b_indices, b_data, b_is_f32,
+                seen, touched, k_buf, m_buf
+            );
+            if (n_touch == 0) continue;
+
+            double eta = beta[0];
+            const double* P_c = P_leaf + static_cast<size_t>(col) * static_cast<size_t>(D);
+            for (int32_t p = 0; p < D; ++p) eta += P_c[p] * beta[1 + p];
+            const double half_e = 0.5 * eta;
+            const double hA = std::exp(std::min(half_e, 40.0));
+            const double hB = std::exp(std::min(-half_e, 40.0));
+
+            bool is_poly = false;
+            double tA = 0.0, tB = 0.0;
+            if (l_warm != nullptr && l_warm[i] > 0.0) {
+                // Zero-Newton exact reuse of converged l_t from final beta Newton call.
+                const double lv = l_warm[i];
+                tA = lv * hA * c_max;
+                tB = lv * hB * c_max;
+                if (c_max > 0.0 && tA <= POLY_MU_MAX && tB <= POLY_MU_MAX) {
+                    is_poly = true;
+                } else {
+                    const double lA = lv * hA;
+                    const double lB = lv * hB;
+                    for (int32_t b = 0; b < n_b; ++b) {
+                        double gv, dgv;
+                        censored_poisson_g_dg(lA * c_bin[b], mctx.cp, gv, dgv);
+                        gA[b] = gv;
+                        censored_poisson_g_dg(lB * c_bin[b], mctx.cp, gv, dgv);
+                        gB[b] = gv;
+                    }
+                }
+            } else {
+                double l_out = 0.0, sa = 0.0, sb = 0.0;
+                is_poly = solve_leaf_censored_gc_fast(
+                    l_base[i], target_nz[i], c_bin, n_b,
+                    wA_tot.data(), wB_tot.data(), hA, hB, mctx, 0,
+                    l_out, tA, tB, sa, sb,
+                    gA, gB, muA, dgA, muB, dgB
+                );
+            }
+
+            if (is_poly) {
+                double powA = tA, powB = tB;
+                for (int k = 1; k <= km; ++k) {
+                    pA[k] = powA;
+                    pB[k] = powB;
+                    powA *= tA;
+                    powB *= tB;
+                }
+            }
+
+            for (int32_t t = 0; t < n_touch; ++t) {
+                const int32_t d = touched[t];
+                const double k_d = k_buf[d];
+                const double m_d = m_buf[d];
+                seen[d] = 0; k_buf[d] = 0.0; m_buf[d] = 0.0;
+                if (m_d == 0.0) continue;
+
+                double eA = 0.0, eB = 0.0;
+                if (is_poly) {
+                    const double* mA = mctx.MdA.data() + static_cast<size_t>(d) * static_cast<size_t>(K_POLY + 1);
+                    const double* mB = mctx.MdB.data() + static_cast<size_t>(d) * static_cast<size_t>(K_POLY + 1);
+                    for (int k = 1; k <= km; ++k) {
+                        eA += mA[k] * pA[k];
+                        eB += mB[k] * pB[k];
+                    }
+                } else {
+                    const double* rA = wdA + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+                    const double* rB = wdB + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+                    for (int32_t b = 0; b < n_b; ++b) {
+                        eA += gA[b] * rA[b];
+                        eB += gB[b] * rB[b];
+                    }
+                }
+                const size_t du = static_cast<size_t>(d);
+                if (act_mask[d]) {
+                    const double l0 = (eA > 0.0 && eB > 0.0)
+                        ? std::log(std::max(eA, 1e-300) / std::max(eB, 1e-300))
+                        : (eA > 0.0 ? 30.0 : -30.0);
+                    d_l0[du].push_back(l0);
+                    d_m[du].push_back(m_d);
+                    if (out_ea_leaf != nullptr) d_col[du].push_back(col);
+                    d_tot_m[du] += m_d;
+                    d_tot_k[du] += k_d;
+                } else if (out_ea_leaf != nullptr) {
+                    const double p0 = std::clamp(eA / std::max(eA + eB, 1e-15), 1e-12, 1.0 - 1e-12);
+                    out_ea_leaf[col] += m_d * p0;
+                }
+            }
+        }
+    }
+
+    constexpr double eps_reg = 1e-6;
+    for (int32_t d = 0; d < n_donors; ++d) {
+        if (!act_mask[d]) continue;
+        const size_t du = static_cast<size_t>(d);
+        const double dl = solve_1d_armijo_offset_cpp(
+            d_l0[du].data(), d_m[du].data(), d_l0[du].size(),
+            d_tot_m[du], d_tot_k[du], eps_reg
+        );
+        out_delta_d[d] = dl;
+        if (out_ea_leaf != nullptr) {
+            const size_t n_ent = d_l0[du].size();
+            for (size_t e = 0; e < n_ent; ++e) {
+                const double p0 = std::clamp(stable_expit(d_l0[du][e] + dl), 1e-12, 1.0 - 1e-12);
+                out_ea_leaf[d_col[du][e]] += d_m[du][e] * p0;
+            }
+        }
+    }
+}
+
+void intaglio_censored_gc_eval_subset(
+    const int64_t* a_indptr, const int32_t* a_indices, const void* a_data, int32_t a_is_f32,
+    const int64_t* b_indptr, const int32_t* b_indices, const void* b_data, int32_t b_is_f32,
+    const int32_t* u_chr, int32_t n_u,
+    const int32_t* lidx,
+    const int32_t* nz_pos_map,
+    const double* l_base, const double* target_nz,
+    const double* c_bin, int32_t n_b, int32_t cap_C,
+    const double* wdA, const double* wdB, const double* delta_d, int32_t n_donors,
+    const double* P_leaf, int32_t D,
+    const double* beta, int32_t is_zero_beta,
+    const double* l_warm,
+    double* out_ea_chr_d
+) {
+    if (n_u <= 0 || n_b <= 0 || n_donors <= 0) return;
+
+    std::vector<double> wA_tot(static_cast<size_t>(n_b), 0.0);
+    std::vector<double> wB_tot(static_cast<size_t>(n_b), 0.0);
+    std::vector<double> dd_pos(static_cast<size_t>(n_donors), 1.0);
+    std::vector<double> dd_neg(static_cast<size_t>(n_donors), 1.0);
+    for (int32_t d = 0; d < n_donors; ++d) {
+        dd_pos[static_cast<size_t>(d)] = std::exp(std::min(0.5 * delta_d[d], 40.0));
+        dd_neg[static_cast<size_t>(d)] = std::exp(std::min(-0.5 * delta_d[d], 40.0));
+        const double* rA = wdA + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+        const double* rB = wdB + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+        for (int32_t b = 0; b < n_b; ++b) {
+            wA_tot[static_cast<size_t>(b)] += rA[b];
+            wB_tot[static_cast<size_t>(b)] += rB[b];
+        }
+    }
+
+    MomentCtx mctx;
+    mctx.init(c_bin, n_b, cap_C, wA_tot.data(), wB_tot.data(), wdA, wdB, n_donors);
+    const int km = mctx.cp.k_max;
+    const double c_max = mctx.c_max;
+
+    double gA_stk[64], gB_stk[64], muA_stk[64], dgA_stk[64], muB_stk[64], dgB_stk[64];
+    std::vector<double> b_heap;
+    double *gA = gA_stk, *gB = gB_stk, *muA = muA_stk, *dgA = dgA_stk, *muB = muB_stk, *dgB = dgB_stk;
+    if (n_b > 64) {
+        b_heap.resize(static_cast<size_t>(n_b) * 6);
+        gA = b_heap.data(); gB = gA + n_b;
+        muA = gB + n_b; dgA = muA + n_b;
+        muB = dgA + n_b; dgB = muB + n_b;
+    }
+
+    uint8_t seen_stk[64];
+    int32_t touch_stk[64];
+    double k_stk[64], m_stk[64];
+    std::vector<uint8_t> seen_heap;
+    std::vector<int32_t> touch_heap;
+    std::vector<double> km_heap;
+    uint8_t* seen = seen_stk;
+    int32_t* touched = touch_stk;
+    double *k_buf = k_stk, *m_buf = m_stk;
+    if (n_donors > 64) {
+        seen_heap.assign(static_cast<size_t>(n_donors), 0);
+        touch_heap.resize(static_cast<size_t>(n_donors));
+        km_heap.assign(static_cast<size_t>(n_donors) * 2, 0.0);
+        seen = seen_heap.data();
+        touched = touch_heap.data();
+        k_buf = km_heap.data();
+        m_buf = k_buf + n_donors;
+    } else {
+        std::memset(seen_stk, 0, static_cast<size_t>(n_donors));
+        std::memset(k_stk, 0, static_cast<size_t>(n_donors) * sizeof(double));
+        std::memset(m_stk, 0, static_cast<size_t>(n_donors) * sizeof(double));
+    }
+
+    double pA[K_POLY + 1], pB[K_POLY + 1];
+
+    for (int32_t iu = 0; iu < n_u; ++iu) {
+        const int32_t uc = u_chr[iu];
+        const int32_t col = lidx[uc];
+        const int32_t n_touch = gather_col_ab(
+            col, n_donors,
+            a_indptr, a_indices, a_data, a_is_f32,
+            b_indptr, b_indices, b_data, b_is_f32,
+            seen, touched, k_buf, m_buf
+        );
+        if (n_touch == 0) continue;
+
+        double* out_row = out_ea_chr_d + static_cast<size_t>(uc) * static_cast<size_t>(n_donors);
+        const int32_t loc = nz_pos_map[col];
+        if (loc < 0) {
+            for (int32_t t = 0; t < n_touch; ++t) {
+                const int32_t d = touched[t];
+                const double m_d = m_buf[d];
+                seen[d] = 0; k_buf[d] = 0.0; m_buf[d] = 0.0;
+                out_row[d] = m_d * 0.5;
+            }
+            continue;
+        }
+
+        double hA = 1.0, hB = 1.0;
+        if (!is_zero_beta) {
+            double eta = beta[0];
+            const double* P_c = P_leaf + static_cast<size_t>(col) * static_cast<size_t>(D);
+            for (int32_t p = 0; p < D; ++p) eta += P_c[p] * beta[1 + p];
+            const double half_e = 0.5 * eta;
+            hA = std::exp(std::min(half_e, 40.0));
+            hB = std::exp(std::min(-half_e, 40.0));
+        }
+
+        bool is_poly = false;
+        double tA = 0.0, tB = 0.0;
+        if (is_zero_beta || (l_warm != nullptr && l_warm[loc] > 0.0)) {
+            const double lv = is_zero_beta ? l_base[loc] : l_warm[loc];
+            tA = lv * hA * c_max;
+            tB = lv * hB * c_max;
+            if (c_max > 0.0 && tA <= POLY_MU_MAX && tB <= POLY_MU_MAX) {
+                is_poly = true;
+            } else {
+                const double lA = lv * hA;
+                const double lB = lv * hB;
+                for (int32_t b = 0; b < n_b; ++b) {
+                    double gv, dgv;
+                    censored_poisson_g_dg(lA * c_bin[b], mctx.cp, gv, dgv);
+                    gA[b] = gv;
+                    if (is_zero_beta) {
+                        gB[b] = gv;
+                    } else {
+                        censored_poisson_g_dg(lB * c_bin[b], mctx.cp, gv, dgv);
+                        gB[b] = gv;
+                    }
+                }
+            }
+        } else {
+            double l_out = 0.0, sa = 0.0, sb = 0.0;
+            is_poly = solve_leaf_censored_gc_fast(
+                l_base[loc], target_nz[loc], c_bin, n_b,
+                wA_tot.data(), wB_tot.data(), hA, hB, mctx, 0,
+                l_out, tA, tB, sa, sb,
+                gA, gB, muA, dgA, muB, dgB
+            );
+        }
+
+        if (is_poly) {
+            double powA = tA, powB = tB;
+            for (int k = 1; k <= km; ++k) {
+                pA[k] = powA;
+                pB[k] = powB;
+                powA *= tA;
+                powB *= tB;
+            }
+        }
+
+        for (int32_t t = 0; t < n_touch; ++t) {
+            const int32_t d = touched[t];
+            const double m_d = m_buf[d];
+            seen[d] = 0; k_buf[d] = 0.0; m_buf[d] = 0.0;
+            if (m_d == 0.0) continue;
+
+            double eA = 0.0, eB = 0.0;
+            if (is_poly) {
+                const double* mA = mctx.MdA.data() + static_cast<size_t>(d) * static_cast<size_t>(K_POLY + 1);
+                const double* mB = mctx.MdB.data() + static_cast<size_t>(d) * static_cast<size_t>(K_POLY + 1);
+                for (int k = 1; k <= km; ++k) {
+                    eA += mA[k] * pA[k];
+                    eB += mB[k] * pB[k];
+                }
+            } else {
+                const double* rA = wdA + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+                const double* rB = wdB + static_cast<size_t>(d) * static_cast<size_t>(n_b);
+                for (int32_t b = 0; b < n_b; ++b) {
+                    eA += gA[b] * rA[b];
+                    eB += gB[b] * rB[b];
+                }
+            }
+            eA *= dd_pos[static_cast<size_t>(d)];
+            eB *= dd_neg[static_cast<size_t>(d)];
+            const double p0 = std::clamp(eA / std::max(eA + eB, 1e-15), 1e-12, 1.0 - 1e-12);
+            out_row[d] = m_d * p0;
+        }
+    }
+}
+
+} // extern "C"
+
 #include "intaglio_aj2.hpp"

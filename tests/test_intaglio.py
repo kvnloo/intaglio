@@ -4255,3 +4255,127 @@ def test_v0100_asymmetric_motif_rc_and_store_backed_cell_mask(tmp_path):
     assert sm["center"].equals(sd["center"])
     assert float(np.max(np.abs(sm["z_diff"].to_numpy(float) - sd["z_diff"].to_numpy(float)))) == 0.0
     assert float(np.max(np.abs(tf_mem["z_tf_diff"].to_numpy(float) - tf_disk["z_tf_diff"].to_numpy(float)))) == 0.0
+
+
+def test_v080_native_censored_gc_symbols_and_precompute_parity(monkeypatch):
+    """Native C++20 censored-GC kernels are exported and match pure-Python precompute to machine precision."""
+    from intaglio import differential as diff
+
+    lib = diff.get_native_lib()
+    assert lib is not None, "Native library must be loaded"
+    for sym in (
+        "intaglio_precompute_capped_poisson_null",
+        "intaglio_censored_gc_nll_gh",
+        "intaglio_censored_gc_offsets_and_ea",
+        "intaglio_censored_gc_eval_subset",
+    ):
+        assert hasattr(lib, sym), f"Missing native symbol {sym}"
+
+    rng = np.random.default_rng(123)
+    ab_depth = rng.lognormal(0.0, 0.7, size=400).astype(np.float64)
+    cnt_base = np.concatenate([
+        np.array([0.0, 1.0, 2.0, 5.0, 15.0, 80.0, 250.0, 390.0]),
+        rng.integers(0, 120, size=180).astype(np.float64),
+    ])
+    for cap_c in (1, 2, 3, 5, 11, 20):
+        cnt_c = np.minimum(cnt_base, cap_c * ab_depth.size - 1.0)
+        r_nat = diff._precompute_capped_poisson_null(
+            cnt_c, ab_depth, cap_c, return_rates=True, compute_g_mat=True
+        )
+        r_nog = diff._precompute_capped_poisson_null(
+            cnt_c, ab_depth, cap_c, return_rates=True, compute_g_mat=False
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(diff, "get_native_lib", lambda: None)
+            r_py = diff._precompute_capped_poisson_null(
+                cnt_c, ab_depth, cap_c, return_rates=True, compute_g_mat=True
+            )
+        assert np.array_equal(r_nat[0], r_py[0])
+        assert np.array_equal(r_nat[1], r_py[1])
+        assert float(np.max(np.abs(r_nat[2] - r_py[2]))) < 1e-12
+        assert float(np.max(np.abs(r_nat[3] - r_py[3]) / np.maximum(np.abs(r_py[3]), 1.0))) < 1e-10
+        assert float(np.max(np.abs(r_nat[4] - r_py[4]) / np.maximum(np.abs(r_py[4]), 1.0))) < 1e-12
+        assert r_nog[2].shape[0] == 0
+        for k in (0, 1, 3, 4):
+            assert np.array_equal(r_nog[k], r_nat[k])
+
+
+def test_v080_native_censored_gc_paired_da_parity_and_edge_cases(monkeypatch):
+    """Native C++20 paired-donor censored-GC DA matches pure-Python fallback across caps, dtypes, and donor counts."""
+    from intaglio import differential as diff
+
+    assert hasattr(diff.get_native_lib(), "intaglio_censored_gc_nll_gh")
+
+    rng = np.random.default_rng(7)
+    nc, nf, nd = 300, 1200, 5
+    d_lbl = np.repeat([f"D{i}" for i in range(nd)], nc // nd)
+    ga = np.tile(np.r_[np.ones(30, bool), np.zeros(30, bool)], nd)
+    gc = rng.uniform(0.25, 0.75, nf).astype(np.float64)
+    lam_a = np.full(nf, 0.15) * np.exp(0.7 * (gc - 0.5))
+    lam_b = np.full(nf, 0.15) * np.exp(-0.7 * (gc - 0.5))
+    lam_a[50:90] *= 5.0
+    # Saturated high-mu region (>1.5) to exercise exact fallback alongside moment polynomial leaves
+    lam_a[200:240] *= 15.0
+    lam_b[200:240] *= 12.0
+    depths = rng.lognormal(0.0, 0.5, nc)
+    X_dense = np.zeros((nc, nf), dtype=np.float32)
+    X_dense[ga] = rng.poisson(depths[ga, None] * lam_a[None, :])
+    X_dense[~ga] = rng.poisson(depths[~ga, None] * lam_b[None, :])
+
+    chroms = ["chr1"] * (nf // 2) + ["chr2"] * (nf - nf // 2)
+    starts = np.concatenate([
+        np.arange(nf // 2, dtype=np.int64) * 500,
+        np.arange(nf - nf // 2, dtype=np.int64) * 500,
+    ])
+    widths = np.full(nf, 500, dtype=np.int32)
+
+    def _assert_parity(X_mat, gc_vec, donors_vec, ga_vec, require_rows=True):
+        ds = intaglio.from_tile_matrix(
+            X_mat, chroms, starts, widths, feature_gc=gc_vec, min_leaf_count=1
+        )
+        df_nat = intaglio.differential_accessibility(
+            ds, ga_vec, ~ga_vec, donor_labels=donors_vec, alpha=0.1, seed=0
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(diff, "get_native_lib", lambda: None)
+            df_py = intaglio.differential_accessibility(
+                ds, ga_vec, ~ga_vec, donor_labels=donors_vec, alpha=0.1, seed=0
+            )
+        assert len(df_nat) == len(df_py)
+        if require_rows:
+            assert len(df_nat) >= 1
+        if len(df_nat) == 0:
+            return
+        assert list(df_nat["chrom"]) == list(df_py["chrom"])
+        assert np.array_equal(df_nat["start"].to_numpy(), df_py["start"].to_numpy())
+        assert np.array_equal(df_nat["end"].to_numpy(), df_py["end"].to_numpy())
+        assert np.array_equal(df_nat["significant"].to_numpy(), df_py["significant"].to_numpy())
+        for col in df_nat.select_dtypes(include=[np.number]).columns:
+            a = df_nat[col].to_numpy(dtype=np.float64)
+            b = df_py[col].to_numpy(dtype=np.float64)
+            assert np.array_equal(np.isnan(a), np.isnan(b))
+            m = np.isfinite(a) & np.isfinite(b)
+            if m.any():
+                assert float(np.max(np.abs(a[m] - b[m]))) < 1e-9
+
+    for cap_c in (1, 2, 4, 11, 20):
+        _assert_parity(sp.csr_matrix(np.minimum(X_dense, cap_c).astype(np.float32)), gc, d_lbl, ga)
+
+    # float64 input, constant GC (is_zero_beta path), inactive donor, and >64 donors (heap buffer path)
+    _assert_parity(sp.csr_matrix(np.minimum(X_dense, 2.0).astype(np.float64)), gc, d_lbl, ga)
+    _assert_parity(sp.csr_matrix(np.minimum(X_dense, 1.0).astype(np.float32)), np.full(nf, 0.5), d_lbl, ga)
+    ga_inact = ga.copy()
+    ga_inact[d_lbl == "D4"] = True
+    _assert_parity(sp.csr_matrix(np.minimum(X_dense, 1.0).astype(np.float32)), gc, d_lbl, ga_inact)
+
+    # 70 donors (>64 stack threshold) with strong planted signal so Stage-2 eval_subset also executes
+    nc70 = 280
+    d70 = np.repeat([f"D{i}" for i in range(70)], 4)
+    ga70 = np.tile([True, True, False, False], 70)
+    lam70_a = np.full(nf, 0.12) * np.exp(0.6 * (gc - 0.5))
+    lam70_b = np.full(nf, 0.12) * np.exp(-0.6 * (gc - 0.5))
+    lam70_a[50:90] *= 8.0
+    X70 = np.zeros((nc70, nf), dtype=np.float32)
+    X70[ga70] = rng.poisson(lam70_a[None, :], size=(int(ga70.sum()), nf))
+    X70[~ga70] = rng.poisson(lam70_b[None, :], size=(int((~ga70).sum()), nf))
+    _assert_parity(sp.csr_matrix(np.minimum(X70, 1.0).astype(np.float32)), gc, d70, ga70)
