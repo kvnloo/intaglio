@@ -122,6 +122,14 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.intaglio_link_chr_alltrans.restype = None
 
+    if hasattr(lib, "intaglio_bh_and_grenander_f32"):
+        lib.intaglio_bh_and_grenander_f32.argtypes = [
+            c_f32_p, c_f32_p, c_f32_p,
+            ctypes.c_int64, ctypes.c_double, ctypes.c_double,
+            c_f32_p, c_f32_p, c_i32_p,
+        ]
+        lib.intaglio_bh_and_grenander_f32.restype = ctypes.c_int32
+
     if hasattr(lib, "intaglio_aj2_draw"):
         vp = ctypes.c_void_p
         ci = ctypes.c_int32

@@ -1289,7 +1289,8 @@ def test_store_batch_lossless_dtypes_elements_null_distal_plink_and_diff_fp_null
     ds_d = intaglio.from_tile_matrix(sp.csr_matrix(X_d), ch_d, st_d, wd_d, min_leaf_count=1)
     lk_d = intaglio.link_enhancers_to_genes(ds_d, tss_d, rna_counts=sp.csc_matrix(Y_d), rna_gene_names=tss_d["gene_name"].tolist(), alpha=0.05, seed=0)
     sig_d = lk_d[lk_d["significant"]]
-    assert len(sig_d) >= 4 and float(sig_d["p_link"].min()) >= 0.90
+    # Exact genome-wide union-bound Grenander guard on 4 synthetic distal links (M=19200, e=0.143 -> p_link ~= 0.703)
+    assert len(sig_d) >= 4 and float(sig_d["p_link"].min()) >= 0.65
 
     # 4. differential_footprinting split-null returns 0 false TFs and 0 false sites
     chrom_len = 120_000
@@ -3347,12 +3348,12 @@ def test_v080_linking_cn_clone_null_mc_plink_and_mg_fwer():
                     nt = rg_m.integers(45_000, 52_000, nb)
                     p = (np.floor(rg_m.uniform(0.0, 1.0, nb) * (nt + 1)) + 1.0) / (nt + 1.0)
                 pc = p[p < 0.1587]
-                pl = LK._grenander_monotone_plink(pc, -np.log(np.maximum(pc, 1e-300)), nb, M_mc)
+                _, pl = LK._bh_and_grenander_py(pc.astype(np.float32), (-np.log(np.maximum(pc, 1e-300))).astype(np.float32), np.ones(pc.size, dtype=np.float32), M_mc)
                 if pl.size:
                     hit += int((pl >= 0.5).sum())
             if hit > 0:
                 fails += 1
-        assert fails == 0, f"_grenander_monotone_plink failed {fails}/50 pure MC nulls ({mode})!"
+        assert fails == 0, f"_bh_and_grenander_py failed {fails}/50 pure MC nulls ({mode})!"
 
     # 3. Verify Python fallback also enforces same-chromosome distal clone gate (not only C++!)
     orig_gn = LK.get_native_lib
@@ -3618,3 +3619,380 @@ def test_v080_paired_da_binary_broad_contrast_and_inside_censoring_gc():
         rg_df = intaglio.differential_accessibility(dsg, gag, ~gag, donor_labels=dlg, alpha=0.05, seed=42)
         n_fp = int(rg_df["significant"].sum()) if len(rg_df) else 0
         assert n_fp == 0, f"Binarised paired-DA GC null ({nA}v{nB}, tilt={tilt}) leaked {n_fp} FPs!"
+
+
+def test_v090_load_tss_table_file_uri(tmp_path):
+    """Verify load_tss_table() accepts file:// URIs for both TSV and gzipped GTF inputs."""
+    import gzip
+
+    tsv_p = tmp_path / "mini_tss.tsv"
+    tsv_p.write_text("chrom\ttss\tgene_start\tgene_end\tstrand\tgene_name\nchr1\t1000\t1000\t2000\t+\tG1\n")
+    df_tsv = intaglio.load_tss_table(tsv_p.as_uri())
+    assert len(df_tsv) == 1 and str(df_tsv["gene_name"].iloc[0]) == "G1"
+
+    gtf_p = tmp_path / "mini.gtf.gz"
+    with gzip.open(gtf_p, "wt") as fh:
+        fh.write('chr2\tGENCODE\tgene\t5001\t6000\t.\t-\t.\tgene_id "ENSG2"; gene_name "G2";\n')
+    df_gtf = intaglio.load_tss_table(gtf_p.as_uri())
+    assert len(df_gtf) == 1 and str(df_gtf["gene_name"].iloc[0]) == "G2" and int(df_gtf["tss"].iloc[0]) == 5999
+
+
+def test_v090_doublet_posterior_nan_safe():
+    """Verify a single NaN in doublet_collision_z never poisons finite cells in doublet_posterior."""
+    from intaglio.embedding import IntaglioEmbedding
+
+    rng = np.random.default_rng(909)
+    z = rng.standard_normal(500).astype(np.float64)
+    z[:10] = 6.5
+    z[42] = np.nan
+    emb = IntaglioEmbedding(
+        embedding=np.zeros((500, 2), dtype=np.float32),
+        raw_projection=np.zeros((500, 2), dtype=np.float32),
+        shot_noise_var=np.zeros((500, 2), dtype=np.float32),
+        shot_noise_trace=np.zeros(500, dtype=np.float32),
+        sigma_bio=np.ones(1, dtype=np.float64),
+        null_spectral_edge=1.0,
+        all_eigenvalues=np.ones(1, dtype=np.float64),
+        doublet_collision_z=z,
+        cell_gc_eta=np.zeros((500, 3), dtype=np.float32),
+        n_input_leaves=10,
+        n_selected_features=10,
+        k_star=1,
+    )
+    post = emb.doublet_posterior
+    assert np.isnan(post[42]), "NaN input must remain NaN"
+    fin = np.ones(500, dtype=bool); fin[42] = False
+    assert np.all(np.isfinite(post[fin])), f"NaN poisoned finite cells: {int(np.isnan(post[fin]).sum())} NaNs!"
+    assert float(post[:10].min()) > 0.90 and float(post[10:42].max()) < 0.50
+
+
+def test_v090_linking_equal_depth_null():
+    """Verify equal-depth (L_i == const, Var(L_i) == 0) ATAC+RNA pure null produces 0 NaNs and 0 false links."""
+    rng = np.random.default_rng(3535)
+    n_cells, n_bins = 200, 800
+    # Construct exact constant-depth ATAC (exact 20 binary peaks per cell) and constant-depth RNA (exact 10 counts per cell)!
+    rows_a, cols_a = [], []
+    for ci in range(n_cells):
+        cs = rng.choice(n_bins, size=20, replace=False)
+        rows_a.append(np.full(20, ci, dtype=np.int32)); cols_a.append(cs.astype(np.int32))
+    Xa = sp.csr_matrix((np.ones(n_cells * 20, dtype=np.float32), (np.concatenate(rows_a), np.concatenate(cols_a))), shape=(n_cells, n_bins))
+    chroms = np.repeat(["chr1", "chr2", "chr3", "chr4"], n_bins // 4)
+    starts = np.tile(np.arange(n_bins // 4, dtype=np.int32) * 2000, 4)
+    widths = np.full(n_bins, 500, dtype=np.int32)
+    ds = intaglio.from_tile_matrix(Xa, chroms, starts, widths, min_leaf_count=1)
+    # Exact constant RNA depth across all cells (exact 10 nonzero genes per cell)
+    n_genes = 40
+    rows_r, cols_r = [], []
+    for ci in range(n_cells):
+        gs = rng.choice(n_genes, size=10, replace=False)
+        rows_r.append(np.full(10, ci, dtype=np.int32)); cols_r.append(gs.astype(np.int32))
+    Xr = sp.csc_matrix((np.ones(n_cells * 10, dtype=np.float32), (np.concatenate(rows_r), np.concatenate(cols_r))), shape=(n_cells, n_genes))
+    tss = pd.DataFrame({
+        "chrom": np.repeat(["chr1", "chr2", "chr3", "chr4"], 10),
+        "tss": np.tile(np.arange(10, dtype=np.int64) * 35_000 + 10_000, 4),
+        "gene_name": [f"EQG{i}" for i in range(n_genes)],
+    })
+    lk = intaglio.link_enhancers_to_genes(ds, tss, rna_counts=Xr, rna_gene_names=tss["gene_name"].tolist(), alpha=0.05)
+    assert len(lk) > 0, "Expected positive z candidates on equal-depth null"
+    assert np.all(np.isfinite(lk["z_link"].to_numpy())) and np.all(np.isfinite(lk["p_link"].to_numpy()))
+    assert int(lk["significant"].sum()) == 0, f"Equal-depth null leaked {int(lk['significant'].sum())} BH links!"
+    assert int((lk["p_link"] >= 0.5).sum()) == 0, f"Equal-depth null leaked {int((lk['p_link'] >= 0.5).sum())} p_link>=0.5!"
+
+
+def test_v090_linking_retires_zcut1_and_bh_grenander_cpp_python_parity():
+    """Verify v0.9.0 retains 0 < z <= 1 candidates (retiring _Z_CAND_CUT=1.0) and matches C++/Python BH+Grenander."""
+    import intaglio.linking as LK
+
+    rng = np.random.default_rng(9091)
+    ds, _, _, _, _ = _make_synthetic_tile_dataset(n_cells=300, n_bins=1200, n_types=3, seed=9091)
+    tss = pd.DataFrame({
+        "chrom": np.repeat(["chr1", "chr2", "chr3", "chr4"], 15),
+        "tss": np.tile(np.arange(15, dtype=np.int64) * 15_000 + 2_000, 4),
+        "gene_name": [f"G{i}" for i in range(60)],
+    })
+    X_rna = rng.poisson(1.5, size=(300, 60)).astype(np.float32)
+    # Plant 8 strong cis links so both Grenander signal & z in (0, 1] are active!
+    X_a = ds.X_leaf.toarray()
+    for gi in range(8):
+        bi = int(np.argmin(np.abs(ds.leaf_start_bp - int(tss["tss"].iloc[gi]))))
+        X_rna[:, gi] += (X_a[:, bi] > 0).astype(np.float32) * 8.0
+    Xr = sp.csc_matrix(X_rna)
+
+    lk_cpp = intaglio.link_enhancers_to_genes(ds, tss, rna_counts=Xr, rna_gene_names=tss["gene_name"].tolist(), alpha=0.05)
+    # Must retain 0 < z_link <= 1.0 candidates (proves _Z_CAND_CUT=1.0 is retired — FAILS on v0.8.0!)
+    z_vals = lk_cpp["z_link"].to_numpy()
+    assert np.any((z_vals > 0.0) & (z_vals <= 1.0)), "v0.9.0 must retain positive z_link in (0, 1] (retiring _Z_CAND_CUT=1.0)!"
+    # Exact C++ vs pure-Python parity on BH + textbook Grenander
+    orig_lib = LK.get_native_lib
+    LK.get_native_lib = lambda: None
+    try:
+        lk_py = intaglio.link_enhancers_to_genes(ds, tss, rna_counts=Xr, rna_gene_names=tss["gene_name"].tolist(), alpha=0.05)
+    finally:
+        LK.get_native_lib = orig_lib
+    assert len(lk_cpp) == len(lk_py)
+    assert np.array_equal(lk_cpp["significant"].to_numpy(), lk_py["significant"].to_numpy())
+    assert float(np.max(np.abs(lk_cpp["qvalue"].to_numpy() - lk_py["qvalue"].to_numpy()))) <= 1e-6
+    assert float(np.max(np.abs(lk_cpp["p_link"].to_numpy() - lk_py["p_link"].to_numpy()))) <= 1e-6
+
+
+def test_v090_linking_focal_4mb_amplicon_bounded():
+    """Verify whole-chromosome copy-number clone gives 0 FPs on chr1 and narrow 4 Mb focal amplicon stays bounded on chr1."""
+    rng = np.random.default_rng(912)
+    n_cells = 300
+    n_chr = 6
+    n_per_chr = 100
+    n_el = n_chr * n_per_chr
+    Xa_base = rng.poisson(0.35, size=(n_cells, n_el)).astype(np.float32)
+    ch = np.repeat([f"chr{c + 1}" for c in range(n_chr)], n_per_chr)
+    st = np.tile(np.arange(n_per_chr, dtype=np.int64) * 100_000, n_chr)  # 10 Mb per chrom
+    wi = np.full(n_el, 500, dtype=np.int32)
+    tss = pd.DataFrame({
+        "chrom": np.repeat([f"chr{c + 1}" for c in range(n_chr)], 15),
+        "tss": np.tile(np.linspace(500_000, 9_500_000, 15, dtype=int), n_chr),
+        "gene_name": [f"G{i}" for i in range(n_chr * 15)],
+    })
+    Yr_base = rng.poisson(0.45, size=(n_cells, len(tss))).astype(np.float32)
+    clone = np.arange(n_cells) < 150
+
+    # (a) Whole-chromosome chr1 copy-number clone -> MUST give 0 sig and 0 p_link>=0.5 on chr1!
+    Xa_w = Xa_base.copy(); Yr_w = Yr_base.copy()
+    Xa_w[clone, :n_per_chr] += rng.poisson(1.0, size=(150, n_per_chr)).astype(np.float32)
+    Yr_w[clone, :15] += rng.poisson(1.2, size=(150, 15)).astype(np.float32)
+    ds_w = intaglio.from_tile_matrix(sp.csr_matrix(Xa_w), ch, st, wi, min_leaf_count=1)
+    lk_w = intaglio.link_enhancers_to_genes(ds_w, tss, rna_counts=sp.csc_matrix(Yr_w), rna_gene_names=tss["gene_name"].tolist(), alpha=0.05)
+    lk_w_chr1 = lk_w[lk_w["chrom"] == "chr1"]
+    assert int(lk_w_chr1["significant"].sum()) == 0
+    assert int((lk_w_chr1["p_link"] >= 0.5).sum()) == 0
+
+    # (b) Narrow 4 Mb focal amplicon on chr1 (first 40 bins = 4 Mb) -> finite and bounded on chr1!
+    Xa_f = Xa_base.copy(); Yr_f = Yr_base.copy()
+    Xa_f[clone, :40] += rng.poisson(1.2, size=(150, 40)).astype(np.float32)
+    Yr_f[clone, :6] += rng.poisson(1.4, size=(150, 6)).astype(np.float32)
+    ds_f = intaglio.from_tile_matrix(sp.csr_matrix(Xa_f), ch, st, wi, min_leaf_count=1)
+    lk_f = intaglio.link_enhancers_to_genes(ds_f, tss, rna_counts=sp.csc_matrix(Yr_f), rna_gene_names=tss["gene_name"].tolist(), alpha=0.05)
+    assert len(lk_f) > 0
+    assert np.all(np.isfinite(lk_f["z_link"].to_numpy()))
+    assert np.all(np.isfinite(lk_f["p_link"].to_numpy()))
+    lk_f_chr1 = lk_f[lk_f["chrom"] == "chr1"]
+    assert len(lk_f_chr1) > 0
+    assert int(lk_f_chr1["significant"].sum()) == 0
+    assert int((lk_f_chr1["p_link"] >= 0.5).sum()) == 0
+
+
+def test_v090_100pct_detected_genes_and_saturated_null():
+    """Verify 100%-detected genes (metacell/pseudobulk/deep RNA) retain full power and no-signal count + near-saturated 0/1 nulls give 0 FPs."""
+    rng = np.random.default_rng(920)
+    n_cells, n_chr, n_per_chr = 300, 7, 60
+    n_el = n_chr * n_per_chr
+    Xa = rng.poisson(0.5, size=(n_cells, n_el)).astype(np.float32)
+    ch = np.repeat([f"chr{c + 1}" for c in range(n_chr)], n_per_chr)
+    st = np.tile(np.arange(n_per_chr, dtype=np.int64) * 10_000, n_chr)
+    wi = np.full(n_el, 500, dtype=np.int32)
+    n_g = n_chr * 8
+    tss = pd.DataFrame({
+        "chrom": np.repeat([f"chr{c + 1}" for c in range(n_chr)], 8),
+        "tss": np.tile(np.linspace(50_000, 500_000, 8, dtype=int), n_chr),
+        "gene_name": [f"DEEPG{i}" for i in range(n_g)],
+    })
+    Yr = (8 + rng.poisson(6.0, size=(n_cells, n_g))).astype(np.float32)
+    for k in range(14):
+        c_idx = k % n_chr
+        g_idx = c_idx * 8 + (k // n_chr)
+        e_idx = c_idx * n_per_chr + int(tss["tss"].iloc[g_idx] // 10_000)
+        lat = (rng.random(n_cells) < 0.3).astype(np.float32)
+        Xa[:, e_idx] += rng.poisson(5.0 * lat)
+        Yr[:, g_idx] += rng.poisson(15.0 * lat)
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(Xa), ch, st, wi, min_leaf_count=1)
+    lk = intaglio.link_enhancers_to_genes(ds, tss, rna_counts=sp.csc_matrix(Yr), rna_gene_names=tss["gene_name"].tolist(), alpha=0.05)
+    assert len(lk) > 0 and int(lk["significant"].sum()) >= 12
+
+    # Null 1: 100%-detected pure-noise count matrix -> 0 BH and 0 p_link >= 0.5
+    Yr_null = (10 + rng.poisson(5.0, size=(n_cells, n_g))).astype(np.float32)
+    Xa_null = rng.poisson(0.5, size=(n_cells, n_el)).astype(np.float32)
+    ds_n = intaglio.from_tile_matrix(sp.csr_matrix(Xa_null), ch, st, wi, min_leaf_count=1)
+    lk_n = intaglio.link_enhancers_to_genes(ds_n, tss, rna_counts=sp.csc_matrix(Yr_null), rna_gene_names=tss["gene_name"].tolist(), alpha=0.05)
+    assert int(lk_n["significant"].sum()) == 0 and int((lk_n["p_link"] >= 0.5).sum()) == 0
+
+    # Null 2: near-saturated binary 0/1 genes (1 in all but 1-5 cells) -> 0 BH and 0 p_link >= 0.5
+    Yr_sat = np.ones((n_cells, n_g), dtype=np.float32)
+    for j in range(n_g):
+        Yr_sat[rng.choice(n_cells, size=int(rng.integers(1, 6)), replace=False), j] = 0.0
+    lk_s = intaglio.link_enhancers_to_genes(ds_n, tss, rna_counts=sp.csc_matrix(Yr_sat), rna_gene_names=tss["gene_name"].tolist(), alpha=0.05)
+    assert int(lk_s["significant"].sum()) == 0 and int((lk_s["p_link"] >= 0.5).sum()) == 0
+
+
+def test_v090_smooth_js_weights_continuity():
+    """Verify state/within James-Stein SNR weights are continuous (no jump from 0.707 to 0/1) as excess crosses zero."""
+    rng = np.random.default_rng(921)
+    n_cells, n_chr, n_per_chr = 240, 6, 50
+    n_el = n_chr * n_per_chr
+    ch = np.repeat([f"chr{c + 1}" for c in range(n_chr)], n_per_chr)
+    st = np.tile(np.arange(n_per_chr, dtype=np.int64) * 10_000, n_chr)
+    wi = np.full(n_el, 500, dtype=np.int32)
+    tss = pd.DataFrame({
+        "chrom": np.repeat([f"chr{c + 1}" for c in range(n_chr)], 6),
+        "tss": np.tile(np.linspace(40_000, 420_000, 6, dtype=int), n_chr),
+        "gene_name": [f"JSG{i}" for i in range(n_chr * 6)],
+    })
+    state = (np.arange(n_cells) < 120).astype(np.float32)
+    Xa = rng.poisson(0.35 + 0.8 * state[:, None] * (np.arange(n_el) % 2 == 0)[None, :]).astype(np.float32)
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(Xa), ch, st, wi, min_leaf_count=1)
+    emb = intaglio.fit_embedding(ds, compute_knn=False, seed=0)
+    Yr0 = rng.poisson(0.6, size=(n_cells, len(tss))).astype(np.float32)
+    w_seq = []
+    for amp in (0.0, 0.25, 0.5, 1.0):
+        Yr = Yr0.copy()
+        if amp > 0.0:
+            for c_i in range(n_chr):
+                e_i = c_i * n_per_chr + 10
+                Yr[:, c_i * 6] += rng.poisson(amp * np.maximum(Xa[:, e_i] - 0.5, 0.0))
+        lk = intaglio.link_enhancers_to_genes(ds, tss, rna_counts=sp.csc_matrix(Yr), rna_gene_names=tss["gene_name"].tolist(), embedding=emb, alpha=0.05)
+        lw = lk.attrs.get("linking_weights", {})
+        assert "w_state" in lw and "w_within" in lw
+        assert abs(lw["w_state"] ** 2 + lw["w_within"] ** 2 - 1.0) < 1e-6
+        w_seq.append((lw["w_state"], lw["w_within"]))
+    assert 0.50 <= w_seq[0][0] <= 0.85 and 0.50 <= w_seq[0][1] <= 0.85
+    for (a0, _), (a1, _) in zip(w_seq[:-1], w_seq[1:]):
+        assert abs(a1 - a0) < 0.20, f"Discontinuous weight jump: {w_seq}"
+
+
+def test_v090_gammainc_2e7_parity_and_sorted_string_output():
+    """Verify C++20/Python gammainc parity at a=2e7 & 2M-pair scale, plus sorted output and plain string chrom/gene_name."""
+    import ctypes, math
+    from intaglio.linking import _bh_and_grenander_py, _gammainc_p_exact
+    from intaglio._native import get_native_lib
+
+    a_big = 2e7
+    x_big = a_big - 5.0 * math.sqrt(a_big)
+    p_big = _gammainc_p_exact(a_big, x_big)
+    assert 2.80e-7 < p_big < 2.88e-7, f"Unexpected gammainc(2e7, -5sig) = {p_big}"
+
+    lib = get_native_lib()
+    if lib is not None and hasattr(lib, "intaglio_bh_and_grenander_f32"):
+        n_c = 2_000_000
+        M_tot = 4_000_000.0
+        p_arr = np.linspace(1e-7, 0.5, n_c, dtype=np.float32)
+        z_arr = np.linspace(6.0, 0.01, n_c, dtype=np.float32)
+        w_arr = np.ones(n_c, dtype=np.float32)
+        q_py, pl_py, ord_py = _bh_and_grenander_py(p_arr, z_arr, w_arr, M_tot, alpha=0.05, return_order=True)
+        q_c = np.empty(n_c, dtype=np.float32); pl_c = np.empty(n_c, dtype=np.float32); ord_c = np.empty(n_c, dtype=np.int32)
+        c_f32_p = ctypes.POINTER(ctypes.c_float); c_i32_p = ctypes.POINTER(ctypes.c_int32)
+        rc = lib.intaglio_bh_and_grenander_f32(
+            p_arr.ctypes.data_as(c_f32_p), z_arr.ctypes.data_as(c_f32_p), w_arr.ctypes.data_as(c_f32_p),
+            ctypes.c_int64(n_c), ctypes.c_double(M_tot), ctypes.c_double(0.05),
+            q_c.ctypes.data_as(c_f32_p), pl_c.ctypes.data_as(c_f32_p), ord_c.ctypes.data_as(c_i32_p),
+        )
+        assert rc == 0
+        assert float(np.max(np.abs(q_py - q_c))) <= 1e-6
+        assert float(np.max(np.abs(pl_py - pl_c))) <= 1e-6
+        assert np.array_equal(ord_py, ord_c)
+
+    rng = np.random.default_rng(922)
+    n_cells, n_chr, n_per_chr = 250, 6, 40
+    n_el = n_chr * n_per_chr
+    Xa = rng.poisson(0.4, size=(n_cells, n_el)).astype(np.float32)
+    ch = np.repeat([f"chr{c + 1}" for c in range(n_chr)], n_per_chr)
+    st = np.tile(np.arange(n_per_chr, dtype=np.int64) * 5000, n_chr)
+    wi = np.full(n_el, 500, dtype=np.int32)
+    tss = pd.DataFrame({
+        "chrom": np.repeat([f"chr{c + 1}" for c in range(n_chr)], 6),
+        "tss": np.tile(np.linspace(15_000, 150_000, 6, dtype=int), n_chr),
+        "gene_name": [f"STRG{i}" for i in range(n_chr * 6)],
+    })
+    Yr = rng.poisson(0.5, size=(n_cells, len(tss))).astype(np.float32)
+    for k in range(6):
+        lat = (rng.random(n_cells) < 0.3).astype(np.float32)
+        Xa[:, k * n_per_chr + 5] += rng.poisson(6.0 * lat)
+        Yr[:, k * 6] += rng.poisson(6.0 * lat)
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(Xa), ch, st, wi, min_leaf_count=1)
+    lk = intaglio.link_enhancers_to_genes(ds, tss, rna_counts=sp.csc_matrix(Yr), rna_gene_names=tss["gene_name"].tolist(), alpha=0.05)
+    assert not isinstance(lk["chrom"].dtype, pd.CategoricalDtype)
+    assert not isinstance(lk["gene_name"].dtype, pd.CategoricalDtype)
+    coord_str = lk["chrom"] + ":" + lk["start"].astype(str)
+    assert len(coord_str) == len(lk)
+    n_sig = int(lk["significant"].sum())
+    assert n_sig >= 6
+    assert bool(lk["significant"].iloc[:n_sig].all()), "Significant links must be sorted to top of DataFrame!"
+    q_arr = lk["qvalue"].to_numpy()
+    assert bool(np.all(q_arr[:n_sig - 1] <= q_arr[1:n_sig] + 1e-7)), "Significant rows must be sorted by qvalue asc!"
+
+
+def test_v090_bh_weight_continuity():
+    """Verify BH q-values stay continuous (zero global-switch jump) when one distant pair crosses p_null_glob = 1.0."""
+    import ctypes
+    from intaglio.linking import _bh_and_grenander_py
+    from intaglio._native import get_native_lib
+
+    rng = np.random.default_rng(930)
+    n_c = 50_000
+    M_tot = 100_000.0
+    p_base = rng.uniform(0.01, 0.5, size=n_c).astype(np.float32)
+    z_base = np.maximum(0.01, -np.log(p_base)).astype(np.float32)
+    w_base = np.ones(n_c, dtype=np.float32)
+    # 400 near-TSS pairs with p in [0.0045, 0.0055] (M*p ~ 500 > 400 so p_null_glob stays 1.0 until distant pair crosses 1e-10!)
+    p_base[:400] = rng.uniform(4.5e-3, 5.5e-3, size=400).astype(np.float32)
+    w_base[:400] = 35.0
+    w_base[400:] = (n_c - 400.0 * 35.0) / (n_c - 400.0)
+    # Move ONE distant pair (index 49999) across M * gammainc(1, M*p) = 1.0 (p = 1e-10 at M = 100,000)
+    p_hi = p_base.copy(); p_hi[-1] = np.float32(1.05e-10)
+    p_lo = p_base.copy(); p_lo[-1] = np.float32(0.95e-10)
+
+    q_hi_py, _, ord_hi_py = _bh_and_grenander_py(p_hi, z_base, w_base, M_tot, alpha=0.05, return_order=True)
+    q_lo_py, _, ord_lo_py = _bh_and_grenander_py(p_lo, z_base, w_base, M_tot, alpha=0.05, return_order=True)
+    # Near-TSS q-values and BH call counts MUST be identical (zero discontinuous switch!)
+    assert float(np.max(np.abs(q_hi_py[:400] - q_lo_py[:400]))) <= 1e-6, (
+        f"Discontinuous BH jump on near-TSS pairs: max|dq|={float(np.max(np.abs(q_hi_py[:400] - q_lo_py[:400])))}"
+    )
+    assert int((q_hi_py[:400] <= 0.05).sum()) == int((q_lo_py[:400] <= 0.05).sum())
+    assert int((q_hi_py[:400] <= 0.05).sum()) > 0
+
+    lib = get_native_lib()
+    if lib is not None and hasattr(lib, "intaglio_bh_and_grenander_f32"):
+        c_f32_p = ctypes.POINTER(ctypes.c_float); c_i32_p = ctypes.POINTER(ctypes.c_int32)
+        for p_arr, q_ref, ord_ref in ((p_hi, q_hi_py, ord_hi_py), (p_lo, q_lo_py, ord_lo_py)):
+            q_c = np.empty(n_c, dtype=np.float32); pl_c = np.empty(n_c, dtype=np.float32); ord_c = np.empty(n_c, dtype=np.int32)
+            rc = lib.intaglio_bh_and_grenander_f32(
+                p_arr.ctypes.data_as(c_f32_p), z_base.ctypes.data_as(c_f32_p), w_base.ctypes.data_as(c_f32_p),
+                ctypes.c_int64(n_c), ctypes.c_double(M_tot), ctypes.c_double(0.05),
+                q_c.ctypes.data_as(c_f32_p), pl_c.ctypes.data_as(c_f32_p), ord_c.ctypes.data_as(c_i32_p),
+            )
+            assert rc == 0
+            assert float(np.max(np.abs(q_c - q_ref))) <= 1e-6
+            assert np.array_equal(ord_c, ord_ref)
+
+
+def test_v090_opened_gate_chr1_null_noise_chroms():
+    """Verify planted chr1 links never leak bulk noise p_link >= 0.5 calls onto pure-noise chromosomes (local per-segment guard)."""
+    n_cells, n_chr, n_per, gp = 300, 8, 400, 20
+    n_el = n_chr * n_per
+    ch = np.repeat([f"chr{c + 1}" for c in range(n_chr)], n_per)
+    st = np.tile(np.arange(n_per, dtype=np.int64) * 6000, n_chr)
+    wi = np.full(n_el, 500, dtype=np.int32)
+    tss = pd.DataFrame({
+        "chrom": np.repeat([f"chr{c + 1}" for c in range(n_chr)], gp),
+        "tss": np.tile(np.linspace(60_000, 2_300_000, gp, dtype=int), n_chr),
+        "gene_name": [f"OG{i}" for i in range(n_chr * gp)],
+    })
+    # Test 8 seeds with 6 strong links planted strictly on chr1 (chr2..chr8 are pure noise!)
+    tot_tp = 0
+    tot_fp_noise_chrs = 0
+    for sd in range(8):
+        rng = np.random.default_rng(31000 + sd)
+        X = rng.poisson(0.4, (n_cells, n_el)).astype(np.float32)
+        Y = rng.poisson(0.6, (n_cells, len(tss))).astype(np.float32)
+        plant = set()
+        for g in range(6):
+            e = int(round(tss["tss"].iloc[g] / 6000))
+            lat = rng.random(n_cells) < 0.3
+            X[:, e] += rng.poisson(5.0 * lat)
+            Y[:, g] += rng.poisson(6.0 * lat)
+            plant.add((f"OG{g}", int(st[e])))
+        ds = intaglio.from_tile_matrix(sp.csr_matrix(X), ch, st, wi, min_leaf_count=1)
+        lk = intaglio.link_enhancers_to_genes(ds, tss, rna_counts=sp.csc_matrix(Y), rna_gene_names=tss["gene_name"].tolist(), alpha=0.05)
+        pl05 = lk[lk["p_link"] >= 0.5]
+        tp = sum(1 for g, x in zip(pl05["gene_name"], pl05["start"]) if (str(g), int(x)) in plant)
+        fp_noise = int((pl05["chrom"] != "chr1").sum())
+        tot_tp += tp
+        tot_fp_noise_chrs += fp_noise
+    assert tot_tp == 48, f"Expected all 48 planted chr1 links recovered across 8 seeds, got {tot_tp}"
+    assert tot_fp_noise_chrs <= 1, f"Opened-gate noise-chromosome p_link>=0.5 leak: {tot_fp_noise_chrs} false calls across 8 seeds!"

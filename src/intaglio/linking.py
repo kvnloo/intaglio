@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -21,7 +22,6 @@ _EMPTY_LINK_COLS = [
     "z_link", "p_trans", "cis_prior", "qvalue", "p_link", "significant",
 ]
 
-_Z_CAND_CUT = 1.0
 _MIN_DIST_NULL = 20
 _GENE_TILE = 32
 
@@ -45,76 +45,197 @@ def _signed_pois_glr(K: np.ndarray, E: np.ndarray) -> np.ndarray:
     return np.where(K_c >= E_c, z_mag, -z_mag)
 
 
-def _grenander_monotone_plink(
-    p_vals: np.ndarray,
-    z_vals: np.ndarray,
-    n_tested: float,
-    n_genome_tested: float,
-) -> np.ndarray:
-    """Zero-bandwidth scan-statistic & Efron-guarded Grenander monotone local-FDR estimator.
+def _gammainc_p_exact(a: float, x: float) -> float:
+    """Exact regularized lower incomplete gamma P(a, x) matching C++20 intaglio_gammainc_p to <1e-12 up to a >= 2e7."""
+    if x <= 0.0 or a <= 0.0:
+        return 0.0 if x <= 0.0 else 1.0
+    if a < 100.0:
+        return float(gammainc(a, x))
+    d = (x - a) / a
+    inv_a = 1.0 / a
+    inv_a2 = inv_a * inv_a
+    stir = inv_a * (1.0 / 12.0 - inv_a2 * (1.0 / 360.0 - inv_a2 / 1260.0))
+    if abs(d) < 0.05:
+        term = -d * d
+        log1p_m_d = 0.5 * term
+        for k in range(3, 25):
+            term *= -d
+            add = term / float(k)
+            log1p_m_d += add
+            if abs(add) <= abs(log1p_m_d) * 1e-16:
+                break
+    else:
+        log1p_m_d = math.log(x / a) - d
+    log_pref = a * log1p_m_d + 0.5 * math.log(a / (2.0 * math.pi)) - stir
+    max_it = max(400, int(25.0 * math.sqrt(a)) + 200)
+    if x < a + 1.0:
+        ap = a
+        term = 1.0 / a
+        total = term
+        for _ in range(max_it):
+            ap += 1.0
+            term *= x / ap
+            total += term
+            if abs(term) <= abs(total) * 1e-15:
+                break
+        val = (total * math.exp(log_pref)) if log_pref > -700.0 else 0.0
+        return 0.0 if val < 0.0 else (1.0 if val > 1.0 else val)
+    fpmin = 1e-300
+    b = x + 1.0 - a
+    c = 1.0 / fpmin
+    d_cf = 1.0 / b
+    h = d_cf
+    for it in range(1, max_it + 1):
+        an = -float(it) * (float(it) - a)
+        b += 2.0
+        d_cf = an * d_cf + b
+        if abs(d_cf) < fpmin:
+            d_cf = fpmin
+        c = b + an / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d_cf = 1.0 / d_cf
+        delta = d_cf * c
+        h *= delta
+        if abs(delta - 1.0) <= 1e-15:
+            break
+    q = (math.exp(log_pref) * h) if log_pref > -700.0 else 0.0
+    p_val = 1.0 - q
+    return 0.0 if p_val < 0.0 else (1.0 if p_val > 1.0 else p_val)
 
-    Combines the Grenander decreasing-density MLE on empirical p-values with:
-      1. Exact genome-wide scan-statistic Poisson multiplicity (`n_genome_tested * gammainc(k, e)`)
-         accounting for isotonic block selection across all tested positions.
-      2. Efron's monotone inequality (`lfdr(p_(k)) >= Fdr_cum(p_(k)) = q_BH_bin(p_(k))`).
-    Guarantees 0 false `p_link >= 0.5` calls under pure null while preserving full signal power.
+
+def _bh_and_grenander_py(
+    p_emp: np.ndarray,
+    z_cis: np.ndarray,
+    w_cand: np.ndarray,
+    n_total_cis: float,
+    alpha: float = 0.05,
+    return_order: bool = False,
+):
+    """Pure-Python exact reference twin of C++20 ``intaglio_bh_and_grenander_f32``.
+
+    Computes local per-segment scan-guarded Grenander (1956) monotone local FDR with Efron
+    cumulative floor, exact O(B) weighted increasing PAVA, within-block monotone interpolation
+    on signal blocks, exact Bayes posterior ``w_cand * (1 - lf) / (w_cand * (1 - lf) + lf)``,
+    and unconditional weighted BH q-values (zero dataset-wide switch).
     """
-    m = p_vals.size
-    if m == 0 or n_tested <= 0.0:
-        return np.zeros(m, dtype=np.float64)
-    ord_p = np.lexsort((-z_vals, p_vals))
-    p_s = np.clip(p_vals[ord_p], 0.0, 1.0)
-    dp = np.empty(m, dtype=np.float64)
-    dp[0] = p_s[0]
-    if m > 1:
-        dp[1:] = np.maximum(0.0, p_s[1:] - p_s[:-1])
-    raw_d = np.minimum(1.0, float(n_tested) * dp)
+    n_cand = int(p_emp.size)
+    if n_cand == 0:
+        empty_f = np.zeros(0, dtype=np.float32)
+        if return_order:
+            return empty_f, empty_f, np.zeros(0, dtype=np.intp)
+        return empty_f, empty_f
+    M = max(float(n_total_cis), float(n_cand))
+    pf = np.asarray(p_emp, dtype=np.float32).astype(np.float64)
+    zf = np.asarray(z_cis, dtype=np.float32).astype(np.float64)
+    wf = np.asarray(w_cand, dtype=np.float32).astype(np.float64)
 
-    iso = IsotonicRegression(increasing=True, y_min=0.0, y_max=1.0)
-    x_idx = np.arange(m, dtype=np.float64)
-    lf_s = iso.fit_transform(x_idx, raw_d)
+    ord_p = np.lexsort((np.arange(n_cand, dtype=np.int64), -zf, pf))
+    ps_raw = np.clip(pf[ord_p], 0.0, 1.0)
+    ranks = np.arange(1, n_cand + 1, dtype=np.float64)
+    q_p = np.minimum(1.0, np.minimum.accumulate((ps_raw * M / ranks)[::-1])[::-1])
 
-    # Exact cumulative BH FDR in this bin (Efron's monotone theorem: lfdr(p) >= Fdr_cum(p))
-    ranks = np.arange(1, m + 1, dtype=np.float64)
-    q_cum = np.minimum(1.0, np.minimum.accumulate((p_s * float(n_tested) / ranks)[::-1])[::-1])
+    chg = np.flatnonzero(ps_raw[1:] != ps_raw[:-1]) + 1
+    starts = np.concatenate(([0], chg))
+    ends = np.concatenate((chg, [n_cand]))
 
-    scan_mult = max(float(n_genome_tested), float(n_tested), 1.0)
-    brk = np.concatenate([[0], np.flatnonzero(np.diff(lf_s) > 1e-12) + 1, [m]])
-    lf_guarded = np.empty(m, dtype=np.float64)
-    for b0, b1 in zip(brk[:-1], brk[1:]):
-        k_blk = float(b1 - b0)
-        p_prev = 0.0 if b0 == 0 else float(p_s[b0 - 1])
-        e_blk = max(0.0, float(n_tested) * (float(p_s[b1 - 1]) - p_prev))
-        rate_ratio = min(1.0, e_blk / max(k_blk, 1.0))
-        p_fluct = min(1.0, scan_mult * float(gammainc(k_blk, e_blk))) if e_blk > 0.0 else 0.0
-        lf_guarded[b0:b1] = max(rate_ratio, p_fluct)
+    stk: List[List[float]] = []
+    prev_p = 0.0
+    prev_F = 0.0
+    for s_r, e_r in zip(starts, ends):
+        pv = float(ps_raw[s_r])
+        cur_F = float(e_r) / M
+        dp = max(pv - prev_p, 1e-15)
+        df_v = cur_F - prev_F
+        seg = [dp, df_v, float(s_r), float(e_r)]
+        while stk and (stk[-1][1] / stk[-1][0]) <= (seg[1] / seg[0]):
+            top = stk.pop()
+            seg[0] += top[0]
+            seg[1] += top[1]
+            seg[2] = top[2]
+        stk.append(seg)
+        prev_p = pv
+        prev_F = cur_F
+    if prev_p < 1.0:
+        dp = max(1.0 - prev_p, 1e-15)
+        df_v = 1.0 - prev_F
+        seg = [dp, df_v, float(n_cand), float(n_cand)]
+        while stk and (stk[-1][1] / stk[-1][0]) <= (seg[1] / seg[0]):
+            top = stk.pop()
+            seg[0] += top[0]
+            seg[1] += top[1]
+            seg[2] = top[2]
+        stk.append(seg)
 
-    lf_guarded = np.maximum(lf_guarded, q_cum)
-    lf_mono = iso.fit_transform(x_idx, lf_guarded)
+    b_sr: List[int] = []
+    b_er: List[int] = []
+    b_lf: List[float] = []
+    b_wt: List[float] = []
+    for dp_s, _df_s, sr_f, er_f in stk:
+        sr_i = int(sr_f)
+        er_i = min(int(er_f), n_cand)
+        k_cnt = er_i - sr_i
+        if k_cnt <= 0:
+            continue
+        k_blk = float(k_cnt)
+        e_blk = M * dp_s
+        rate_ratio = min(1.0, e_blk / k_blk)
+        p_fluct = min(1.0, M * _gammainc_p_exact(k_blk, e_blk)) if e_blk > 0.0 else 0.0
+        b_sr.append(sr_i)
+        b_er.append(er_i)
+        b_lf.append(min(1.0, max(rate_ratio, p_fluct, float(q_p[sr_i]))))
+        b_wt.append(k_blk)
 
-    # Strictly monotone within-block linear Grenander refinement confined strictly to signal blocks (lf < 1.0)
-    brk2 = np.concatenate([[0], np.flatnonzero(np.diff(lf_mono) > 1e-12) + 1, [m]])
-    n_blk = brk2.size - 1
-    v_blk = lf_mono[brk2[:-1]]
-    lf_smooth = lf_mono.copy()
-    for bi in range(n_blk):
-        vc = float(v_blk[bi])
+    # Exact O(B) weighted increasing PAVA over block-level lfdr
+    pstk: List[List[float]] = []
+    for bi, (vl, wt) in enumerate(zip(b_lf, b_wt)):
+        cur = [vl * wt, wt, float(bi), float(bi + 1)]
+        while pstk and (pstk[-1][0] / pstk[-1][1]) >= (cur[0] / cur[1]):
+            top = pstk.pop()
+            cur[0] += top[0]
+            cur[1] += top[1]
+            cur[2] = top[2]
+        pstk.append(cur)
+
+    out_plink = np.zeros(n_cand, dtype=np.float32)
+    n_pb = len(pstk)
+    for bi, (svw, sw, i0_f, i1_f) in enumerate(pstk):
+        vc = svw / sw
         if vc >= 1.0 - 1e-12:
             continue
-        b0, b1 = int(brk2[bi]), int(brk2[bi + 1])
-        if b1 - b0 <= 1:
-            continue
-        vn = float(v_blk[bi + 1]) if (bi + 1) < n_blk else vc
-        p_lo = float(p_s[b0])
-        p_next = float(p_s[b1]) if b1 < m else float(p_s[b1 - 1])
+        r0 = b_sr[int(i0_f)]
+        r1 = b_er[int(i1_f) - 1]
+        sl = ord_p[r0:r1]
+        vn = (pstk[bi + 1][0] / pstk[bi + 1][1]) if (bi + 1 < n_pb) else vc
+        p_lo = float(ps_raw[r0])
+        p_next = float(ps_raw[r1]) if r1 < n_cand else float(ps_raw[r1 - 1])
         dp_span = p_next - p_lo
-        if dp_span > 1e-15 and vn > vc:
-            frac = np.clip((p_s[b0:b1] - p_lo) / dp_span, 0.0, 1.0)
-            lf_smooth[b0:b1] = vc + frac * (vn - vc)
-    out = np.empty(m, dtype=np.float64)
-    out[ord_p] = np.clip(1.0 - lf_smooth, 0.0, 1.0)
-    return out
+        if (r1 - r0 > 1) and (dp_span > 1e-15) and (vn > vc):
+            frac = np.clip((ps_raw[r0:r1] - p_lo) / dp_span, 0.0, 1.0)
+            lf_seg = np.clip(vc + frac * (vn - vc), 0.0, 1.0)
+        else:
+            lf_seg = np.full(r1 - r0, min(1.0, max(0.0, vc)), dtype=np.float64)
+        p_glob = 1.0 - lf_seg
+        num = wf[sl] * p_glob
+        den = num + lf_seg
+        out_plink[sl] = np.where((p_glob > 0.0) & (den > 1e-15), num / np.maximum(den, 1e-15), 0.0).astype(np.float32)
 
+    out_qvals = np.ones(n_cand, dtype=np.float32)
+    p_ihw = np.minimum(1.0, pf / np.maximum(wf, 1e-6))
+    ord_q = np.lexsort((np.arange(n_cand, dtype=np.int64), p_ihw))
+    q_s = np.minimum(1.0, np.minimum.accumulate((p_ihw[ord_q] * M / ranks)[::-1])[::-1])
+    out_qvals[ord_q] = q_s.astype(np.float32)
+    if return_order:
+        sig_f = out_qvals <= np.float32(alpha)
+        ord_out = np.lexsort((
+            np.arange(n_cand, dtype=np.int64),
+            -np.asarray(z_cis, dtype=np.float32),
+            -out_plink,
+            out_qvals,
+            ~sig_f,
+        )).astype(np.intp)
+        return out_qvals, out_plink, ord_out
+    return out_qvals, out_plink
 
 def _eval_gene_tile_python_f64(
     B_csr: sp.csr_matrix,
@@ -340,11 +461,15 @@ def link_enhancers_to_genes(
     """Unsmoothed, depth-, GC-, and copy-number-controlled cross-modal enhancer-to-gene cis-linking.
 
     Decomposes technical-orthogonalized chromatin-expression coupling into cell-state manifold correlation
-    on U_Z and saddlepoint conditional Poisson deviance within cell states, calibrated deterministically
-    per gene against BOTH all trans-chromosomal elements AND same-chromosome beyond-window distal elements
-    (|d| > max_cis_bp, protecting against somatic copy-number clones), with m_g-weighted super-uniform
-    pooled tail refinement, leave-one-chromosome-out 2D (distance, openness) plain Bayes prior-odds BH FDR,
-    and zero-bandwidth scan-statistic + Efron-guarded Grenander monotone local FDR.
+    on U_Z and saddlepoint conditional Poisson deviance within cell states weighted by one-sided positive-tail
+    trans-null inverse-variance SNR (shrinking smoothly to 50/50 on pure nulls), retains all positive cis
+    candidates (z > 0) for genes passing exact linear-algebra covariate-DOF identifiability
+    (``nnz > p_depth``, with constant genes removed by ``r_var >= 1e-12``), calibrates deterministically per gene against BOTH all
+    trans-chromosomal elements AND same-chromosome beyond-window distal elements (|d| > max_cis_bp;
+    eliminates whole-chromosome and arm-level copy-number false positives, though narrow focal amplicons
+    spanning a few megabases within a single cis window can still produce localized calls), applies
+    m_g-weighted super-uniform pooled tail refinement, bin-free leave-one-chromosome-out continuous-log(d)
+    Fisher-excess PAVA prior odds, and local per-segment scan-guarded Grenander monotone local FDR + Bayes posterior.
     """
     del n_trans_per_gene, seed  # Deterministic all-trans + distal calibration requires zero random sampling
     X_in = dataset.X_leaf
@@ -519,8 +644,8 @@ def link_enhancers_to_genes(
             Y_csc = sp.vstack([(Xc @ M_tss).tocsc() for _, _, Xc in X_in.iter_row_chunks(32768, dtype=np.float32)], format="csc")
         else:
             Y_csc = (X_in @ M_tss).tocsc()
-        g_tots = np.asarray(Y_csc.sum(axis=0)).ravel()
-        valid_genes = [g for g in cand_genes if float(g_tots[g[3][0]]) >= 5.0]
+        g_nnz = np.diff(Y_csc.indptr)
+        valid_genes = [g for g in cand_genes if int(g_nnz[g[3][0]]) >= 2]
         rna_depth = cell_depth_full
 
     if not valid_genes:
@@ -548,7 +673,6 @@ def link_enhancers_to_genes(
     B_csr.sort_indices()
     indptr64 = np.ascontiguousarray(B_csr.indptr, dtype=np.int64)
     indices32 = np.ascontiguousarray(B_csr.indices, dtype=np.int32)
-    el_open_n = np.diff(indptr64).astype(np.float64)
 
     poly_deg = min(4, max(1, n_cells // 40))
     pa = _poly_columns(np.log1p(np.maximum(cell_depth_full, 0.0)), poly_deg)
@@ -578,6 +702,14 @@ def link_enhancers_to_genes(
                 s_cut_m = 1e-8 * max(float(s_m[0]) if s_m.size else 0.0, 1e-12)
                 U_Z = np.ascontiguousarray(U_m[:, s_m > s_cut_m], dtype=np.float64)
 
+    # Exact linear-algebra depth-basis rank p_depth (degrades smoothly to 1 on equal-depth L_i == const!)
+    D_depth_rna = np.hstack([np.ones((n_cells, 1), dtype=np.float64), pa if atac_only else pr])
+    if D_depth_rna.shape[1] < n_cells - 2:
+        _, s_dr, _ = np.linalg.svd(D_depth_rna, full_matrices=False)
+        p_depth = max(1, int(np.count_nonzero(s_dr > 1e-10 * max(float(s_dr[0]) if s_dr.size else 0.0, 1e-12))))
+    else:
+        p_depth = 1
+
     K_man = int(U_Z.shape[1])
     Q_full = np.hstack([Q_tech, U_Z]) if K_man > 0 else Q_tech
 
@@ -593,24 +725,9 @@ def link_enhancers_to_genes(
     else:
         UB_norm = np.zeros((0, 0), dtype=np.float64)
 
-    n_qbins_target = min(4, max(1, n_el // 100))
-    if n_qbins_target <= 1 or float(np.ptp(el_open_n)) <= 0.0:
-        el_qbin = np.zeros(n_el, dtype=np.int32)
-        n_qbins = 1
-    else:
-        q_edges = np.unique(np.quantile(el_open_n, np.linspace(0.0, 1.0, n_qbins_target + 1)))
-        if q_edges.size <= 2:
-            el_qbin = np.zeros(n_el, dtype=np.int32)
-            n_qbins = 1
-        else:
-            el_qbin = np.clip(np.digitize(el_open_n, q_edges[1:-1]), 0, q_edges.size - 2).astype(np.int32)
-            n_qbins = int(q_edges.size - 1)
-
-    n_dbins = 12
     n_chroms = len(dataset.chroms)
-    dbin_edges = np.concatenate([[0.0], np.geomspace(2000.0, float(max_cis_bp), n_dbins)])
-    n_strata = n_dbins * n_qbins
-    n_tested_chr_str = np.zeros((n_chroms, n_strata), dtype=np.int64)
+    n_ld_hist = int(math.ceil(math.log1p(float(max_cis_bp)) * 1000.0)) + 2
+    neg_cnt_chr_ld = np.zeros((n_chroms, n_ld_hist), dtype=np.int64)
     n_total_cis_tested = 0
 
     pos_rd = rna_depth[rna_depth > 0.0]
@@ -647,7 +764,88 @@ def link_enhancers_to_genes(
     if not genes_by_chr:
         return pd.DataFrame(columns=_EMPTY_LINK_COLS)
 
+    # Data-driven 1-sided positive-tail trans-null inverse-variance SNR weights (retires fixed 50/50 split!)
+    # Measures E[max(z_k, 0)^2] on cis vs deterministic strided trans probe; James-Stein shrunk smoothly to (sqrt(0.5), sqrt(0.5)) on nulls!
     all_idx = np.arange(n_el, dtype=np.int32)
+    wst_glob = math.sqrt(0.5) if K_man > 0 else 0.0
+    wwit_glob = math.sqrt(0.5) if K_man > 0 else 1.0
+    if K_man > 0:
+        n_probe = min(2000, n_el)
+        el_probe = np.linspace(0, n_el - 1, n_probe, dtype=np.int32)
+        B_probe = B_csr[el_probe]
+        st_cis_s2 = st_cis_n = st_tr_s2 = st_tr_n = 0.0
+        wt_cis_s2 = wt_cis_n = wt_tr_s2 = wt_tr_n = 0.0
+        chr_r_st: List[float] = []
+        chr_r_wt: List[float] = []
+        sqrt_kman = math.sqrt(float(K_man))
+        for g_cid_s, chr_genes_s in sorted(genes_by_chr.items()):
+            c_lo_s, c_hi_s = el_chr_bounds[g_cid_s]
+            m_tr_p = (el_probe < c_lo_s) | (el_probe >= c_hi_s)
+            n_p_tr = int(np.count_nonzero(m_tr_p))
+            if n_p_tr < 5:
+                continue
+            Bp_tr = B_probe[m_tr_p]
+            UB_tr_p = UB_norm[el_probe[m_tr_p]]
+            c_st_c2 = c_st_cn = c_st_t2 = c_st_tn = 0.0
+            c_wt_c2 = c_wt_cn = c_wt_t2 = c_wt_tn = 0.0
+            for ts_s in range(0, len(chr_genes_s), _GENE_TILE):
+                tg_s = chr_genes_s[ts_s : ts_s + _GENE_TILE]
+                fc_s = [it[2][0] for it in tg_s]
+                Yr_s = Y_csc[:, fc_s].toarray().astype(np.float64)
+                for ii_s, it_s in enumerate(tg_s):
+                    if len(it_s[2]) > 1:
+                        Yr_s[:, ii_s] = np.asarray(Y_csc[:, it_s[2]].astype(np.float64).sum(axis=1)).ravel()
+                nnz_s = np.count_nonzero(Yr_s > 0.0, axis=0)
+                ok_s = np.flatnonzero(nnz_s > p_depth)
+                if ok_s.size == 0:
+                    continue
+                Ys = np.log1p(np.maximum(Yr_s[:, ok_s], 0.0) * inv_rna_d[:, None])
+                ks = [tg_s[int(k)] for k in ok_s]
+                Ms = np.maximum(Q_full @ (Q_full.T @ Ys), 1e-6)
+                rv_s = np.sum((Ys - Ms) ** 2, axis=0)
+                okv_s = np.flatnonzero(rv_s >= 1e-12)
+                if okv_s.size == 0:
+                    continue
+                if okv_s.size < Ys.shape[1]:
+                    Ys = Ys[:, okv_s]; Ms = Ms[:, okv_s]; rv_s = rv_s[okv_s]; ks = [ks[int(k)] for k in okv_s]
+                pi_s = 1.0 / np.sqrt(np.maximum(rv_s / np.maximum(Ms.sum(axis=0), 1e-12), 1e-12))
+                UG_s = U_Z.T @ Ys
+                UGn_s = (UG_s / np.sqrt(np.maximum(np.sum(UG_s * UG_s, axis=0), 1e-24))[None, :]).T
+                z_tr_s = np.maximum(sqrt_kman * (UB_tr_p @ UGn_s.T), 0.0)
+                c_st_t2 += float(np.sum(z_tr_s * z_tr_s)); c_st_tn += float(z_tr_s.size)
+                z_tr_w = np.maximum(_signed_pois_glr(Bp_tr @ Ys, np.maximum(Bp_tr @ Ms, 1e-12)) * pi_s[None, :], 0.0)
+                c_wt_t2 += float(np.sum(z_tr_w * z_tr_w)); c_wt_tn += float(z_tr_w.size)
+                for jk_s, it_s in enumerate(ks):
+                    ce_s = it_s[5]
+                    z_sc = np.maximum(sqrt_kman * (UB_norm[ce_s] @ UGn_s[jk_s]), 0.0)
+                    c_st_c2 += float(np.dot(z_sc, z_sc)); c_st_cn += float(ce_s.size)
+                    z_wc = np.maximum(_signed_pois_glr(B_csr[ce_s] @ Ys[:, jk_s], np.maximum(B_csr[ce_s] @ Ms[:, jk_s], 1e-12)) * pi_s[jk_s], 0.0)
+                    c_wt_c2 += float(np.dot(z_wc, z_wc)); c_wt_cn += float(ce_s.size)
+            st_cis_s2 += c_st_c2; st_cis_n += c_st_cn; st_tr_s2 += c_st_t2; st_tr_n += c_st_tn
+            wt_cis_s2 += c_wt_c2; wt_cis_n += c_wt_cn; wt_tr_s2 += c_wt_t2; wt_tr_n += c_wt_tn
+            if c_st_cn > 0.0 and c_st_t2 > 0.0 and c_st_tn > 0.0:
+                chr_r_st.append((c_st_c2 / c_st_cn) / (c_st_t2 / c_st_tn) - 1.0)
+            if c_wt_cn > 0.0 and c_wt_t2 > 0.0 and c_wt_tn > 0.0:
+                chr_r_wt.append((c_wt_c2 / c_wt_cn) / (c_wt_t2 / c_wt_tn) - 1.0)
+        del B_probe, el_probe
+        v_st_c = st_cis_s2 / max(st_cis_n, 1.0); v_st_t = st_tr_s2 / max(st_tr_n, 1.0)
+        v_wt_c = wt_cis_s2 / max(wt_cis_n, 1.0); v_wt_t = wt_tr_s2 / max(wt_tr_n, 1.0)
+        se_st_pair = math.sqrt(5.0 / max(st_cis_n, 1.0) + 5.0 / max(st_tr_n, 1.0))
+        se_wt_pair = math.sqrt(5.0 / max(wt_cis_n, 1.0) + 5.0 / max(wt_tr_n, 1.0))
+        se_st_chr = float(np.std(chr_r_st, ddof=1) / math.sqrt(len(chr_r_st))) if len(chr_r_st) >= 2 else se_st_pair
+        se_wt_chr = float(np.std(chr_r_wt, ddof=1) / math.sqrt(len(chr_r_wt))) if len(chr_r_wt) >= 2 else se_wt_pair
+        se_st = max(se_st_pair, se_st_chr)
+        se_wt = max(se_wt_pair, se_wt_chr)
+        # Exact C^2-smooth, zero-multiplier positive-part James-Stein excess SNR weighting:
+        # E_k = delta_k^3 / (delta_k^2 + se_k^2); equilibrates continuously to (sqrt(0.5), sqrt(0.5)) at delta -> 0.
+        d_st = max(0.0, v_st_c / max(v_st_t, 1e-12) - 1.0)
+        d_wt = max(0.0, v_wt_c / max(v_wt_t, 1e-12) - 1.0)
+        e_st = (d_st * d_st * d_st) / max(d_st * d_st + se_st * se_st, 1e-30)
+        e_wt = (d_wt * d_wt * d_wt) / max(d_wt * d_wt + se_wt * se_wt, 1e-30)
+        s_ref = max(0.5 * (se_st + se_wt), 1e-12)
+        wst_glob = math.sqrt((s_ref + e_st) / (2.0 * s_ref + e_st + e_wt))
+        wwit_glob = math.sqrt((s_ref + e_wt) / (2.0 * s_ref + e_st + e_wt))
+
     gene_vocab: List[str] = []
     gene_vocab_map: Dict[str, int] = {}
     cand_gid: List[np.ndarray] = []
@@ -657,7 +855,6 @@ def link_enhancers_to_genes(
     cand_ptr_raw: List[np.ndarray] = []
     cand_pdist_gate: List[np.ndarray] = []
     cand_cid: List[np.ndarray] = []
-    cand_qbin: List[np.ndarray] = []
     beat_idx_chunks: List[np.ndarray] = []
     beat_zt_chunks: List[np.ndarray] = []
     beat_mg_chunks: List[np.ndarray] = []
@@ -688,7 +885,8 @@ def link_enhancers_to_genes(
             for idx_g, it in enumerate(tile_genes):
                 if len(it[2]) > 1:
                     Y_raw[:, idx_g] = np.asarray(Y_csc[:, it[2]].astype(np.float64).sum(axis=1)).ravel()
-            ok_g = np.flatnonzero(Y_raw.sum(axis=0) >= 5.0)
+            nnz_g = np.count_nonzero(Y_raw > 0.0, axis=0)
+            ok_g = np.flatnonzero(nnz_g > p_depth)
             if ok_g.size == 0:
                 continue
 
@@ -711,9 +909,8 @@ def link_enhancers_to_genes(
             if K_man > 0:
                 UG = U_Z.T @ Y
                 UG_norm = np.ascontiguousarray((UG / np.sqrt(np.maximum(np.sum(UG * UG, axis=0), 1e-24))[None, :]).T, dtype=np.float64)
-                # Exact unbiased 50/50 equal-variance orthogonal subspace weights (zero constants!)
-                wst_v = np.full(G_b, np.sqrt(0.5), dtype=np.float64)
-                wwit_v = np.full(G_b, np.sqrt(0.5), dtype=np.float64)
+                wst_v = np.full(G_b, wst_glob, dtype=np.float64)
+                wwit_v = np.full(G_b, wwit_glob, dtype=np.float64)
             else:
                 UG_norm = np.zeros((0, 0), dtype=np.float64)
                 wst_v = np.zeros(G_b, dtype=np.float64)
@@ -757,7 +954,7 @@ def link_enhancers_to_genes(
                     ctypes.c_int32(K_man),
                     wst_v.ctypes.data_as(c_f64_p),
                     wwit_v.ctypes.data_as(c_f64_p),
-                    ctypes.c_double(_Z_CAND_CUT),
+                    ctypes.c_double(0.0),
                     gene_cis_lo.ctypes.data_as(c_i32_p),
                     gene_cis_hi.ctypes.data_as(c_i32_p),
                     gene_cis_ptr.ctypes.data_as(c_i32_p),
@@ -779,7 +976,7 @@ def link_enhancers_to_genes(
                     out_m1_tr, out_m1_dist,
                 ) = _eval_gene_tile_python_f64(
                     B_csr, chr_el, tr_all, Y, Mu, phi_inv, UG_norm, UB_norm, K_man,
-                    wst_v, wwit_v, _Z_CAND_CUT, gene_cis_lo, gene_cis_hi, gene_cis_ptr, gene_cis_loc,
+                    wst_v, wwit_v, 0.0, gene_cis_lo, gene_cis_hi, gene_cis_ptr, gene_cis_loc,
                     pool_tail_hist,
                 )
 
@@ -790,11 +987,11 @@ def link_enhancers_to_genes(
                 p0_g, p1_g = int(gene_cis_ptr[j]), int(gene_cis_ptr[j + 1])
                 zc = out_z_cis[p0_g:p1_g]
                 d = np.abs(el_mid[cis_e] - tpos)
-                db = np.clip(np.digitize(d, dbin_edges[1:-1]), 0, n_dbins - 1)
-                qbc = el_qbin[cis_e]
-                n_tested_chr_str[g_cid] += np.bincount(db * n_qbins + qbc, minlength=n_strata)
                 n_total_cis_tested += m_g
-                pm = zc > _Z_CAND_CUT
+                pm = zc > 0.0
+                if not np.all(pm):
+                    d_nb = np.clip((np.log1p(d[~pm].astype(np.float64)) * 1000.0).astype(np.int32), 0, n_ld_hist - 1)
+                    np.add.at(neg_cnt_chr_ld[g_cid], d_nb, 1)
                 if np.any(pm):
                     n_p = int(pm.sum())
                     gid_v = gene_vocab_map.get(gn)
@@ -803,7 +1000,6 @@ def link_enhancers_to_genes(
                         gene_vocab_map[gn] = gid_v
                         gene_vocab.append(gn)
                     zcp = zc[pm]
-                    zct = out_z_cis_trans[p0_g:p1_g][pm]
                     zcd = out_z_cis_dist[p0_g:p1_g][pm]
                     nge_t = out_nge_tr[p0_g:p1_g][pm]
                     nge_d = out_nge_dist[p0_g:p1_g][pm]
@@ -820,13 +1016,12 @@ def link_enhancers_to_genes(
                         beat_zt_chunks.append(zcp[loc_bt].astype(np.float64))
                         beat_mg_chunks.append(np.full(loc_bt.size, float(m_g), dtype=np.float64))
                     cand_gid.append(np.full(n_p, gid_v, dtype=np.int32))
-                    cand_e.append(cis_e[pm])
-                    cand_d.append(d[pm].astype(np.int32))
+                    cand_e.append(cis_e[pm].astype(np.int32, copy=False))
+                    cand_d.append(d[pm].astype(np.int32, copy=False))
                     cand_z.append(zcp.astype(np.float32))
-                    cand_ptr_raw.append(ptr_r)
-                    cand_pdist_gate.append(pdist_g)
-                    cand_cid.append(np.full(n_p, g_cid, dtype=np.int32))
-                    cand_qbin.append(qbc[pm].astype(np.int8))
+                    cand_ptr_raw.append(ptr_r.astype(np.float32))
+                    cand_pdist_gate.append(pdist_g.astype(np.float32))
+                    cand_cid.append(np.full(n_p, g_cid, dtype=np.int16 if n_chroms < 32767 else np.int32))
                     n_cand_running += n_p
 
     del B_csr, indptr64, indices32, UB_norm, Y_csc
@@ -836,147 +1031,156 @@ def link_enhancers_to_genes(
 
     gid_all = np.concatenate(cand_gid); del cand_gid
     el_all = np.concatenate(cand_e); del cand_e
-    dist_all = np.concatenate(cand_d).astype(np.int64); del cand_d
+    dist_all = np.concatenate(cand_d); del cand_d
     z_cis_all = np.concatenate(cand_z); del cand_z
     p_trans = np.concatenate(cand_ptr_raw); del cand_ptr_raw
     p_dist_gate = np.concatenate(cand_pdist_gate); del cand_pdist_gate
-    cid_all = np.concatenate(cand_cid).astype(np.int32); del cand_cid
-    qbin_all = np.concatenate(cand_qbin).astype(np.int32); del cand_qbin
+    cid_all = np.concatenate(cand_cid); del cand_cid
 
     # 5. Exact m_g-weighted super-uniform all-trans pooled refinement + same-chromosome distal null gate
     if beat_idx_chunks and pool_trans_tot > 0:
-        b_pos = np.concatenate(beat_idx_chunks)
-        zb = np.concatenate(beat_zt_chunks)
-        mg_b = np.concatenate(beat_mg_chunks)
+        b_pos = np.concatenate(beat_idx_chunks); del beat_idx_chunks
+        zb = np.concatenate(beat_zt_chunks); del beat_zt_chunks
+        mg_b = np.concatenate(beat_mg_chunks); del beat_mg_chunks
         pool_ge = np.cumsum(pool_tail_hist[::-1])[::-1]
         b_idx = np.clip(((zb - 2.0) * 2000.0).astype(np.int64), 0, 65535)
         n_pool_ge = np.where(zb >= 2.0, pool_ge[b_idx].astype(np.float64), float(pool_trans_tot))
-        p_pool = (n_pool_ge + mg_b) / (float(pool_trans_tot) + mg_b)
+        p_pool = ((n_pool_ge + mg_b) / (float(pool_trans_tot) + mg_b)).astype(np.float32)
         p_trans[b_pos] = np.minimum(p_trans[b_pos], p_pool)
+        del b_pos, zb, mg_b, pool_ge, b_idx, n_pool_ge, p_pool
 
     p_emp = np.maximum(p_trans, p_dist_gate)
     del p_trans, p_dist_gate
 
-    # 6. Leave-one-chromosome-out 2D (distance_bin, openness_stratum) plain Bayes prior-odds IHW (exponent = 1!)
-    cand_db = np.clip(np.digitize(dist_all, dbin_edges[1:-1]), 0, n_dbins - 1)
-    cand_str = cand_db * n_qbins + qbin_all
-    n_exceed_chr_str = np.zeros((n_chroms, n_strata), dtype=np.int64)
-    exc_mask = p_emp <= 0.01
-    if np.any(exc_mask):
-        np.add.at(n_exceed_chr_str, (cid_all[exc_mask], cand_str[exc_mask]), 1)
+    # 6. Bin-free leave-one-chromosome-out continuous-log(d) Fisher-excess PAVA prior odds
+    #    (retires n_dbins=12, n_qbins=4, exc_p=0.01, and pi_cap=0.95 in one continuous law!)
+    #    Under H0, U = -log(p) ~ Exp(1) => E[U - 1 | p <= 0.5] = ln(2), E[U - 1 | p > 0.5] = -ln(2) -> exact 0 null mean!
+    p_floor = 1.0 / max(float(pool_trans_tot) + 1.0, 1e6)
+    y_neg_val = -math.log(2.0)
+    cnt_chr_ld = neg_cnt_chr_ld
+    sumy_chr_ld = neg_cnt_chr_ld.astype(np.float64) * y_neg_val
+    ld_cand = np.clip((np.log1p(dist_all.astype(np.float64)) * 1000.0).astype(np.int32), 0, n_ld_hist - 1)
+    # Chunked accumulation of y_cand = -log(max(p_emp, p_floor)) - 1.0 (0 full-length float64 temporary!)
+    for i0 in range(0, p_emp.size, 1_048_576):
+        i1 = min(p_emp.size, i0 + 1_048_576)
+        yc_blk = -np.log(np.maximum(p_emp[i0:i1].astype(np.float64), p_floor)) - 1.0
+        np.add.at(cnt_chr_ld, (cid_all[i0:i1], ld_cand[i0:i1]), 1)
+        np.add.at(sumy_chr_ld, (cid_all[i0:i1], ld_cand[i0:i1]), yc_blk)
 
-    tot_tested_str = n_tested_chr_str.sum(axis=0)
-    tot_exceed_str = n_exceed_chr_str.sum(axis=0)
-    bin_centers = 0.5 * (dbin_edges[:-1] + dbin_edges[1:])
-    active_cids = np.flatnonzero(n_tested_chr_str.sum(axis=1) > 0)
-    eps0 = 1.0 / np.sqrt(max(float(n_total_cis_tested), 100.0))
+    tot_cnt_ld = cnt_chr_ld.sum(axis=0)
+    tot_sumy_ld = sumy_chr_ld.sum(axis=0)
+    active_cids = np.flatnonzero(cnt_chr_ld.sum(axis=1) > 0)
+    x_grid = np.arange(n_ld_hist, dtype=np.float64)
+    eps0 = 1.0 / math.sqrt(max(float(n_total_cis_tested), 100.0))
+    iso = IsotonicRegression(increasing=False, y_min=0.0, y_max=None, out_of_bounds="clip")
 
-    def _fit_pi_2d(tested_s: np.ndarray, exceed_s: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        t_2d = tested_s.reshape(n_dbins, n_qbins)
-        e_2d = exceed_s.reshape(n_dbins, n_qbins)
-        td_1d = t_2d.sum(axis=1)
-        ed_1d = e_2d.sum(axis=1)
-        iso = IsotonicRegression(increasing=False, y_min=0.0, y_max=1.0, out_of_bounds="clip")
-        m1 = td_1d >= 20
-        if int(np.count_nonzero(m1)) >= 2:
-            r_1d = iso.fit(bin_centers[m1], ed_1d[m1] / td_1d[m1], sample_weight=td_1d[m1]).predict(bin_centers)
-        else:
-            r_1d = np.full(n_dbins, float(ed_1d.sum()) / max(float(td_1d.sum()), 1.0))
-        se_1d = np.sqrt(0.01 * 0.99 / np.maximum(td_1d.astype(np.float64), 1.0))
-        pi_1d = np.clip((r_1d - 0.01 - 2.0 * se_1d) / np.maximum(r_1d, 0.01), 0.0, 0.95)
-
-        pi_2d = np.empty((n_dbins, n_qbins), dtype=np.float64)
-        for q_i in range(n_qbins):
-            tq = t_2d[:, q_i]
-            eq = e_2d[:, q_i]
-            mq = tq >= 20
-            if int(np.count_nonzero(mq)) >= 2:
-                rq = iso.fit(bin_centers[mq], eq[mq] / tq[mq], sample_weight=tq[mq]).predict(bin_centers)
-                seq = np.sqrt(0.01 * 0.99 / np.maximum(tq.astype(np.float64), 1.0))
-                pi_2d[:, q_i] = np.clip((rq - 0.01 - 2.0 * seq) / np.maximum(rq, 0.01), 0.0, 0.95)
-            else:
-                pi_2d[:, q_i] = pi_1d
-        return pi_1d, pi_2d.ravel()
-
-    w_chr_str = np.ones((n_chroms, n_strata), dtype=np.float64)
-    pi_chr_dbin = np.zeros((n_chroms, n_dbins), dtype=np.float64)
+    pi_cis_d = np.zeros(p_emp.size, dtype=np.float32)
+    w_cand = np.ones(p_emp.size, dtype=np.float32)
     for c in active_cids:
-        if active_cids.size > 1:
-            t_oo = tot_tested_str - n_tested_chr_str[c]
-            e_oo = tot_exceed_str - n_exceed_chr_str[c]
+        mc = (cid_all == c)
+        if not np.any(mc):
+            continue
+        c_oo = (tot_cnt_ld - cnt_chr_ld[c]) if active_cids.size > 1 else tot_cnt_ld
+        s_oo = (tot_sumy_ld - sumy_chr_ld[c]) if active_cids.size > 1 else tot_sumy_ld
+        nz_oo = c_oo > 0
+        if int(np.count_nonzero(nz_oo)) >= 2:
+            y_mean = s_oo[nz_oo] / c_oo[nz_oo]
+            w_nz = c_oo[nz_oo].astype(np.float64)
+            pi_nz = iso.fit(x_grid[nz_oo], y_mean, sample_weight=w_nz).predict(x_grid[nz_oo])
+            chg = np.flatnonzero(np.diff(pi_nz) != 0.0) + 1
+            starts = np.concatenate(([0], chg))
+            ends = np.concatenate((chg, [pi_nz.size]))
+            pi_lap = np.empty_like(pi_nz)
+            for a0, a1 in zip(starts, ends):
+                nb = float(np.sum(w_nz[a0:a1]))
+                val_b = pi_nz[a0] * (nb / (nb + 1.0))
+                v_b = 1.0 / max(nb, 1.0)
+                val_b = (val_b * val_b * val_b) / max(val_b * val_b + v_b, 1e-30)
+                pi_lap[a0:a1] = val_b
+            pi_lap = iso.fit(x_grid[nz_oo], pi_lap, sample_weight=w_nz).predict(x_grid[nz_oo])
+            pi_curve = np.interp(x_grid, x_grid[nz_oo], pi_lap)
         else:
-            t_oo, e_oo = tot_tested_str, tot_exceed_str
-        pi_1d_c, pi_2d_c = _fit_pi_2d(t_oo, e_oo)
-        pi_chr_dbin[c] = pi_1d_c
-        raw_w = (pi_2d_c / (1.0 - pi_2d_c)) + eps0
-        mw = float(np.sum(n_tested_chr_str[c] * raw_w)) / max(float(n_tested_chr_str[c].sum()), 1.0)
-        w_chr_str[c] = raw_w / max(mw, 1e-12)
+            pi_curve = np.zeros(n_ld_hist, dtype=np.float64)
+        pi_c_clip = np.minimum(pi_curve, 20.0)
+        raw_w_curve = np.expm1(pi_c_clip) + eps0
+        mw = float(np.sum(cnt_chr_ld[c] * raw_w_curve)) / max(float(cnt_chr_ld[c].sum()), 1.0)
+        w_curve = (raw_w_curve / max(mw, 1e-12)).astype(np.float32)
+        pi_disp = (np.expm1(pi_c_clip) / np.exp(pi_c_clip)).astype(np.float32)
+        ld_mc = ld_cand[mc]
+        pi_cis_d[mc] = pi_disp[ld_mc]
+        w_cand[mc] = w_curve[ld_mc]
+    del ld_cand, cnt_chr_ld, sumy_chr_ld, tot_cnt_ld, tot_sumy_ld, x_grid
 
-    pi_cis_d = pi_chr_dbin[cid_all, cand_db]
-    w_cand = w_chr_str[cid_all, cand_str]
+    # 7 & 8. Scan-statistic-gated exact BH q-values + textbook Grenander monotone local FDR + Bayes posterior
+    #        (C++20 O(4n)-byte kernel bounds sorting overhead to 4 bytes per candidate with exact Python twin parity!)
+    use_native_bhg = (lib is not None and hasattr(lib, "intaglio_bh_and_grenander_f32") and p_emp.size <= 2_147_483_647)
+    if use_native_bhg:
+        c_f32_p = ctypes.POINTER(ctypes.c_float)
+        c_i32_p = ctypes.POINTER(ctypes.c_int32)
+        p_f32 = np.ascontiguousarray(p_emp, dtype=np.float32)
+        z_f32 = np.ascontiguousarray(z_cis_all, dtype=np.float32)
+        w_f32 = np.ascontiguousarray(w_cand, dtype=np.float32)
+        del w_cand
+        qvals = np.empty(p_f32.size, dtype=np.float32)
+        p_link = np.empty(p_f32.size, dtype=np.float32)
+        ord_out = np.empty(p_f32.size, dtype=np.int32)
+        rc_bhg = lib.intaglio_bh_and_grenander_f32(
+            p_f32.ctypes.data_as(c_f32_p),
+            z_f32.ctypes.data_as(c_f32_p),
+            w_f32.ctypes.data_as(c_f32_p),
+            ctypes.c_int64(p_f32.size),
+            ctypes.c_double(float(n_total_cis_tested)),
+            ctypes.c_double(float(alpha)),
+            qvals.ctypes.data_as(c_f32_p),
+            p_link.ctypes.data_as(c_f32_p),
+            ord_out.ctypes.data_as(c_i32_p),
+        )
+        del w_f32
+        if rc_bhg != 0:
+            raise RuntimeError(f"intaglio_bh_and_grenander_f32 failed with code {rc_bhg}.")
+    else:
+        qvals, p_link, ord_out = _bh_and_grenander_py(
+            p_emp, z_cis_all, w_cand, float(n_total_cis_tested), alpha=float(alpha), return_order=True
+        )
+        del w_cand
 
-    # 7. Exact untrimmed cross-fitted 2D-weighted BH across ALL n_total_cis_tested pairs
-    del cid_all, qbin_all, cand_str
-    p_ihw = np.minimum(1.0, p_emp / np.maximum(w_cand, 1e-6))
-    del w_cand
-    ord_p = np.argsort(p_ihw)
-    ranks = np.arange(1, p_ihw.size + 1, dtype=np.float64)
-    q_s = np.minimum(1.0, np.minimum.accumulate((p_ihw[ord_p] * float(n_total_cis_tested) / ranks)[::-1])[::-1])
-    del p_ihw, ranks
-    qvals = np.empty_like(q_s)
-    qvals[ord_p] = q_s
-    del ord_p, q_s
-    sig = qvals <= alpha
-
-    # 8. Zero-bandwidth distance-stratified scan-statistic + Efron-guarded Grenander monotone local FDR
-    p_link = np.zeros(qvals.size, dtype=np.float32)
-    if z_cis_all.size > 0:
-        tot_tested_dbin = n_tested_chr_str.reshape(n_chroms, n_dbins, n_qbins).sum(axis=(0, 2))
-        p_link_glob = None
-        for b in range(n_dbins):
-            mb = cand_db == b
-            n_mb = int(np.count_nonzero(mb))
-            if n_mb == 0:
-                continue
-            nt_b = float(tot_tested_dbin[b])
-            if n_mb >= 20 and nt_b >= 20.0:
-                p_link[mb] = _grenander_monotone_plink(p_emp[mb], z_cis_all[mb], nt_b, float(n_total_cis_tested)).astype(np.float32)
-            else:
-                if p_link_glob is None:
-                    p_link_glob = _grenander_monotone_plink(p_emp, z_cis_all, float(n_total_cis_tested), float(n_total_cis_tested)).astype(np.float32)
-                p_link[mb] = p_link_glob[mb]
-        del p_link_glob
-    del cand_db
-
-    # Sort indices and populate DataFrame while freeing large arrays incrementally (keeps 2.3M-bin peak RAM <= 4 GB!)
-    chr_rank = np.argsort(np.argsort(dataset.chroms)).astype(np.int32)
-    gene_rank = np.argsort(np.argsort(gene_vocab)).astype(np.int32)
-    ord_out = np.lexsort((
-        gene_rank[gid_all],
-        el_st[el_all],
-        chr_rank[el_cids[el_all]],
-        -z_cis_all,
-        qvals,
-        ~sig,
-    ))
-    del chr_rank, gene_rank
+    # Assemble sorted, plain-string-compatible DataFrame (freeing intermediates incrementally to bound peak RAM)
+    ch_vocab = np.asarray([str(c) for c in dataset.chroms], dtype=object)
+    ch_col = ch_vocab[cid_all[ord_out]]; del cid_all, ch_vocab
     el_ord = el_all[ord_out]; del el_all
-    chr_arr = np.asarray(dataset.chroms, dtype=object)
-    gene_arr = np.asarray(gene_vocab, dtype=object)
-    df = pd.DataFrame({"chrom": chr_arr[el_cids[el_ord]]})
-    df["start"] = el_st[el_ord].astype(np.int64)
-    df["end"] = el_en[el_ord].astype(np.int64)
+    coord_dt = np.int32 if int(el_en.max()) < 2_147_483_647 else np.int64
+    st_col = el_st[el_ord].astype(coord_dt)
+    en_col = el_en[el_ord].astype(coord_dt)
     del el_ord
-    df["gene_name"] = gene_arr[gid_all[ord_out]]; del gid_all
-    df["distance_bp"] = dist_all[ord_out].astype(np.int64); del dist_all
-    df["z_link"] = z_cis_all[ord_out].astype(np.float32); del z_cis_all
-    df["p_trans"] = p_emp[ord_out].astype(np.float64); del p_emp
-    df["cis_prior"] = pi_cis_d[ord_out].astype(np.float32); del pi_cis_d
-    df["qvalue"] = qvals[ord_out].astype(np.float64); del qvals
-    df["p_link"] = p_link[ord_out].astype(np.float32); del p_link
-    df["significant"] = sig[ord_out]; del sig, ord_out
+    gn_vocab = np.asarray([str(g) for g in gene_vocab], dtype=object)
+    gn_col = gn_vocab[gid_all[ord_out]]; del gid_all, gn_vocab
+    d_col = dist_all[ord_out]; del dist_all
+    z_col = z_cis_all[ord_out]; del z_cis_all
+    p_col = p_emp[ord_out]; del p_emp
+    pi_col = pi_cis_d[ord_out]; del pi_cis_d
+    q_col = qvals[ord_out]; del qvals
+    pl_col = p_link[ord_out]; del p_link
+    del ord_out
+    sig_col = q_col <= np.float32(alpha)
+    df = pd.DataFrame(
+        {
+            "chrom": ch_col,
+            "start": st_col,
+            "end": en_col,
+            "gene_name": gn_col,
+            "distance_bp": d_col,
+            "z_link": z_col,
+            "p_trans": p_col,
+            "cis_prior": pi_col,
+            "qvalue": q_col,
+            "p_link": pl_col,
+            "significant": sig_col,
+        },
+        copy=False,
+    )
+    df.attrs["linking_weights"] = {"w_state": float(wst_glob), "w_within": float(wwit_glob)}
+    del ch_col, st_col, en_col, gn_col, d_col, z_col, p_col, pi_col, q_col, pl_col, sig_col
     return df
-
 
 def to_nomos_prior(
     links_df: pd.DataFrame,

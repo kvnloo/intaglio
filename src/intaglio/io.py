@@ -230,7 +230,13 @@ def load_tss_table(path: str | Path) -> pd.DataFrame:
         if "tss" not in df.columns or "chrom" not in df.columns:
             raise ValueError("TSS table must contain 'chrom', 'tss', and 'gene_name' columns.")
         return df
-    p = Path(path)
+    if isinstance(path, str) and path.startswith("file://"):
+        from urllib.parse import urlparse
+        from urllib.request import url2pathname
+        parsed = urlparse(path)
+        p = Path(url2pathname(parsed.path))
+    else:
+        p = Path(path)
     low = p.name.lower()
     is_gtf = low.endswith((".gtf", ".gtf.gz", ".gff", ".gff.gz", ".gff3", ".gff3.gz"))
     if not is_gtf:

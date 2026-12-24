@@ -295,24 +295,36 @@ class IntaglioEmbedding:
 
         z64 = np.asarray(self.doublet_collision_z, dtype=np.float64)
         n = z64.size
-        if n == 0 or not np.any(z64 > 0.0):
-            return np.zeros(n, dtype=np.float32)
-        p = norm.sf(z64)
-        h_by = math.log(max(n, 2)) + 0.5772156649015329
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        finite = np.isfinite(z64)
+        out = np.full(n, np.nan, dtype=np.float32)
+        out[np.isposinf(z64)] = 1.0
+        out[np.isneginf(z64)] = 0.0
+        if not np.any(finite):
+            return out
+        zf = z64[finite]
+        nf = zf.size
+        if not np.any(zf > 0.0):
+            out[finite] = 0.0
+            return out
+        p = norm.sf(zf)
+        h_by = math.log(max(nf, 2)) + 0.5772156649015329
         ord_p = np.argsort(p)
-        ranks = np.arange(1, n + 1, dtype=np.float64)
-        q_s = np.minimum(1.0, np.minimum.accumulate((p[ord_p] * float(n) * h_by / ranks)[::-1])[::-1])
-        q_by = np.empty(n, dtype=np.float64)
+        ranks = np.arange(1, nf + 1, dtype=np.float64)
+        q_s = np.minimum(1.0, np.minimum.accumulate((p[ord_p] * float(nf) * h_by / ranks)[::-1])[::-1])
+        q_by = np.empty(nf, dtype=np.float64)
         q_by[ord_p] = q_s
-        w_disc = np.where(z64 > 0.0, 1.0 - q_by, 0.0)
-        pi1 = float(np.clip(np.mean(w_disc), 1.0 / float(max(n, 2)), 0.5))
+        w_disc = np.where(zf > 0.0, 1.0 - q_by, 0.0)
+        pi1 = float(np.clip(np.mean(w_disc), 1.0 / float(max(nf, 2)), 0.5))
         w_sum = float(np.sum(w_disc))
-        tau2 = max(1.0, float(np.sum(w_disc * z64 * z64) / w_sum) - 1.0) if w_sum > 1e-6 else 1.0
+        tau2 = max(1.0, float(np.sum(w_disc * zf * zf) / w_sum) - 1.0) if w_sum > 1e-6 else 1.0
         r = tau2 / (1.0 + tau2)
         sr = math.sqrt(r)
-        log_bf = math.log(2.0) - 0.5 * math.log(1.0 + tau2) + 0.5 * r * (z64 * z64) + log_ndtr(sr * z64)
+        log_bf = math.log(2.0) - 0.5 * math.log(1.0 + tau2) + 0.5 * r * (zf * zf) + log_ndtr(sr * zf)
         log_odds = math.log(pi1 / (1.0 - pi1)) + log_bf
-        return expit(log_odds).astype(np.float32)
+        out[finite] = expit(log_odds).astype(np.float32)
+        return out
 
     def transform(
         self,

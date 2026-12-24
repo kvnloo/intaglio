@@ -2731,6 +2731,287 @@ void intaglio_link_chr_alltrans(
     }
 }
 
+
+// Exact regularized lower incomplete gamma P(a, x) = P(Poisson(x) >= a).
+// Uses Stirling + cancellation-free Taylor log(1+d)-d for a >= 100 and adaptive max_it = max(400, 25*sqrt(a) + 200),
+// achieving < 1e-12 relative accuracy from a = 1 through a >= 2e7.
+static inline double intaglio_gammainc_p(double a, double x) noexcept {
+    if (x <= 0.0 || a <= 0.0) return (x <= 0.0) ? 0.0 : 1.0;
+    double log_pref;
+    if (a >= 100.0) {
+        const double d = (x - a) / a;
+        const double inv_a = 1.0 / a;
+        const double inv_a2 = inv_a * inv_a;
+        const double stir = inv_a * (1.0 / 12.0 - inv_a2 * (1.0 / 360.0 - inv_a2 / 1260.0));
+        double log1p_m_d;
+        if (std::abs(d) < 0.05) {
+            double term = -d * d;
+            log1p_m_d = 0.5 * term;
+            for (int k = 3; k <= 24; ++k) {
+                term *= -d;
+                const double add = term / static_cast<double>(k);
+                log1p_m_d += add;
+                if (std::abs(add) <= std::abs(log1p_m_d) * 1e-16) break;
+            }
+        } else {
+            log1p_m_d = std::log(x / a) - d;
+        }
+        log_pref = a * log1p_m_d + 0.5 * std::log(a / (2.0 * 3.14159265358979323846)) - stir;
+    } else {
+        log_pref = a * std::log(x) - x - std::lgamma(a);
+    }
+    const int max_it = std::max(400, static_cast<int>(25.0 * std::sqrt(a)) + 200);
+    if (x < a + 1.0) {
+        double ap = a;
+        double term = 1.0 / a;
+        double sum = term;
+        for (int it = 0; it < max_it; ++it) {
+            ap += 1.0;
+            term *= x / ap;
+            sum += term;
+            if (std::abs(term) <= std::abs(sum) * 1e-15) break;
+        }
+        const double val = (log_pref > -700.0) ? (sum * std::exp(log_pref)) : 0.0;
+        return (val < 0.0) ? 0.0 : ((val > 1.0) ? 1.0 : val);
+    }
+    const double fpmin = 1e-300;
+    double b = x + 1.0 - a;
+    double c = 1.0 / fpmin;
+    double d = 1.0 / b;
+    double h = d;
+    for (int it = 1; it <= max_it; ++it) {
+        const double an = -static_cast<double>(it) * (static_cast<double>(it) - a);
+        b += 2.0;
+        d = an * d + b;
+        if (std::abs(d) < fpmin) d = fpmin;
+        c = b + an / c;
+        if (std::abs(c) < fpmin) c = fpmin;
+        d = 1.0 / d;
+        const double del = d * c;
+        h *= del;
+        if (std::abs(del - 1.0) <= 1e-15) break;
+    }
+    const double q = (log_pref > -700.0) ? (std::exp(log_pref) * h) : 0.0;
+    const double p = 1.0 - q;
+    return (p < 0.0) ? 0.0 : ((p > 1.0) ? 1.0 : p);
+}
+
+// Exact O(4*n)-byte local per-segment scan-guarded Grenander (1956) monotone local FDR + Bayes posterior + weighted BH q-values.
+// Reuses a single int32_t order buffer (~78 MB on 19.5M cis pairs) with O(log n) PAVA stacks and IEEE-754 float64 math.
+// Guards every isotonic segment locally by max(e_blk / k_blk, M * P(Pois(e_blk) >= k_blk), q_cum[sr]) with ZERO dataset-wide switch,
+// applies exact O(B) weighted increasing PAVA and within-block monotone interpolation on signal blocks, then Bayes odds w_cand.
+// Unconditionally computes weighted BH q-values using w_cand.
+// If out_order != nullptr, writes the exact display row permutation sorted by (significant desc, qvalue asc, p_link desc, z_cis desc, idx asc).
+int32_t intaglio_bh_and_grenander_f32(
+    const float* p_emp,
+    const float* z_cis,
+    const float* w_cand,
+    int64_t n_cand,
+    double n_total_cis,
+    double alpha,
+    float* out_qvals,
+    float* out_plink,
+    int32_t* out_order
+) {
+    if (n_cand <= 0) return 0;
+    if (n_cand > static_cast<int64_t>(INT32_MAX)) return -1;
+    const double M = (n_total_cis >= static_cast<double>(n_cand)) ? n_total_cis : static_cast<double>(n_cand);
+    std::vector<int32_t> ord(static_cast<size_t>(n_cand));
+    for (int64_t i = 0; i < n_cand; ++i) ord[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+
+    // 1. Sort by (p_emp asc, z_cis desc, idx asc) for exact Grenander concave majorant of F_emp(p)
+    std::sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) {
+        const double pa = static_cast<double>(p_emp[a]), pb = static_cast<double>(p_emp[b]);
+        if (pa != pb) return pa < pb;
+        const double za = static_cast<double>(z_cis[a]), zb = static_cast<double>(z_cis[b]);
+        return (za != zb) ? (za > zb) : (a < b);
+    });
+
+    struct Seg {
+        double dp;
+        double df;
+        int64_t start_r;
+        int64_t end_r;
+    };
+    std::vector<Seg> stk;
+    stk.reserve(1024);
+
+    double prev_p = 0.0;
+    double prev_F = 0.0;
+    int64_t i = 0;
+    while (i < n_cand) {
+        double pv = static_cast<double>(p_emp[ord[static_cast<size_t>(i)]]);
+        if (pv < 0.0) pv = 0.0;
+        if (pv > 1.0) pv = 1.0;
+        int64_t j = i + 1;
+        while (j < n_cand && static_cast<double>(p_emp[ord[static_cast<size_t>(j)]]) == pv) ++j;
+        const double cur_F = static_cast<double>(j) / M;
+        double dp = pv - prev_p;
+        const double df = cur_F - prev_F;
+        if (dp < 1e-15) dp = 1e-15;
+        Seg seg{dp, df, i, j};
+        while (!stk.empty() && (stk.back().df / stk.back().dp) <= (seg.df / seg.dp)) {
+            seg.dp += stk.back().dp;
+            seg.df += stk.back().df;
+            seg.start_r = stk.back().start_r;
+            stk.pop_back();
+        }
+        stk.push_back(seg);
+        prev_p = pv;
+        prev_F = cur_F;
+        i = j;
+    }
+    if (prev_p < 1.0) {
+        double dp = 1.0 - prev_p;
+        const double df = 1.0 - prev_F;
+        if (dp < 1e-15) dp = 1e-15;
+        Seg seg{dp, df, n_cand, n_cand};
+        while (!stk.empty() && (stk.back().df / stk.back().dp) <= (seg.df / seg.dp)) {
+            seg.dp += stk.back().dp;
+            seg.df += stk.back().df;
+            seg.start_r = stk.back().start_r;
+            stk.pop_back();
+        }
+        stk.push_back(seg);
+    }
+
+    // 2. Local per-segment Poisson scan bound + Efron cumulative q_p[sr] floor (ZERO dataset-wide switch!)
+    //    Compute exact Efron cumulative q_p at segment start ranks in one O(n_cand) backward sweep (O(1) extra memory!).
+    std::vector<int64_t> b_sr, b_er;
+    std::vector<double> b_lf, b_wt;
+    b_sr.reserve(stk.size()); b_er.reserve(stk.size()); b_lf.reserve(stk.size()); b_wt.reserve(stk.size());
+    for (const auto& s : stk) {
+        const int64_t er_c = (s.end_r < n_cand) ? s.end_r : n_cand;
+        const int64_t k_cnt = (er_c > s.start_r) ? (er_c - s.start_r) : 0;
+        if (k_cnt <= 0) continue;
+        const double k_blk = static_cast<double>(k_cnt);
+        const double e_blk = M * s.dp;
+        const double rr = (e_blk < k_blk) ? (e_blk / k_blk) : 1.0;
+        const double pf_b = (e_blk > 0.0) ? std::min(1.0, M * intaglio_gammainc_p(k_blk, e_blk)) : 0.0;
+        b_sr.push_back(s.start_r);
+        b_er.push_back(er_c);
+        b_lf.push_back(std::min(1.0, std::max(rr, pf_b)));
+        b_wt.push_back(k_blk);
+    }
+    // Single backward sweep over ord to fold exact Efron cumulative q_p[b_sr[bi]] into b_lf[bi]
+    if (!b_sr.empty()) {
+        double run_qp = 1.0;
+        int64_t bi = static_cast<int64_t>(b_sr.size()) - 1;
+        for (int64_t r = n_cand - 1; r >= 0; --r) {
+            double pv = static_cast<double>(p_emp[ord[static_cast<size_t>(r)]]);
+            if (pv < 0.0) pv = 0.0;
+            if (pv > 1.0) pv = 1.0;
+            const double qv = pv * M / static_cast<double>(r + 1);
+            if (qv < run_qp) run_qp = qv;
+            while (bi >= 0 && b_sr[static_cast<size_t>(bi)] == r) {
+                if (run_qp > b_lf[static_cast<size_t>(bi)]) b_lf[static_cast<size_t>(bi)] = std::min(1.0, run_qp);
+                --bi;
+            }
+        }
+    }
+
+    // 3. Exact O(B) weighted increasing PAVA over block lfdr + within-block monotone refinement + Bayes odds w_cand
+    struct PBlk {
+        double sum_vw;
+        double sum_w;
+        size_t i0;
+        size_t i1;
+    };
+    std::vector<PBlk> pstk;
+    pstk.reserve(b_lf.size());
+    for (size_t bi = 0; bi < b_lf.size(); ++bi) {
+        PBlk cur{b_lf[bi] * b_wt[bi], b_wt[bi], bi, bi + 1};
+        while (!pstk.empty() && (pstk.back().sum_vw / pstk.back().sum_w) >= (cur.sum_vw / cur.sum_w)) {
+            cur.sum_vw += pstk.back().sum_vw;
+            cur.sum_w += pstk.back().sum_w;
+            cur.i0 = pstk.back().i0;
+            pstk.pop_back();
+        }
+        pstk.push_back(cur);
+    }
+
+    for (int64_t k = 0; k < n_cand; ++k) out_plink[k] = 0.0f;
+    const size_t n_pb = pstk.size();
+    for (size_t bi = 0; bi < n_pb; ++bi) {
+        const double vc = pstk[bi].sum_vw / pstk[bi].sum_w;
+        if (vc >= 1.0 - 1e-12) continue;
+        const int64_t r0 = b_sr[pstk[bi].i0];
+        const int64_t r1 = b_er[pstk[bi].i1 - 1];
+        const double vn = (bi + 1 < n_pb) ? (pstk[bi + 1].sum_vw / pstk[bi + 1].sum_w) : vc;
+        double p_lo = static_cast<double>(p_emp[ord[static_cast<size_t>(r0)]]);
+        if (p_lo < 0.0) p_lo = 0.0;
+        if (p_lo > 1.0) p_lo = 1.0;
+        double p_next = (r1 < n_cand)
+            ? static_cast<double>(p_emp[ord[static_cast<size_t>(r1)]])
+            : static_cast<double>(p_emp[ord[static_cast<size_t>(r1 - 1)]]);
+        if (p_next < 0.0) p_next = 0.0;
+        if (p_next > 1.0) p_next = 1.0;
+        const double dp_span = p_next - p_lo;
+        const bool do_interp = (r1 - r0 > 1) && (dp_span > 1e-15) && (vn > vc);
+        for (int64_t r = r0; r < r1; ++r) {
+            const int32_t idx = ord[static_cast<size_t>(r)];
+            double lf_r = vc;
+            if (do_interp) {
+                double pr = static_cast<double>(p_emp[idx]);
+                if (pr < 0.0) pr = 0.0;
+                if (pr > 1.0) pr = 1.0;
+                double frac = (pr - p_lo) / dp_span;
+                if (frac < 0.0) frac = 0.0;
+                if (frac > 1.0) frac = 1.0;
+                lf_r = vc + frac * (vn - vc);
+            }
+            if (lf_r < 0.0) lf_r = 0.0;
+            if (lf_r > 1.0) lf_r = 1.0;
+            const double p_glob = 1.0 - lf_r;
+            if (p_glob <= 0.0) {
+                out_plink[idx] = 0.0f;
+            } else {
+                const double wc = static_cast<double>(w_cand[idx]);
+                const double num = wc * p_glob;
+                const double den = num + lf_r;
+                out_plink[idx] = static_cast<float>((den > 1e-15) ? (num / den) : 0.0);
+            }
+        }
+    }
+
+    // 4. Exact unconditional weighted BH q-values reusing the SAME ord vector (zero dataset-wide switch)
+    {
+        auto p_ihw_of = [&](int32_t idx) noexcept -> double {
+            double w = static_cast<double>(w_cand[idx]);
+            if (w < 1e-6) w = 1e-6;
+            const double v = static_cast<double>(p_emp[idx]) / w;
+            return (v < 1.0) ? v : 1.0;
+        };
+        std::sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) {
+            const double va = p_ihw_of(a), vb = p_ihw_of(b);
+            return (va != vb) ? (va < vb) : (a < b);
+        });
+        double running_q = 1.0;
+        for (int64_t r = n_cand - 1; r >= 0; --r) {
+            const int32_t idx = ord[static_cast<size_t>(r)];
+            const double qv = p_ihw_of(idx) * M / static_cast<double>(r + 1);
+            if (qv < running_q) running_q = qv;
+            out_qvals[idx] = static_cast<float>(running_q);
+        }
+    }
+
+    // 5. Optional O(4*n) output sort order: (significant desc, qvalue asc, p_link desc, z_cis desc, idx asc)
+    if (out_order != nullptr) {
+        const float af = static_cast<float>(alpha);
+        std::sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) {
+            const bool sa = (out_qvals[a] <= af), sb = (out_qvals[b] <= af);
+            if (sa != sb) return sa > sb;
+            const float qa = out_qvals[a], qb = out_qvals[b];
+            if (qa != qb) return qa < qb;
+            const float pa = out_plink[a], pb = out_plink[b];
+            if (pa != pb) return pa > pb;
+            const float za = z_cis[a], zb = z_cis[b];
+            return (za != zb) ? (za > zb) : (a < b);
+        });
+        std::memcpy(out_order, ord.data(), static_cast<size_t>(n_cand) * sizeof(int32_t));
+    }
+    return 0;
+}
 } // extern "C"
 
 #include "intaglio_aj2.hpp"

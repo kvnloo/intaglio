@@ -352,10 +352,10 @@ class Intaglio:
         """Deterministic cross-modal cis-regulatory enhancer-to-gene linking.
 
         When ``embedding=None`` (default) and ``self.embedding_model`` has been
-        fitted, conditions on ``self.embedding_model`` using an equal-variance
-        50/50 combination of cell-state manifold correlation and within-state
-        conditional Poisson deviance calibrated against both all-trans and
-        same-chromosome distal (>1 Mb) nulls. Pass ``embedding=False`` to run
+        fitted, conditions on ``self.embedding_model`` using data-driven
+        James-Stein cis-over-trans SNR weighting of cell-state manifold
+        correlation and within-state conditional Poisson deviance calibrated
+        against both all-trans and same-chromosome distal (>1 Mb) nulls. Pass ``embedding=False`` to run
         standalone linking without the fitted embedding.
         """
         if self.dataset is None:
