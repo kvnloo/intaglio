@@ -3996,3 +3996,262 @@ def test_v090_opened_gate_chr1_null_noise_chroms():
         tot_fp_noise_chrs += fp_noise
     assert tot_tp == 48, f"Expected all 48 planted chr1 links recovered across 8 seeds, got {tot_tp}"
     assert tot_fp_noise_chrs <= 1, f"Opened-gate noise-chromosome p_link>=0.5 leak: {tot_fp_noise_chrs} false calls across 8 seeds!"
+
+
+def test_nfr_partition_kernel_double_parity_and_motif_kl_zero_prob():
+    """Verify <1e-12 C++/NumPy double parity across even/odd W, N bases, >1024 heap path, -inf log-odds, and 0*log(0)=0 KL."""
+    import ctypes
+    from intaglio._native import get_native_lib
+    from intaglio.footprinting import _motif_kl_nats, _nfr_partition_sites_numpy
+    from intaglio.io import MotifPWM
+
+    # 1. Hard-zero probability entries with -inf log_odds must yield finite positive KL (~11.09 nats for 8-bp strict consensus)
+    p_hard = np.zeros((8, 4), dtype=np.float64)
+    p_hard[:, 0] = 1.0
+    with np.errstate(divide="ignore"):
+        lo_hard = np.log2(p_hard / 0.25)  # contains -inf where p_hard == 0
+    ic_hard = np.full(8, 2.0, dtype=np.float64)
+    m_hard = MotifPWM("HARD8", "HARD8", p_hard, lo_hard, ic_hard, 16.0, 14.0)
+    kl_hard = _motif_kl_nats(m_hard)
+    assert abs(kl_hard - 8.0 * np.log(4.0)) < 1e-9, f"Expected 8*ln(4)=11.09035 nats, got {kl_hard}"
+
+    # 2. C++ vs NumPy double-precision parity across even/odd W, N bases, all-N windows, edges, and L_nfr=1500 (>1024 heap path)
+    lib = get_native_lib()
+    assert lib is not None and hasattr(lib, "intaglio_nfr_partition_sites")
+    rng = np.random.default_rng(20261223)
+    clen = 6000
+    lut = rng.integers(0, 4, size=clen, dtype=np.int8)
+    lut[rng.random(clen) < 0.03] = -1  # interspersed N bases
+    lut[2800:3100] = -1                # 300-bp all-N gap
+    ctrs = np.array([0, 1, 5, 150, 1200, 2950, 4200, clen - 2, clen - 1], dtype=np.int32)
+
+    for W in (1, 6, 8, 9, 12, 19, 33):
+        lo_f = rng.normal(-1.5, 1.8, size=(W, 4)).astype(np.float32)
+        lo_r = np.ascontiguousarray(lo_f[::-1, ::-1], dtype=np.float32)
+        for L_nfr in (80, 150, 1500):
+            ref = _nfr_partition_sites_numpy(lut, ctrs, lo_f, lo_r, L_nfr)
+            got = np.empty(ctrs.size, dtype=np.float64)
+            lib.intaglio_nfr_partition_sites(
+                lut.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                ctypes.c_int64(lut.size),
+                ctrs.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int32(ctrs.size),
+                lo_f.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                lo_r.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_int32(W),
+                ctypes.c_int32(L_nfr),
+                got.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+            max_diff = float(np.max(np.abs(got - ref)))
+            assert max_diff < 1e-12, f"C++ vs NumPy diff {max_diff} >= 1e-12 at W={W}, L={L_nfr}"
+
+            # Motif reverse-complement invariance must be bit-exact 0.0 for both even and odd W
+            got_rc = np.empty(ctrs.size, dtype=np.float64)
+            lib.intaglio_nfr_partition_sites(
+                lut.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                ctypes.c_int64(lut.size),
+                ctrs.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int32(ctrs.size),
+                lo_r.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                lo_f.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_int32(W),
+                ctypes.c_int32(L_nfr),
+                got_rc.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+            assert float(np.max(np.abs(got - got_rc))) == 0.0
+
+
+def test_closed_polya_repeats_and_cell_mask_empty_closed_footprints(tmp_path):
+    """Verify closed-chromatin poly-A repeats do not silence open bound sites and sparse cell_mask subsets with zero closed controls stay calibrated."""
+    import gzip
+    from intaglio.io import MotifPWM, compute_exact_pwm_threshold
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(17)
+    clen = 400_000
+    seq = rng.choice(list("ACGT"), size=clen)
+    prob8 = np.full((8, 4), 0.03, dtype=np.float64)
+    prob8[:, 0] = 0.91
+    lo8 = np.log2(prob8 / 0.25)
+    mot8 = MotifPWM("POLYA8", "POLYA8", prob8, lo8, np.sum(prob8 * lo8, axis=1), float(lo8.max(1).sum()), compute_exact_pwm_threshold(lo8, pvalue=1e-4))
+
+    bound_ctrs = np.arange(10_000, 10_000 + 20 * 8_000, 8_000)
+    unbound_ctrs = np.arange(14_000, 14_000 + 20 * 8_000, 8_000)
+    for c in np.concatenate([bound_ctrs, unbound_ctrs]):
+        seq[c - 4 : c + 4] = list("AAAAAAAA")
+
+    # Strict 22-bp motif (threshold = consensus - 0.5 bits) planted ONLY inside open domes so n_closed == 0 exact!
+    prob18 = np.full((22, 4), 0.005, dtype=np.float64)
+    for j, b in enumerate([1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3]):
+        prob18[j, b] = 0.985
+    lo18 = np.log2(prob18 / 0.25)
+    max_s18 = float(lo18.max(1).sum())
+    mot18 = MotifPWM("STRICT18", "STRICT18", prob18, lo18, np.sum(prob18 * lo18, axis=1), max_s18, max_s18 - 0.5)
+    cons18 = "".join("ACGT"[int(np.argmax(prob18[j]))] for j in range(22))
+    b18_ctrs = np.arange(180_000, 180_000 + 20 * 6_000, 6_000)
+    u18_ctrs = np.arange(183_000, 183_000 + 20 * 6_000, 6_000)
+    for c in np.concatenate([b18_ctrs, u18_ctrs]):
+        seq[c - 11 : c + 11] = list(cons18)
+
+    # Dense 30-bp poly-A repeats every 2.5 kb throughout closed chromatin
+    all_domes = np.concatenate([bound_ctrs, unbound_ctrs, b18_ctrs, u18_ctrs])
+    for pos in range(2_000, clen - 2_000, 2_500):
+        if int(np.min(np.abs(all_domes - pos))) < 600:
+            continue
+        seq[pos : pos + 30] = list("A" * 30)
+
+    bcs = [f"BC{i}" for i in range(20)]
+    n_bg = 45_000
+    s_bg = rng.integers(500, clen - 500, size=n_bg)
+    l_bg = rng.integers(80, 220, size=n_bg)
+    starts_l, ends_l, bc_l = [s_bg], [s_bg + l_bg], [rng.integers(0, 20, size=n_bg)]
+
+    for is_b, ctrs in ((True, np.concatenate([bound_ctrs, b18_ctrs])), (False, np.concatenate([unbound_ctrs, u18_ctrs]))):
+        for c in ctrs:
+            pts = rng.normal(c, 55.0, size=2400).astype(int)
+            if is_b:
+                pts = pts[np.abs(pts - c) > 15]
+            pts = pts[:600]
+            lens = rng.integers(60, 140, size=len(pts))
+            hf = len(pts) // 2
+            s1 = pts[:hf] - 4; e1 = s1 + lens[:hf]
+            e2 = pts[hf:] + 5; s2 = e2 - lens[hf:]
+            sa0 = np.clip(np.concatenate([s1, s2]), 10, clen - 300)
+            ea0 = np.clip(np.concatenate([e1, e2]), sa0 + 40, clen - 10)
+            starts_l.append(sa0); ends_l.append(ea0); bc_l.append(rng.integers(0, 20, size=len(sa0)))
+
+    sa = np.concatenate(starts_l); ea = np.concatenate(ends_l); ba = np.concatenate(bc_l)
+    o = np.argsort(sa, kind="mergesort")
+    fa_p = tmp_path / "rep.fa"
+    fa_p.write_text(">chr1\n" + "".join(seq.tolist()) + "\n")
+    fp_p = tmp_path / "rep.fragments.tsv.gz"
+    with gzip.open(fp_p, "wt") as gz:
+        for s0, e0, b0 in zip(sa[o], ea[o], ba[o]):
+            gz.write(f"chr1\t{int(s0)}\t{int(e0)}\tBC{int(b0)}\t1\n")
+
+    ds = intaglio.ingest_fragments(fp_p, barcodes=bcs, chrom_sizes={"chr1": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh")
+    tn5 = intaglio.fit_tn5_bias_model(ds, fasta_path=fa_p)
+
+    # Closed poly-A repeats must not silence open bound sites bound open calls despite dense closed 30-bp poly-A tracts, with 0 closed/unbound calls
+    df8, _ = intaglio.footprint_tfs(ds, tn5, [mot8])
+    c8 = df8["center"].to_numpy(int)
+    pb8 = df8["p_bind"].to_numpy(float)
+    cl8 = df8["is_closed_ctrl"].to_numpy(bool)
+    is_b8 = np.min(np.abs(c8[:, None] - bound_ctrs[None, :]), axis=1) <= 8
+    is_u8 = np.min(np.abs(c8[:, None] - unbound_ctrs[None, :]), axis=1) <= 8
+    assert int(cl8.sum()) >= 100
+    assert int((pb8[is_b8] >= 0.5).sum()) >= 10, f"Closed poly-A repeats silenced bound sites: {(pb8[is_b8]>=0.5).sum()}"
+    assert int((pb8[is_u8] >= 0.5).sum()) == 0
+    assert int((pb8[cl8] >= 0.5).sum()) == 0
+
+    # 20% cell_mask subset with strictly 0 closed controls (STRICT18) recovers bound calls with 0 unbound calls
+    sub_mask = np.arange(20) < 4  # 20% of cells
+    df18, _ = intaglio.footprint_tfs(ds, tn5, [mot18], cell_mask=sub_mask, calibrate_to_genome_gc=False)
+    c18 = df18["center"].to_numpy(int)
+    pb18 = df18["p_bind"].to_numpy(float)
+    assert int(df18["is_closed_ctrl"].sum()) == 0
+    is_b18 = np.min(np.abs(c18[:, None] - b18_ctrs[None, :]), axis=1) <= 10
+    is_u18 = np.min(np.abs(c18[:, None] - u18_ctrs[None, :]), axis=1) <= 10
+    assert int((pb18[is_b18] >= 0.5).sum()) >= 8, f"20% cell_mask with n_closed=0 lost calls: {(pb18[is_b18]>=0.5).sum()}"
+    assert int((pb18[is_u18] >= 0.5).sum()) == 0
+
+    # End-to-end asymmetric Motif-RC parity must be bit-exact 0.0
+    mot18_rc = MotifPWM("STRICT18", "STRICT18", prob18[::-1, ::-1].copy(), lo18[::-1, ::-1].copy(), mot18.ic[::-1].copy(), mot18.max_score, mot18.threshold)
+    df18_rc, _ = intaglio.footprint_tfs(ds, tn5, [mot18_rc], cell_mask=sub_mask, calibrate_to_genome_gc=False)
+    a18 = df18.sort_values("center").reset_index(drop=True)
+    b18 = df18_rc.sort_values("center").reset_index(drop=True)
+    assert a18["center"].equals(b18["center"])
+    assert float(np.max(np.abs(a18["p_bind"].to_numpy(float) - b18["p_bind"].to_numpy(float)))) == 0.0
+
+
+
+def test_v0100_asymmetric_motif_rc_and_store_backed_cell_mask(tmp_path):
+    """Verify (1) genuinely asymmetric-IC Motif-RC gives exact 0.0 p_bind drift, and (2) store_dir disk-backed datasets match in-memory on footprint_tfs(cell_mask=) and differential_footprinting()."""
+    import gzip
+    from intaglio.io import MotifPWM, compute_exact_pwm_threshold
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(101)
+    clen = 220_000
+    seq = rng.choice(list("ACGT"), size=clen)
+
+    # Genuinely asymmetric 12-bp motif: high-IC left half (0.94 consensus) vs low-IC right half (0.46 consensus)
+    prob12 = np.full((12, 4), 0.18, dtype=np.float64)
+    cons_idx = [0, 2, 1, 3, 0, 2, 1, 0, 3, 2, 1, 0]
+    for j in range(6):
+        prob12[j, :] = 0.02
+        prob12[j, cons_idx[j]] = 0.94
+    for j in range(6, 12):
+        prob12[j, :] = 0.18
+        prob12[j, cons_idx[j]] = 0.46
+    lo12 = np.log2(prob12 / 0.25)
+    ic12 = np.sum(prob12 * lo12, axis=1)
+    assert float(ic12[:6].mean() - ic12[6:].mean()) > 1.0  # genuinely asymmetric IC!
+    mot12 = MotifPWM("ASYM12", "ASYM12", prob12, lo12, ic12, float(lo12.max(1).sum()), compute_exact_pwm_threshold(lo12, pvalue=1e-4))
+    mot12_rc = MotifPWM("ASYM12", "ASYM12", prob12[::-1, ::-1].copy(), lo12[::-1, ::-1].copy(), ic12[::-1].copy(), mot12.max_score, mot12.threshold)
+    cons_str = "".join("ACGT"[b] for b in cons_idx)
+
+    # Plant 16 bound domes with asymmetric steric protection shifted toward the high-IC left half
+    ctrs = np.arange(12_000, 12_000 + 16 * 10_000, 10_000)
+    for c in ctrs:
+        seq[c - 6 : c + 6] = list(cons_str)
+
+    bcs = [f"BC{i}" for i in range(20)]
+    n_bg = 30_000
+    s_bg = rng.integers(500, clen - 500, size=n_bg)
+    l_bg = rng.integers(80, 220, size=n_bg)
+    starts_l, ends_l, bc_l = [s_bg], [s_bg + l_bg], [rng.integers(0, 20, size=n_bg)]
+    for c in ctrs:
+        # Group A (BC0..BC9): strong steric protection shifted left around the high-IC half; Group B (BC10..BC19): open unbound
+        pts_a = rng.normal(c, 50.0, size=2400).astype(int)
+        pts_a = pts_a[~((pts_a >= c - 8) & (pts_a <= c + 1))][:400]
+        la = rng.integers(60, 140, size=len(pts_a)); ha = len(pts_a) // 2
+        sa = np.clip(np.concatenate([pts_a[:ha] - 4, pts_a[ha:] + 5 - la[ha:]]), 10, clen - 300)
+        ea = np.clip(sa + la, sa + 40, clen - 10)
+        starts_l.append(sa); ends_l.append(ea); bc_l.append(rng.integers(0, 10, size=len(sa)))
+
+        pts_b = rng.normal(c, 50.0, size=400).astype(int)
+        lb = rng.integers(60, 140, size=len(pts_b)); hb = len(pts_b) // 2
+        sb = np.clip(np.concatenate([pts_b[:hb] - 4, pts_b[hb:] + 5 - lb[hb:]]), 10, clen - 300)
+        eb = np.clip(sb + lb, sb + 40, clen - 10)
+        starts_l.append(sb); ends_l.append(eb); bc_l.append(rng.integers(10, 20, size=len(sb)))
+
+    sa_all = np.concatenate(starts_l); ea_all = np.concatenate(ends_l); ba_all = np.concatenate(bc_l)
+    ord_f = np.argsort(sa_all, kind="mergesort")
+    fa_p = tmp_path / "asym.fa"
+    fa_p.write_text(">chr1\n" + "".join(seq.tolist()) + "\n")
+    fp_p = tmp_path / "asym.fragments.tsv.gz"
+    with gzip.open(fp_p, "wt") as gz:
+        for s0, e0, b0 in zip(sa_all[ord_f], ea_all[ord_f], ba_all[ord_f]):
+            gz.write(f"chr1\t{int(s0)}\t{int(e0)}\tBC{int(b0)}\t1\n")
+
+    # (1) Asymmetric-IC Motif-RC parity must be exact 0.0 in p_bind and z_fp (fails on v0.9.0!)
+    m_mem = intaglio.Intaglio()
+    m_mem.ingest(fp_p, barcodes=bcs, chrom_sizes={"chr1": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh_mem")
+    m_mem.fit_tn5_bias()
+    mask_a = np.arange(20) < 10
+    df_f, _ = intaglio.footprint_tfs(m_mem.dataset, m_mem.tn5_model, [mot12], cell_mask=mask_a)
+    df_r, _ = intaglio.footprint_tfs(m_mem.dataset, m_mem.tn5_model, [mot12_rc], cell_mask=mask_a)
+    af = df_f.sort_values("center").reset_index(drop=True)
+    ar = df_r.sort_values("center").reset_index(drop=True)
+    assert len(af) >= 16 and af["center"].equals(ar["center"])
+    assert float(np.max(np.abs(af["p_bind"].to_numpy(float) - ar["p_bind"].to_numpy(float)))) == 0.0
+    assert float(np.max(np.abs(af["z_fp"].to_numpy(float) - ar["z_fp"].to_numpy(float)))) == 0.0
+
+    # (2) Disk-backed store_dir= must match in-memory bit-identically on footprint_tfs(cell_mask=) and differential_footprinting()
+    m_disk = intaglio.Intaglio()
+    m_disk.ingest(fp_p, barcodes=bcs, chrom_sizes={"chr1": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh_disk", store_dir=tmp_path / "store_disk")
+    m_disk.fit_tn5_bias()
+    df_disk, _ = intaglio.footprint_tfs(m_disk.dataset, m_disk.tn5_model, [mot12], cell_mask=mask_a)
+    ad = df_disk.sort_values("center").reset_index(drop=True)
+    assert af["center"].equals(ad["center"])
+    assert float(np.max(np.abs(af["p_bind"].to_numpy(float) - ad["p_bind"].to_numpy(float)))) == 0.0
+
+    site_mem, tf_mem = m_mem.differential_footprinting([mot12], group_a=mask_a)
+    site_disk, tf_disk = m_disk.differential_footprinting([mot12], group_a=mask_a)
+    assert len(tf_mem) == len(tf_disk) == 1 and len(site_mem) == len(site_disk) >= 16
+    sm = site_mem.sort_values("center").reset_index(drop=True)
+    sd = site_disk.sort_values("center").reset_index(drop=True)
+    assert sm["center"].equals(sd["center"])
+    assert float(np.max(np.abs(sm["z_diff"].to_numpy(float) - sd["z_diff"].to_numpy(float)))) == 0.0
+    assert float(np.max(np.abs(tf_mem["z_tf_diff"].to_numpy(float) - tf_disk["z_tf_diff"].to_numpy(float)))) == 0.0

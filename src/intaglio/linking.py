@@ -468,7 +468,7 @@ def link_enhancers_to_genes(
     trans-chromosomal elements AND same-chromosome beyond-window distal elements (|d| > max_cis_bp;
     eliminates whole-chromosome and arm-level copy-number false positives, though narrow focal amplicons
     spanning a few megabases within a single cis window can still produce localized calls), applies
-    m_g-weighted super-uniform pooled tail refinement, bin-free leave-one-chromosome-out continuous-log(d)
+    m_g-weighted super-uniform pooled tail refinement, 1,000-bin-per-log-unit leave-one-chromosome-out log(d)
     Fisher-excess PAVA prior odds, and local per-segment scan-guarded Grenander monotone local FDR + Bayes posterior.
     """
     del n_trans_per_gene, seed  # Deterministic all-trans + distal calibration requires zero random sampling
@@ -1052,7 +1052,7 @@ def link_enhancers_to_genes(
     p_emp = np.maximum(p_trans, p_dist_gate)
     del p_trans, p_dist_gate
 
-    # 6. Bin-free leave-one-chromosome-out continuous-log(d) Fisher-excess PAVA prior odds
+    # 6. 1,000-bin-per-log-unit leave-one-chromosome-out log(d) Fisher-excess PAVA prior odds
     #    (retires n_dbins=12, n_qbins=4, exc_p=0.01, and pi_cap=0.95 in one continuous law!)
     #    Under H0, U = -log(p) ~ Exp(1) => E[U - 1 | p <= 0.5] = ln(2), E[U - 1 | p > 0.5] = -ln(2) -> exact 0 null mean!
     p_floor = 1.0 / max(float(pool_trans_tot) + 1.0, 1e6)
@@ -1111,7 +1111,7 @@ def link_enhancers_to_genes(
         w_cand[mc] = w_curve[ld_mc]
     del ld_cand, cnt_chr_ld, sumy_chr_ld, tot_cnt_ld, tot_sumy_ld, x_grid
 
-    # 7 & 8. Scan-statistic-gated exact BH q-values + textbook Grenander monotone local FDR + Bayes posterior
+    # 7 & 8. Unconditional weighted BH q-values + local per-segment scan-guarded Grenander local FDR
     #        (C++20 O(4n)-byte kernel bounds sorting overhead to 4 bytes per candidate with exact Python twin parity!)
     use_native_bhg = (lib is not None and hasattr(lib, "intaglio_bh_and_grenander_f32") and p_emp.size <= 2_147_483_647)
     if use_native_bhg:

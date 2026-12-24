@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1553,7 +1554,7 @@ int32_t intaglio_scan_pwm_one(
             if (!ok) continue;
             float best = (sf >= sr) ? sf : sr;
             if (best >= thresh) {
-                lh.push_back({static_cast<int32_t>(i), best, (sf >= sr) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1)});
+                lh.push_back({static_cast<int32_t>(i), best, (sf > sr) ? static_cast<int8_t>(1) : ((sr > sf) ? static_cast<int8_t>(-1) : static_cast<int8_t>(0))});
             }
         }
     }
@@ -1591,6 +1592,89 @@ int32_t intaglio_scan_pwm_one(
     }
     return n_out;
 }
+
+// ---------------------------------------------------------------------------
+// 9b. Exact NFR Sequence Boltzmann Partition Function Z_i / (2 * K_i)
+//     across [c_i - L_nfr, c_i + L_nfr] on both strands (overflow-safe log-sum-exp,
+//     commutative forward + reverse strand pairing for exact reverse-complement parity)
+// ---------------------------------------------------------------------------
+void intaglio_nfr_partition_sites(
+    const int8_t* chrom_seq_lut, // [chrom_len] 0..3 for A,C,G,T; -1 for N
+    int64_t chrom_len,
+    const int32_t* site_center,  // [n_sites]
+    int32_t n_sites,
+    const float* lo_fwd_nats,    // [W * 4] log-odds in natural log units (ln 2 * bits)
+    const float* lo_rev_nats,    // [W * 4] reverse-complement log-odds in nats
+    int32_t W,
+    int32_t L_nfr,
+    double* out_log_z_ratio      // [n_sites] ln(Z_i / (2 * K_i))
+) {
+    if (!chrom_seq_lut || chrom_len < W || W <= 0 || L_nfr < 0 || n_sites <= 0) {
+        for (int32_t m = 0; m < n_sites; ++m) out_log_z_ratio[m] = 0.0;
+        return;
+    }
+    const int64_t half_w = W / 2;
+    const int64_t max_start = chrom_len - W;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int32_t m = 0; m < n_sites; ++m) {
+        const int64_t c = static_cast<int64_t>(site_center[m]);
+        const int64_t x0 = std::max<int64_t>(0, c - static_cast<int64_t>(L_nfr) - half_w);
+        const int64_t x1 = std::min<int64_t>(max_start, c + static_cast<int64_t>(L_nfr) - half_w);
+        if (x1 < x0) {
+            out_log_z_ratio[m] = 0.0;
+            continue;
+        }
+        const int64_t span = x1 - x0 + 1;
+        constexpr int64_t STACK_CAP = 1024;
+        double stack_scores[2 * STACK_CAP];
+        std::vector<double> heap_scores;
+        double* scores = stack_scores;
+        if (span > STACK_CAP) {
+            heap_scores.resize(static_cast<size_t>(2 * span));
+            scores = heap_scores.data();
+        }
+
+        double mx = -std::numeric_limits<double>::infinity();
+        int64_t k = 0;
+        for (int64_t x = x0; x <= x1; ++x) {
+            double sf = 0.0;
+            double sr = 0.0;
+            bool ok = true;
+            for (int32_t j = 0; j < W; ++j) {
+                int8_t b = chrom_seq_lut[x + j];
+                if (b < 0) { ok = false; break; }
+                sf += static_cast<double>(lo_fwd_nats[j * 4 + b]);
+                sr += static_cast<double>(lo_rev_nats[j * 4 + b]);
+            }
+            if (ok) {
+                scores[2 * k] = sf;
+                scores[2 * k + 1] = sr;
+                if (sf > mx) mx = sf;
+                if (sr > mx) mx = sr;
+                ++k;
+            }
+        }
+        if (k == 0) {
+            out_log_z_ratio[m] = 0.0;
+            continue;
+        }
+        if (!std::isfinite(mx)) {
+            out_log_z_ratio[m] = std::log(1e-300) - std::log(2.0 * static_cast<double>(k));
+            continue;
+        }
+        double acc = 0.0;
+        for (int64_t t = 0; t < k; ++t) {
+            double ef = std::exp(scores[2 * t] - mx);
+            double er = std::exp(scores[2 * t + 1] - mx);
+            acc += (ef + er);
+        }
+        out_log_z_ratio[m] = (mx + std::log(std::max(acc, 1e-300))) - std::log(2.0 * static_cast<double>(k));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 10. Compute Leave-One-Chromosome-Out Tn5 Cleavage Propensity Track b(x)
 //     ONCE per chromosome over merged scan spans in C++20/OpenMP (~50 ms/chr)!

@@ -189,7 +189,8 @@ def scan_motifs_in_regions(
             hits = np.sort(hits[top])
         centers = cat_pos[hits] + (W // 2)
         scores = best_sc[hits]
-        strands = np.where(sc_fwd[hits] >= sc_rev[hits], 1, -1).astype(np.int8)
+        sf_h = sc_fwd[hits]; sr_h = sc_rev[hits]
+        strands = np.where(sf_h > sr_h, 1, np.where(sr_h > sf_h, -1, 0)).astype(np.int8)
         valid_c = centers >= 0
         results[m_idx] = (centers[valid_c], scores[valid_c], strands[valid_c])
 
@@ -203,29 +204,194 @@ def _dataset_empirical_gc(dataset: ChromatinDataset) -> float:
     return float(np.clip(np.mean(gc), 0.1, 0.9))
 
 
+def _motif_kl_nats(motif: MotifPWM) -> float:
+    """Exact motif Kullback-Leibler information content ``D_KL(P || bg)`` in nats (``0 * ln 0 = 0``)."""
+    P = np.maximum(np.asarray(motif.prob, dtype=np.float64), 0.0)
+    row_sums = P.sum(axis=1, keepdims=True)
+    P = np.divide(P, row_sums, out=np.full_like(P, 0.25), where=row_sums > 0.0)
+    lo_nats = np.asarray(motif.log_odds, dtype=np.float64) * np.log(2.0)
+    pos = P > 0.0
+    if not np.any(pos):
+        return 0.0
+    kl = float(np.sum(P[pos] * np.maximum(lo_nats[pos], -700.0)))
+    return kl if kl > 1e-12 else 0.0
+
+
+def _mean_field_focal_exceedance_logz(
+    motif: MotifPWM,
+    bg_probs: Tuple[float, float, float, float],
+    nfr_max: int,
+    granularity: float = 0.01,
+) -> float:
+    """1D-DP mean-field i.i.d.-base focal exceedance baseline ``E_bg[ln((e^s + 2*K0 - 1)/(2*K0)) | s >= threshold]``.
+
+    Runs an exact 1D dynamic program over the focal motif window and approximates the remaining
+    ``2*K0 - 1`` window placements by their unit mean-field expectation ``1``. Computed strictly from
+    ``(motif, bg_probs, nfr_max)`` with zero dependence on closed-chromatin sites, so sequence repeats
+    in closed chromatin cannot shift the sequence affinity baseline.
+    """
+    lo = np.asarray(motif.log_odds, dtype=np.float64)
+    bg = np.asarray(bg_probs, dtype=np.float64)
+    W = int(lo.shape[0])
+    K0 = max(1, 2 * int(nfr_max) + 1)
+    e_thr = float(motif.threshold) * np.log(2.0)
+    fallback = float(np.logaddexp(e_thr, np.log(max(2.0 * K0 - 1.0, 1.0))) - np.log(2.0 * K0))
+    if W <= 0:
+        return fallback
+    lo_safe = np.where(np.isfinite(lo), np.maximum(lo, -100.0), -100.0)
+    q_lo = np.floor(lo_safe / granularity).astype(np.int64)
+    sh = q_lo.min(axis=1)
+    q_sh = q_lo - sh[:, None]
+    tot_shift = int(sh.sum())
+    max_s = int(q_sh.max(axis=1).sum())
+    if max_s > 200_000:
+        return fallback
+    dp = np.zeros(max_s + 1, dtype=np.float64)
+    dp[0] = 1.0
+    for j in range(W):
+        nxt = np.zeros_like(dp)
+        for b in range(4):
+            s_jb = int(q_sh[j, b])
+            if bg[b] > 0.0:
+                nxt[s_jb:] += dp[: len(dp) - s_jb] * bg[b]
+        dp = nxt
+    bits = (np.arange(len(dp), dtype=np.float64) + float(tot_shift)) * granularity
+    mask = (bits >= float(motif.threshold) - granularity) & (dp > 0.0)
+    if not np.any(mask):
+        return fallback
+    p_tail = dp[mask] / float(dp[mask].sum())
+    nats_tail = bits[mask] * np.log(2.0)
+    vals = np.logaddexp(nats_tail, np.log(max(2.0 * K0 - 1.0, 1.0))) - np.log(2.0 * K0)
+    return float(np.sum(p_tail * vals))
+
+
+def _nfr_partition_sites_numpy(
+    chrom_lut: np.ndarray,
+    centers: np.ndarray,
+    lo_fwd_nats: np.ndarray,
+    lo_rev_nats: np.ndarray,
+    L_nfr: int,
+) -> np.ndarray:
+    """Pure-NumPy twin of ``intaglio_nfr_partition_sites`` (double-precision overflow-safe log-sum-exp)."""
+    W = int(lo_fwd_nats.shape[0])
+    clen = int(chrom_lut.size)
+    n_sites = int(centers.size)
+    out = np.zeros(n_sites, dtype=np.float64)
+    if clen < W or W <= 0 or L_nfr < 0 or n_sites == 0:
+        return out
+    half_w = W // 2
+    max_start = clen - W
+    lo_f = np.asarray(lo_fwd_nats, dtype=np.float64)
+    lo_r = np.asarray(lo_rev_nats, dtype=np.float64)
+    pos_idx = np.arange(W, dtype=np.int64)
+    for i in range(n_sites):
+        c = int(centers[i])
+        x0 = max(0, c - int(L_nfr) - half_w)
+        x1 = min(max_start, c + int(L_nfr) - half_w)
+        if x1 < x0:
+            continue
+        sub = chrom_lut[x0 : x1 + W]
+        wins = np.lib.stride_tricks.sliding_window_view(sub, W)
+        valid = np.all(wins >= 0, axis=1)
+        k = int(np.sum(valid))
+        if k == 0:
+            continue
+        wv = wins[valid]
+        sf = np.sum(lo_f[pos_idx[None, :], wv], axis=1)
+        sr = np.sum(lo_r[pos_idx[None, :], wv], axis=1)
+        mx = float(max(np.max(sf), np.max(sr)))
+        if not np.isfinite(mx):
+            out[i] = float(np.log(1e-300) - np.log(2.0 * float(k)))
+            continue
+        acc = float(np.sum(np.exp(sf - mx) + np.exp(sr - mx)))
+        out[i] = (mx + float(np.log(max(acc, 1e-300)))) - float(np.log(2.0 * float(k)))
+    return out
+
+
 def _compute_sbb_binding_posterior(
     z_fp: np.ndarray,
     z_vspan: np.ndarray,
     z_acc: np.ndarray,
     qvals: np.ndarray,
-    tested: np.ndarray,
+    is_closed_ctrl: np.ndarray,
     M_acc_all: np.ndarray,
     alpha: float = 0.05,
+    min_cuts: float = 5.0,
+    *,
+    z_abs: Optional[np.ndarray] = None,
+    s_chrom: Optional[np.ndarray] = None,
+    s_chrom_bg: float = 0.0,
+    seq_term: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute zero-cap multiplicative Sellke-Bayarri-Berger binding posterior p_bind and occ_score."""
-    from scipy.special import expit as _expit_fp
+    """Compute calibrated per-site TF binding posterior ``p_bind`` in ``[0, 1]`` and ``occ_score``
+    via one unified continuous Noisy-OR (Law of Total Probability) decomposition:
+
+    1. Pure-chromatin local openness ``P(open_i) = expit(2 * (z_open_i - c_open))`` where ``c_open`` solves
+       ``mean_{ctrl u {0}} expit(2 * (z_open - c_open)) = alpha`` strictly on chromatin cleavage z-scores
+       (zero sequence input; immune to closed-chromatin sequence repeats).
+    2. Thermodynamic mass-action occupancy ``P(occ_i) = expit((s_chrom_i - c_chrom) + seq_term_i)`` where
+       ``c_chrom`` solves ``mean_{ctrl u {s_chrom_bg}} expit(s_chrom - c_chrom) = alpha`` strictly on
+       chromatin cleavage density and ``seq_term_i`` is centered at its 1D-DP mean-field i.i.d.-base focal
+       exceedance baseline. When ``z_abs`` is supplied, ``z_open`` smoothly blends conservative
+       ``min(z_rel, z_abs)`` with ``max(z_rel, z_abs)`` via ``w_abs = 1 / (1 + n_closed)`` so sparse
+       or zero-control subsets retain openness sensitivity while populated closed-control panels require
+       both local and absolute enrichment.
+    3. Direct steric footprint detection ``p_A = P(open_i) * [pi_i * (1 - B(q_i))] / [pi_i + (1 - pi_i) * B(q_i)]``
+       with Sellke-Bayarri-Berger ``B(q) = min(1, -e * q * ln(q))`` for ``q < 1/e`` (``1`` for ``q >= 1/e``)
+       and mass-action prior ``pi_i = alpha * (0.5 + P(occ_i))``, combined via the Law of Total Probability
+       with residual dynamic occupancy ``alpha * P(occ_i)``:
+           ``p_bind = 1_{M >= min_cuts} * [p_A + (1 - p_A) * alpha * P(occ_i)]``.
+       Whenever ``q >= 1/e`` (no steric footprint), ``p_A = 0`` continuously and ``p_bind <= alpha``.
+    """
+    from scipy.optimize import brentq as _brentq_sbb
+    from scipy.special import expit as _expit_sbb
+
+    z_f = np.asarray(z_fp, dtype=np.float64)
+    z_v = np.asarray(z_vspan, dtype=np.float64)
+    z_a = np.asarray(z_acc, dtype=np.float64)
+    q_raw = np.asarray(qvals, dtype=np.float64)
+    tot = np.asarray(M_acc_all, dtype=np.float64)
+    n = int(z_f.size)
+    if n == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+
     a_prior = float(np.clip(alpha, 1e-12, 0.5))
-    z_alpha = float(norm.isf(a_prior))
-    z_f = np.where(np.isfinite(z_fp), z_fp, 0.0)
-    z_v = np.where(np.isfinite(z_vspan), z_vspan, 0.0)
-    z_a = np.where(np.isfinite(z_acc), z_acc, 0.0)
-    z_nfr = (z_a + np.maximum(z_v, 0.0)) / np.sqrt(2.0)
-    p_open = _expit_fp(z_nfr - z_alpha)
-    q_clip = np.clip(np.where(np.isfinite(qvals), qvals, 1.0), 1e-300, 1.0)
+    logit_1ma = float(np.log((1.0 - a_prior) / a_prior))
+
+    valid_site = np.isfinite(z_f) & np.isfinite(q_raw) & (tot >= float(min_cuts))
+    q_clip = np.where(valid_site, np.clip(q_raw, 1e-300, 1.0), 1.0)
+    z_f_clean = np.where(np.isfinite(z_f), z_f, 0.0)
+    z_v_clean = np.where(np.isfinite(z_v), z_v, -10.0)
+    z_a_clean = np.where(np.isfinite(z_a), z_a, -10.0)
+    z_rel = np.maximum(z_a_clean, z_v_clean)
+
+    cl = np.asarray(is_closed_ctrl, dtype=bool) & np.isfinite(z_rel)
+    w_abs = 1.0 / (1.0 + float(np.sum(cl)))
+    if z_abs is not None:
+        z_ab_clean = np.where(np.isfinite(z_abs), np.asarray(z_abs, dtype=np.float64), 0.0)
+        z_open = (1.0 - w_abs) * np.minimum(z_rel, z_ab_clean) + w_abs * np.maximum(z_rel, z_ab_clean)
+    else:
+        z_open = z_rel
+
+    z_ctrl = np.concatenate(([0.0], z_open[cl]))
+    lo_op = float(np.min(z_ctrl)) - 0.5 * logit_1ma - 4.0
+    hi_op = float(np.max(z_ctrl)) + 0.5 * logit_1ma + 4.0
+    c_open = float(_brentq_sbb(lambda c: float(np.mean(_expit_sbb(2.0 * (z_ctrl - c)))) - a_prior, lo_op, hi_op))
+    p_open = _expit_sbb(2.0 * (z_open - c_open))
+
+    sch = z_rel if s_chrom is None else np.where(np.isfinite(s_chrom), np.asarray(s_chrom, dtype=np.float64), float(s_chrom_bg))
+    seq_t = np.zeros(n, dtype=np.float64) if seq_term is None else np.where(np.isfinite(seq_term), np.asarray(seq_term, dtype=np.float64), 0.0)
+    sc_ctrl = np.concatenate(([float(s_chrom_bg)], sch[cl]))
+    lo_ch = float(np.min(sc_ctrl)) - logit_1ma - 4.0
+    hi_ch = float(np.max(sc_ctrl)) + logit_1ma + 4.0
+    c_chrom = float(_brentq_sbb(lambda c: float(np.mean(_expit_sbb(sc_ctrl - c))) - a_prior, lo_ch, hi_ch))
+    p_occ = _expit_sbb((sch - c_chrom) + seq_t)
+
     sbb_b = np.where(q_clip < (1.0 / np.e), np.minimum(1.0, -np.e * q_clip * np.log(q_clip)), 1.0)
-    p_steric_given_open = a_prior / (a_prior + (1.0 - a_prior) * sbb_b)
-    p_bind = np.where(M_acc_all >= 5.0, p_open * p_steric_given_open, 0.0)
-    occ_score = np.where(tested, z_f, 0.0)
+    pi_i = np.clip(a_prior * (0.5 + p_occ), 1e-15, 1.0 - 1e-15)
+    p_a = p_open * ((pi_i * (1.0 - sbb_b)) / (pi_i + (1.0 - pi_i) * sbb_b))
+    p_bind = np.where(valid_site, p_a + (1.0 - p_a) * (a_prior * p_occ), 0.0)
+    occ_score = np.where(valid_site, z_f_clean, 0.0)
     return p_bind, occ_score
 
 
@@ -276,8 +442,31 @@ def footprint_tfs(
 
     motifs_scan = list(motifs_use)
 
-    steric_kernels = [_steric_kernel_for_motif(m, R_nfr, sigma_tn5=4.5) for m in motifs_scan]
+    steric_kernels_fwd = [_steric_kernel_for_motif(m, R_nfr, sigma_tn5=4.5) for m in motifs_scan]
+    steric_kernels_rev = [
+        _steric_kernel_for_motif(
+            MotifPWM(m.motif_id, m.tf_name, m.prob[::-1, ::-1], m.log_odds[::-1, ::-1], m.ic[::-1], m.max_score, m.threshold),
+            R_nfr,
+            sigma_tn5=4.5,
+        )
+        for m in motifs_scan
+    ]
     half_widths = [max(3, m.prob.shape[0] // 2) for m in motifs_scan]
+    ln2 = float(np.log(2.0))
+    lo_nats_pairs = [
+        (
+            np.ascontiguousarray(m.log_odds.astype(np.float32) * ln2, dtype=np.float32),
+            np.ascontiguousarray(m.log_odds[::-1, ::-1].astype(np.float32) * ln2, dtype=np.float32),
+        )
+        for m in motifs_scan
+    ]
+    motif_kl_scale = [
+        (2.0 / np.sqrt(kl)) if (kl := _motif_kl_nats(m)) > 1e-12 else 0.0
+        for m in motifs_scan
+    ]
+    use_emp_bg = calibrate_to_genome_gc and abs(emp_gc - 0.5) > 0.01
+    bg_probs_scan = (0.5 * (1.0 - emp_gc), 0.5 * emp_gc, 0.5 * emp_gc, 0.5 * (1.0 - emp_gc)) if use_emp_bg else (0.25, 0.25, 0.25, 0.25)
+    motif_a_bg = [_mean_field_focal_exceedance_logz(m, bg_probs_scan, nfr_max) for m in motifs_scan]
 
     col_tot = np.asarray(dataset.X_leaf.sum(axis=0)).ravel().astype(np.float64)
     pos_c = col_tot[col_tot > 0]
@@ -287,11 +476,32 @@ def footprint_tfs(
     is_open_leaf = col_tot >= open_thr
     is_closed_leaf = (col_tot >= 1.0) & (col_tot <= max(2.0, med_c))
 
+    if cell_mask is not None:
+        m_sub = np.asarray(cell_mask, dtype=bool).ravel()
+        if hasattr(dataset.X_leaf, "iter_row_chunks"):
+            col_tot_sub = np.zeros(dataset.X_leaf.shape[1], dtype=np.float64)
+            for r0, r1, Xc in dataset.X_leaf.iter_row_chunks():
+                m_c = m_sub[r0:r1]
+                if np.any(m_c):
+                    col_tot_sub += np.asarray(Xc[m_c].sum(axis=0)).ravel().astype(np.float64)
+        else:
+            col_tot_sub = np.asarray(dataset.X_leaf[m_sub].sum(axis=0)).ravel().astype(np.float64)
+        pos_sub = col_tot_sub[col_tot_sub > 0]
+        med_c_bg = float(np.median(pos_sub)) if pos_sub.size > 0 else 0.0
+    else:
+        med_c_bg = med_c
+
     target_chroms = list(chroms) if chroms is not None else list(dataset.chroms)
     chr_to_cid = {c: i for i, c in enumerate(dataset.chroms)}
     n_chroms_total = len(dataset.chroms)
 
+    med_leaf_w = float(np.median(dataset.leaf_width_bp)) if dataset.leaf_width_bp.size > 0 else float(win_len)
+    T_bg_prior = 2.0 * med_c_bg * float(win_len) / max(med_leaf_w, 1.0)
+    log_T_bg_prior = float(np.log(T_bg_prior + 0.5))
+
     all_rows = []
+    all_logz = []
+    all_midx = []
     for cname in target_chroms:
         if cname not in chr_to_cid or cname not in fa:
             continue
@@ -357,10 +567,13 @@ def footprint_tfs(
         if not hits_map:
             continue
 
+        chrom_lut = np.ascontiguousarray(_BASE_LUT[np.frombuffer(seq_bytes, dtype=np.uint8)], dtype=np.int8)
+
         for m_idx, (centers, pwm_sc, strands) in hits_map.items():
             ok = (centers >= R_nfr + 12) & (centers < clen - R_nfr - 12)
             centers = np.ascontiguousarray(centers[ok], dtype=np.int32)
             pwm_sc = pwm_sc[ok]
+            st_ok = strands[ok]
             if centers.size == 0:
                 continue
 
@@ -368,10 +581,14 @@ def footprint_tfs(
                 tn5_model.score_sequence_windows(seq_bytes, centers, R_nfr, holdout_chrom=cname, precomputed_track=b_track),
                 dtype=np.float32,
             )
-            k_st = np.ascontiguousarray(
-                np.broadcast_to(steric_kernels[m_idx][None, :], (centers.size, win_len)),
-                dtype=np.float32,
-            )
+            kf = steric_kernels_fwd[m_idx]
+            kr = steric_kernels_rev[m_idx]
+            km = np.float32(0.5) * (kf + kr)
+            k_st = np.empty((centers.size, win_len), dtype=np.float32)
+            k_st[st_ok > 0] = kf
+            k_st[st_ok < 0] = kr
+            if np.any(st_ok == 0):
+                k_st[st_ok == 0] = km
             hw_arr = np.full(centers.size, half_widths[m_idx], dtype=np.int32)
 
             out_U = np.empty(centers.size, dtype=np.float64)
@@ -410,6 +627,25 @@ def footprint_tfs(
                 in_open = np.zeros(centers.size, dtype=bool)
 
             m_obj = motifs_scan[m_idx]
+            lo_f_n, lo_r_n = lo_nats_pairs[m_idx]
+            out_logZ = np.empty(centers.size, dtype=np.float64)
+            if hasattr(lib, "intaglio_nfr_partition_sites"):
+                lib.intaglio_nfr_partition_sites(
+                    chrom_lut.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    ctypes.c_int64(chrom_lut.size),
+                    centers.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_int32(centers.size),
+                    lo_f_n.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    lo_r_n.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_int32(lo_f_n.shape[0]),
+                    ctypes.c_int32(nfr_max),
+                    out_logZ.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+            else:
+                out_logZ = _nfr_partition_sites_numpy(chrom_lut, centers, lo_f_n, lo_r_n, nfr_max)
+            all_logz.append(out_logZ)
+            all_midx.append(np.full(centers.size, m_idx, dtype=np.int32))
+
             pwm_norm = (pwm_sc - m_obj.threshold) / max(m_obj.max_score - m_obj.threshold, 1e-6)
             p_sp0 = geom_span_prob(half_widths[m_idx])
 
@@ -442,8 +678,8 @@ def footprint_tfs(
     # Strictly-local, zero-pooling paired-end footprinting statistics:
     # - Uses the exact paired-end Campbell variance V_frag already computed by intaglio_footprint_sites_chrom
     #   (no cross-motif or cross-chromosome pooling, no double-counted variance multiplier);
-    # - Combines local NFR accessibility P(open | z_nfr) and one-sided steric evidence P(bound | open, z_fp+)
-    #   via exact multiplicative conditional probability P(bound) = P(open) * P(bound | open) with zero hard cap;
+    # - Combines pure-chromatin local openness P(open), Berg-von Hippel mass-action occupancy P(occ),
+    #   and Sellke-Bayarri-Berger steric protection via continuous Noisy-OR (Law of Total Probability);
     # - Computes true per-motif Benjamini-Yekutieli q-values (fp_qvalue) over each motif's tested sites.
     U_all = df["U_fp"].to_numpy(dtype=np.float64)
     V_frag_all = df["V_fp_pois"].to_numpy(dtype=np.float64)
@@ -506,14 +742,49 @@ def footprint_tfs(
     v_acc_loc = 2.0 * M_acc_all * p_acc0 * (1.0 - p_acc0)
     z_acc = np.where((M_acc_all >= 5.0) & (v_acc_loc > 1e-12), (T_all - M_acc_all * p_acc0) / np.sqrt(np.maximum(v_acc_loc, 1.0)), 0.0)
 
-    # 4. Zero-constant multiplicative Bayes posterior P(bound) = P(open | z_nfr) * P(steric | open, fp_qvalue):
-    #    - P(open | z_nfr) = expit(z_nfr - norm.isf(alpha)) uses only alpha (zero arbitrary scale or cap);
-    #    - P(steric | open) applies the Sellke-Bayarri-Berger (2001) universal calibration
-    #      B(q) = min(1, -e * q * ln(q)) with prior alpha: strictly in [alpha, 1], eliminating both hard-zero
-    #      clipping on short-residence TFs and false p_bind >= 0.5 calls on unbound open enhancer domes.
-    p_bind, occ_score = _compute_sbb_binding_posterior(
-        z_fp, z_vspan, z_acc, qvals, tested, M_acc_all, alpha=alpha
+    # 4. Per-motif decoupled pure-chromatin openness + Berg-von Hippel mass-action + SBB steric Noisy-OR posterior:
+    #    - Pure-chromatin openness P(open) and chromatin baseline c_chrom are calibrated strictly on each motif's
+    #      closed-chromatin cleavage statistics (zero sequence in c_open or c_chrom; immune to closed repeats);
+    #    - Sequence partition log-odds (2 / sqrt(I_m)) * (ln(Z_i / (2 K_i)) - mu_seq_null) is centered at its
+    #      1D-DP mean-field i.i.d.-base focal exceedance baseline;
+    #    - Single O(N log N) sort-and-split across motifs guarantees exact 0.0 cross-motif panel and 455-contig
+    #      chrom_lengths invariance, and bounds sites without steric evidence (q >= 1/e) at <= alpha.
+    log_z_all = np.concatenate(all_logz)
+    midx_all = np.concatenate(all_midx)
+    kl_scale_arr = np.asarray(motif_kl_scale, dtype=np.float64)[midx_all]
+    a_bg_arr = np.asarray(motif_a_bg, dtype=np.float64)[midx_all]
+
+    tb_safe = max(float(T_bg_prior), 1e-6)
+    t_pos = np.maximum(T_all, 0.0)
+    pois_dev = 2.0 * (
+        np.where(t_pos > 0.0, t_pos * np.log(np.maximum(t_pos, 1e-12) / tb_safe), 0.0)
+        - (t_pos - tb_safe)
     )
+    z_abs_all = np.sign(t_pos - tb_safe) * np.sqrt(np.maximum(pois_dev, 0.0))
+    s_chrom_all = np.log(T_all + 0.5) + np.log((T_all + 0.5) / (p_acc0 * M_acc_all + 0.5))
+    seq_term_all = kl_scale_arr * (log_z_all - a_bg_arr)
+
+    p_bind = np.zeros(len(df), dtype=np.float64)
+    occ_score = np.zeros(len(df), dtype=np.float64)
+    order_m = np.argsort(midx_all, kind="mergesort")
+    uniq_m, split_m = np.unique(midx_all[order_m], return_index=True)
+    for idx_m in np.split(order_m, split_m[1:]):
+        pb_m, occ_m = _compute_sbb_binding_posterior(
+            z_fp[idx_m],
+            z_vspan[idx_m],
+            z_acc[idx_m],
+            qvals[idx_m],
+            is_closed_all[idx_m],
+            M_acc_all[idx_m],
+            alpha=alpha,
+            min_cuts=5.0,
+            z_abs=z_abs_all[idx_m],
+            s_chrom=s_chrom_all[idx_m],
+            s_chrom_bg=log_T_bg_prior,
+            seq_term=seq_term_all[idx_m],
+        )
+        p_bind[idx_m] = pb_m
+        occ_score[idx_m] = occ_m
 
     df["z_fp"] = z_fp.astype(np.float32)
     df["z_vspan"] = z_vspan.astype(np.float32)

@@ -106,6 +106,15 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.intaglio_scan_pwm_one.restype = ctypes.c_int32
 
+    if hasattr(lib, "intaglio_nfr_partition_sites"):
+        lib.intaglio_nfr_partition_sites.argtypes = [
+            c_i8_p, ctypes.c_int64,
+            c_i32_p, ctypes.c_int32,
+            c_f32_p, c_f32_p, ctypes.c_int32, ctypes.c_int32,
+            c_f64_p,
+        ]
+        lib.intaglio_nfr_partition_sites.restype = None
+
     if hasattr(lib, "intaglio_link_chr_alltrans"):
         lib.intaglio_link_chr_alltrans.argtypes = [
             c_i64_p, c_i32_p,
