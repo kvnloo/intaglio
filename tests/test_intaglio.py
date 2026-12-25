@@ -5443,3 +5443,71 @@ def test_v0140_elements_short_fasta_and_missing_or_mismatched_fasta_warnings(tmp
     ds_m.fasta_path = str(tmp_path / "nonexistent.fa")
     with pytest.warns(RuntimeWarning, match="does not exist"):
         intaglio.call_accessible_elements(ds_m)
+def test_v0150_fast_fasta_reader_crlf_irregular_wrap_and_windows_seek_fallback(tmp_path, monkeypatch):
+    """Verify _FastFastaReader gives bit-exact parity across LF, CRLF, unwrapped single-line FASTA,
+    corrupted-.fai pyfaidx fallback, batched span reads, and Windows seek+read fallback (no os.pread)."""
+    from intaglio.differential import _FastFastaReader
+
+    rng = np.random.default_rng(1502)
+    seq = "".join(rng.choice(list("ACGTacgtN"), size=5000))
+    lf_p = tmp_path / "lf.fa"
+    lf_p.write_bytes((">chr1\n" + "\n".join(seq[i : i + 60] for i in range(0, len(seq), 60)) + "\n").encode("ascii"))
+    crlf_p = tmp_path / "crlf.fa"
+    crlf_p.write_bytes((">chr1\r\n" + "\r\n".join(seq[i : i + 60] for i in range(0, len(seq), 60)) + "\r\n").encode("ascii"))
+    unw_p = tmp_path / "unwrapped.fa"
+    unw_p.write_bytes((">chr1\n" + seq + "\n").encode("ascii"))
+    bad_p = tmp_path / "bad_fai.fa"
+    bad_p.write_bytes(lf_p.read_bytes())
+
+    spans = [(0, 120), (55, 185), (1200, 3450), (4950, 5000)]
+    for fp_u in (lf_p, crlf_p, unw_p):
+        r = _FastFastaReader(str(fp_u))
+        try:
+            for s0, e0 in spans:
+                assert r.read_slice_bytes("chr1", s0, e0, upper=True) == seq[s0:e0].upper().encode("ascii")
+            batched = r.read_spans_batched("chr1", [(0, 120), (200, 350), (4900, 5000)])
+            assert [b.upper() for b in batched] == [seq[s0:e0].upper().encode("ascii") for s0, e0 in ((0, 120), (200, 350), (4900, 5000))]
+        finally:
+            r.close()
+            assert r._fd is None and r._fh is None
+
+    r_bad = _FastFastaReader(str(bad_p))
+    try:
+        r_bad._fai["chr1"] = (5000, 6, 60, 62)
+        for s0, e0 in spans:
+            assert r_bad.read_slice_bytes("chr1", s0, e0, upper=True) == seq[s0:e0].upper().encode("ascii")
+        assert not r_bad._fai
+    finally:
+        r_bad.close()
+
+    monkeypatch.delattr(os, "pread", raising=False)
+    for fp_u in (lf_p, crlf_p):
+        r_win = _FastFastaReader(str(fp_u))
+        try:
+            assert r_win._fd is None and r_win._fh is not None
+            for s0, e0 in spans:
+                assert r_win.read_slice_bytes("chr1", s0, e0, upper=True) == seq[s0:e0].upper().encode("ascii")
+        finally:
+            r_win.close()
+            assert r_win._fh is None
+def test_v0141_partial_missing_fasta_contigs_warns(tmp_path):
+    """When dataset.fasta_path matches some dataset.chroms but is missing others, emit RuntimeWarning."""
+    import gzip, warnings
+    rng = np.random.default_rng(1419)
+    seq1 = "".join(rng.choice(list("ACGT"), size=20_000))
+    fa_p = tmp_path / "only_chr1.fa"
+    fa_p.write_text(">chr1\n" + "\n".join(seq1[i : i + 80] for i in range(0, len(seq1), 80)) + "\n")
+    fp_p = tmp_path / "two_chr.tsv.gz"
+    with gzip.open(fp_p, "wt") as gz:
+        for ch in ("chr1", "chr2"):
+            for s0 in sorted(rng.integers(200, 19_000, size=600)):
+                gz.write(f"{ch}\t{int(s0)}\t{int(s0) + 120}\tC1\t1\n")
+    ds = intaglio.ingest_fragments(
+        str(fp_p), ["C1"], {"chr1": 20_000, "chr2": 20_000}, fasta_path=str(fa_p), shard_dir=str(tmp_path / "sh")
+    )
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        el = intaglio.call_accessible_elements(ds)
+    assert len(el) >= 0
+    msgs = [str(w.message) for w in rec if issubclass(w.category, RuntimeWarning)]
+    assert any("missing 1 chromosome(s)" in m and "chr2" in m for m in msgs), f"Expected partial-missing warning, got: {msgs}"

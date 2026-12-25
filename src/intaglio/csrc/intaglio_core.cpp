@@ -1068,10 +1068,11 @@ int64_t intaglio_count_tn5_bias_chrom(
 #ifdef _OPENMP
     n_threads = std::max(1, omp_get_max_threads());
 #endif
+    const bool do_dinuc = (obs_dinuc != nullptr && bg_dinuc != nullptr);
     std::vector<std::vector<double>> tl_ok(n_threads, std::vector<double>(n_kmer, 0.0));
     std::vector<std::vector<double>> tl_bk(n_threads, std::vector<double>(n_kmer, 0.0));
-    std::vector<std::vector<double>> tl_od(n_threads, std::vector<double>(320, 0.0));
-    std::vector<std::vector<double>> tl_bd(n_threads, std::vector<double>(320, 0.0));
+    std::vector<std::vector<double>> tl_od(do_dinuc ? n_threads : 1, std::vector<double>(do_dinuc ? 320 : 1, 0.0));
+    std::vector<std::vector<double>> tl_bd(do_dinuc ? n_threads : 1, std::vector<double>(do_dinuc ? 320 : 1, 0.0));
 
     // Observed weighted palindromic counts at cuts
 #ifdef _OPENMP
@@ -1083,7 +1084,7 @@ int64_t intaglio_count_tn5_bias_chrom(
         tid = omp_get_thread_num();
 #endif
         auto& ok = tl_ok[tid];
-        auto& od = tl_od[tid];
+        auto& od = tl_od[do_dinuc ? tid : 0];
 #ifdef _OPENMP
         #pragma omp for schedule(static)
 #endif
@@ -1104,17 +1105,19 @@ int64_t intaglio_count_tn5_bias_chrom(
                 ok[code] += 0.5 * w;
                 ok[rc] += 0.5 * w;
             }
-            // 21-bp window [-10..+10] -> 20 adjacent dinucleotides
-            int prev = base_to_2bit(chrom_seq[x - 10]);
-            for (int p = 0; p < 20; ++p) {
-                int cur = base_to_2bit(chrom_seq[x - 9 + p]);
-                if (prev >= 0 && cur >= 0) {
-                    int dn = (prev << 2) | cur;
-                    int dn_rc = ((3 - cur) << 2) | (3 - prev);
-                    od[p * 16 + dn] += 0.5 * w;
-                    od[(19 - p) * 16 + dn_rc] += 0.5 * w;
+            if (do_dinuc) {
+                // 21-bp window [-10..+10] -> 20 adjacent dinucleotides
+                int prev = base_to_2bit(chrom_seq[x - 10]);
+                for (int p = 0; p < 20; ++p) {
+                    int cur = base_to_2bit(chrom_seq[x - 9 + p]);
+                    if (prev >= 0 && cur >= 0) {
+                        int dn = (prev << 2) | cur;
+                        int dn_rc = ((3 - cur) << 2) | (3 - prev);
+                        od[p * 16 + dn] += 0.5 * w;
+                        od[(19 - p) * 16 + dn_rc] += 0.5 * w;
+                    }
+                    prev = cur;
                 }
-                prev = cur;
             }
         }
     }
@@ -1130,7 +1133,7 @@ int64_t intaglio_count_tn5_bias_chrom(
         tid = omp_get_thread_num();
 #endif
         auto& bk = tl_bk[tid];
-        auto& bd = tl_bd[tid];
+        auto& bd = tl_bd[do_dinuc ? tid : 0];
 #ifdef _OPENMP
         #pragma omp for schedule(static)
 #endif
@@ -1161,16 +1164,18 @@ int64_t intaglio_count_tn5_bias_chrom(
                     bk[code] += 0.5 * wp;
                     bk[rc] += 0.5 * wp;
                 }
-                int prev = base_to_2bit(chrom_seq[x - 10]);
-                for (int p = 0; p < 20; ++p) {
-                    int cur = base_to_2bit(chrom_seq[x - 9 + p]);
-                    if (prev >= 0 && cur >= 0) {
-                        int dn = (prev << 2) | cur;
-                        int dn_rc = ((3 - cur) << 2) | (3 - prev);
-                        bd[p * 16 + dn] += 0.5 * wp;
-                        bd[(19 - p) * 16 + dn_rc] += 0.5 * wp;
+                if (do_dinuc) {
+                    int prev = base_to_2bit(chrom_seq[x - 10]);
+                    for (int p = 0; p < 20; ++p) {
+                        int cur = base_to_2bit(chrom_seq[x - 9 + p]);
+                        if (prev >= 0 && cur >= 0) {
+                            int dn = (prev << 2) | cur;
+                            int dn_rc = ((3 - cur) << 2) | (3 - prev);
+                            bd[p * 16 + dn] += 0.5 * wp;
+                            bd[(19 - p) * 16 + dn_rc] += 0.5 * wp;
+                        }
+                        prev = cur;
                     }
-                    prev = cur;
                 }
             }
         }
@@ -1181,9 +1186,11 @@ int64_t intaglio_count_tn5_bias_chrom(
             obs_kmer[k] += tl_ok[t][k];
             bg_kmer[k] += tl_bk[t][k];
         }
-        for (int32_t k = 0; k < 320; ++k) {
-            obs_dinuc[k] += tl_od[t][k];
-            bg_dinuc[k] += tl_bd[t][k];
+        if (do_dinuc) {
+            for (int32_t k = 0; k < 320; ++k) {
+                obs_dinuc[k] += tl_od[t][k];
+                bg_dinuc[k] += tl_bd[t][k];
+            }
         }
     }
     return static_cast<int64_t>(cuts.size());
@@ -2286,114 +2293,133 @@ void intaglio_score_element_cands_chrom(
     const int32_t km = (k_meff >= 1 && k_meff <= 31) ? k_meff : 0;
     const uint64_t km_mask = (km > 0) ? ((uint64_t{1} << (2 * km)) - uint64_t{1}) : uint64_t{0};
 
-    auto eval_base_bias = [&](const uint8_t* sp, int64_t sp_len, int64_t rel, double& val) -> bool {
-        if (rel < half_k || rel + right_k > sp_len) return false;
-        uint32_t cf = 0u;
-        uint32_t cr = 0u;
-        for (int32_t j = 0; j < k_core; ++j) {
-            int bf = base_to_2bit(sp[rel - half_k + j]);
-            if (bf < 0) return false;
-            cf = (cf << 2) | static_cast<uint32_t>(bf);
+    // Precompute RC-symmetrized exp_sym[4^k_core] LUT once (128 KB for k=7; eliminates billions of std::exp calls)
+    std::vector<double> exp_sym;
+    uint32_t kc_mask = 0u;
+    if (use_bias) {
+        const size_t n_kc = size_t{1} << (2 * k_core);
+        kc_mask = static_cast<uint32_t>(n_kc - 1u);
+        exp_sym.resize(n_kc);
+        for (size_t c = 0; c < n_kc; ++c) {
+            size_t rc = 0;
+            size_t tmp = c;
+            for (int32_t j = 0; j < k_core; ++j) {
+                rc = (rc << 2) | (3u - (tmp & 3u));
+                tmp >>= 2;
+            }
+            double lf = log_kmer[c];
+            double lr = log_kmer[rc];
+            if (lf < -6.0) lf = -6.0;
+            if (lf > 6.0) lf = 6.0;
+            if (lr < -6.0) lr = -6.0;
+            if (lr > 6.0) lr = 6.0;
+            exp_sym[c] = 0.5 * (std::exp(lf) + std::exp(lr));
         }
-        for (int32_t j = k_core - 1; j >= 0; --j) {
-            int br = base_to_2bit(sp[rel - half_k + j]);
-            cr = (cr << 2) | static_cast<uint32_t>(3 - br);
-        }
-        double lf = log_kmer[cf];
-        double lr = log_kmer[cr];
-        if (lf < -6.0) lf = -6.0;
-        if (lf > 6.0) lf = 6.0;
-        if (lr < -6.0) lr = -6.0;
-        if (lr > 6.0) lr = 6.0;
-        val = 0.5 * (std::exp(lf) + std::exp(lr));
-        return true;
-    };
+    }
 
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 32)
-#endif
-    for (int32_t i = 0; i < n_cands; ++i) {
+    // Group candidates by merged span so rolling k-mer prefix sums run once per span in O(span_len)
+    std::vector<int32_t> sp_head(static_cast<size_t>(std::max<int32_t>(n_spans, 0)), -1);
+    std::vector<int32_t> cand_next(static_cast<size_t>(n_cands), -1);
+    for (int32_t i = n_cands - 1; i >= 0; --i) {
         out_b_rat[i] = 1.0;
         out_meff[i] = 1.0;
         const int32_t si = cand_span_idx[i];
-        if (si < 0 || si >= n_spans || !span_buf) continue;
+        if (si >= 0 && si < n_spans) {
+            cand_next[static_cast<size_t>(i)] = sp_head[static_cast<size_t>(si)];
+            sp_head[static_cast<size_t>(si)] = i;
+        }
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16)
+#endif
+    for (int32_t si = 0; si < n_spans; ++si) {
+        const int32_t ci0 = sp_head[static_cast<size_t>(si)];
+        if (ci0 < 0 || !span_buf) continue;
         const int64_t sp_off = span_buf_offs[si];
         const int64_t sp_len = span_lens[si];
         if (sp_off < 0 || sp_len <= 0 || sp_off + sp_len > total_buf_len) continue;
         const uint8_t* sp = span_buf + sp_off;
         const int64_t sp_gs = span_gen_starts[si];
 
-        // 1. Exact RC-invariant local-flank Tn5 cleavage propensity ratio b_in / b_fl
-        if (use_bias) {
-            int64_t s0 = std::max<int64_t>(0, cand_sum_s[i] - sp_gs);
-            int64_t s1 = std::min<int64_t>(sp_len, cand_sum_e[i] - sp_gs);
-            int64_t f0 = std::max<int64_t>(0, cand_fl_s[i] - sp_gs);
-            int64_t f1 = std::min<int64_t>(sp_len, cand_fl_e[i] - sp_gs);
-            double acc_in = 0.0;
-            int64_t n_in = 0;
-            for (int64_t x = s0; x < s1; ++x) {
-                double v = 0.0;
-                if (eval_base_bias(sp, sp_len, x, v)) {
-                    acc_in += v;
-                    ++n_in;
+        std::vector<double> pref_b;
+        std::vector<int32_t> pref_n;
+        if (use_bias && sp_len >= k_core) {
+            pref_b.assign(static_cast<size_t>(sp_len + 1), 0.0);
+            pref_n.assign(static_cast<size_t>(sp_len + 1), 0);
+            uint32_t code = 0u;
+            int32_t run = 0;
+            for (int64_t p = 0; p < sp_len; ++p) {
+                int b = base_to_2bit(sp[p]);
+                if (b < 0) {
+                    code = 0u;
+                    run = 0;
+                } else {
+                    code = ((code << 2) | static_cast<uint32_t>(b)) & kc_mask;
+                    ++run;
+                    if (run >= k_core) {
+                        const int64_t x = p - (right_k - 1);
+                        pref_b[static_cast<size_t>(x + 1)] = exp_sym[code];
+                        pref_n[static_cast<size_t>(x + 1)] = 1;
+                    }
                 }
             }
-            double acc_fl = 0.0;
-            int64_t n_fl = 0;
-            for (int64_t x = f0; x < s0; ++x) {
-                double v = 0.0;
-                if (eval_base_bias(sp, sp_len, x, v)) {
-                    acc_fl += v;
-                    ++n_fl;
-                }
-            }
-            for (int64_t x = s1; x < f1; ++x) {
-                double v = 0.0;
-                if (eval_base_bias(sp, sp_len, x, v)) {
-                    acc_fl += v;
-                    ++n_fl;
-                }
-            }
-            if (n_in > 0 && n_fl > 0) {
-                const double b_in = acc_in / static_cast<double>(n_in);
-                const double b_fl = acc_fl / static_cast<double>(n_fl);
-                out_b_rat[i] = std::max(1e-3, b_in / std::max(b_fl, 1e-6));
+            for (int64_t x = 1; x <= sp_len; ++x) {
+                pref_b[static_cast<size_t>(x)] += pref_b[static_cast<size_t>(x - 1)];
+                pref_n[static_cast<size_t>(x)] += pref_n[static_cast<size_t>(x - 1)];
             }
         }
 
-        // 2. Exact RC-invariant linear (p = 1) local k-mer effective self-multiplicity M_eff
-        if (km > 0) {
-            int64_t e0 = std::max<int64_t>(0, cand_el_s[i] - sp_gs);
-            int64_t e1 = std::min<int64_t>(sp_len, cand_el_e[i] - sp_gs);
-            const int64_t el_n = e1 - e0;
-            if (el_n >= km) {
-                std::vector<uint64_t> codes;
-                codes.reserve(static_cast<size_t>(el_n - km + 1));
-                uint64_t cur = 0u;
-                int32_t run = 0;
-                for (int64_t x = e0; x < e1; ++x) {
-                    int b = base_to_2bit(sp[x]);
-                    if (b < 0) {
-                        cur = 0u;
-                        run = 0;
-                    } else {
-                        cur = ((cur << 2) | static_cast<uint64_t>(b)) & km_mask;
-                        ++run;
-                        if (run >= km) codes.push_back(cur);
-                    }
+        std::vector<uint64_t> codes;
+        for (int32_t i = ci0; i >= 0; i = cand_next[static_cast<size_t>(i)]) {
+            if (!pref_b.empty()) {
+                const int64_t s0 = std::max<int64_t>(0, std::min<int64_t>(sp_len, cand_sum_s[i] - sp_gs));
+                const int64_t s1 = std::max<int64_t>(s0, std::min<int64_t>(sp_len, cand_sum_e[i] - sp_gs));
+                const int64_t f0 = std::max<int64_t>(0, std::min<int64_t>(s0, cand_fl_s[i] - sp_gs));
+                const int64_t f1 = std::max<int64_t>(s1, std::min<int64_t>(sp_len, cand_fl_e[i] - sp_gs));
+                const int32_t n_in = pref_n[static_cast<size_t>(s1)] - pref_n[static_cast<size_t>(s0)];
+                const int32_t n_fl = (pref_n[static_cast<size_t>(s0)] - pref_n[static_cast<size_t>(f0)])
+                                   + (pref_n[static_cast<size_t>(f1)] - pref_n[static_cast<size_t>(s1)]);
+                if (n_in > 0 && n_fl > 0) {
+                    const double acc_in = pref_b[static_cast<size_t>(s1)] - pref_b[static_cast<size_t>(s0)];
+                    const double acc_fl = (pref_b[static_cast<size_t>(s0)] - pref_b[static_cast<size_t>(f0)])
+                                        + (pref_b[static_cast<size_t>(f1)] - pref_b[static_cast<size_t>(s1)]);
+                    out_b_rat[i] = std::max(1e-3, (acc_in / static_cast<double>(n_in)) / std::max(acc_fl / static_cast<double>(n_fl), 1e-6));
                 }
-                const size_t n_v = codes.size();
-                if (n_v > 0) {
-                    std::sort(codes.begin(), codes.end());
-                    double sum_sq = 0.0;
-                    for (size_t a = 0; a < n_v;) {
-                        size_t b_i = a + 1;
-                        while (b_i < n_v && codes[b_i] == codes[a]) ++b_i;
-                        const double cnt = static_cast<double>(b_i - a);
-                        sum_sq += cnt * cnt;
-                        a = b_i;
+            }
+            if (km > 0) {
+                const int64_t e0 = std::max<int64_t>(0, cand_el_s[i] - sp_gs);
+                const int64_t e1 = std::min<int64_t>(sp_len, cand_el_e[i] - sp_gs);
+                const int64_t el_n = e1 - e0;
+                if (el_n >= km) {
+                    codes.clear();
+                    codes.reserve(static_cast<size_t>(el_n - km + 1));
+                    uint64_t cur = 0u;
+                    int32_t run = 0;
+                    for (int64_t x = e0; x < e1; ++x) {
+                        int b = base_to_2bit(sp[x]);
+                        if (b < 0) {
+                            cur = 0u;
+                            run = 0;
+                        } else {
+                            cur = ((cur << 2) | static_cast<uint64_t>(b)) & km_mask;
+                            ++run;
+                            if (run >= km) codes.push_back(cur);
+                        }
                     }
-                    out_meff[i] = std::max(1.0, sum_sq / static_cast<double>(n_v));
+                    const size_t n_v = codes.size();
+                    if (n_v > 0) {
+                        std::sort(codes.begin(), codes.end());
+                        double sum_sq = 0.0;
+                        for (size_t a = 0; a < n_v;) {
+                            size_t b_i = a + 1;
+                            while (b_i < n_v && codes[b_i] == codes[a]) ++b_i;
+                            const double cnt = static_cast<double>(b_i - a);
+                            sum_sq += cnt * cnt;
+                            a = b_i;
+                        }
+                        out_meff[i] = std::max(1.0, sum_sq / static_cast<double>(n_v));
+                    }
                 }
             }
         }
