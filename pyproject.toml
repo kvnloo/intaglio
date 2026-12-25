@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "intaglio-atac"
-version = "0.13.1"
+version = "0.14.0"
 description = "INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq and Multiome chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking"
 readme = "README.md"
 license = "MIT"

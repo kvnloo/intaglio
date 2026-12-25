@@ -336,22 +336,42 @@ def _detect_tn5_cut_shifts(
         f_sub_i32, n_uniq_chr = _dedup_shard_subsample_streaming(frags, get_native_lib(), max_keep=50_000)
         if n_uniq_chr < 200:
             continue
-        clen = int(dataset.chrom_lengths[cname])
-        seq_b = _BASE_LUT[np.frombuffer(str(fa[cname][:clen]).encode("ascii"), dtype=np.uint8)]
+        fa_chr = fa[cname]
+        clen = min(int(dataset.chrom_lengths[cname]), len(fa_chr))
+        if clen <= 2 * (half_ext + 2):
+            continue
         f_sub = np.asarray(f_sub_i32, dtype=np.int64)
         offs = np.arange(-half_ext, half_ext + 1, dtype=np.int64)
-
-        for col_i, acc in ((0, cnt_L), (1, cnt_R)):
-            c = f_sub[:, col_i]
-            c = c[(c >= half_ext + 2) & (c < clen - half_ext - 2)]
-            if c.size < 200:
+        cL_all = f_sub[:, 0]
+        cL_all = cL_all[(cL_all >= half_ext + 2) & (cL_all < clen - half_ext - 2)]
+        cR_all = f_sub[:, 1]
+        cR_all = cR_all[(cR_all >= half_ext + 2) & (cR_all < clen - half_ext - 2)]
+        use_L = cL_all.size >= 200
+        use_R = cR_all.size >= 200
+        if not (use_L or use_R):
+            continue
+        # Stream FASTA in 16-Mb windows so shift detection stays < 40 MB even on 250-Mb chromosomes!
+        _chunk_bp = 16_000_000
+        pad_bp = half_ext + 2
+        for c0 in range(0, clen, _chunk_bp):
+            c1 = min(clen, c0 + _chunk_bp)
+            cL_c = cL_all[(cL_all >= c0) & (cL_all < c1)] if use_L else np.empty(0, dtype=np.int64)
+            cR_c = cR_all[(cR_all >= c0) & (cR_all < c1)] if use_R else np.empty(0, dtype=np.int64)
+            if cL_c.size == 0 and cR_c.size == 0:
                 continue
-            B = seq_b[c[:, None] + offs[None, :]]
-            for j in range(W_ext):
-                col = B[:, j]
-                col = col[col >= 0]
-                if col.size > 0:
-                    acc[j] += np.bincount(col, minlength=4)
+            w0 = max(0, c0 - pad_bp)
+            w1 = min(clen, c1 + pad_bp)
+            seq_b = _BASE_LUT[np.frombuffer(str(fa_chr[w0:w1]).encode("ascii"), dtype=np.uint8)]
+            for c_c, acc in ((cL_c, cnt_L), (cR_c, cnt_R)):
+                if c_c.size == 0:
+                    continue
+                B = seq_b[(c_c - w0)[:, None] + offs[None, :]]
+                for j in range(W_ext):
+                    col = B[:, j]
+                    col = col[col >= 0]
+                    if col.size > 0:
+                        acc[j] += np.bincount(col, minlength=4)
+            del seq_b
         n_used_chr += 1
         if n_used_chr >= 4:
             break

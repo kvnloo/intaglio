@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import ctypes
-from typing import Optional, Tuple
+import warnings
+from typing import Dict, List, Optional, Tuple
 
+import os
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -1403,6 +1405,236 @@ def differential_accessibility(
     return df
 
 
+
+def _score_element_cands_py(
+    span_buf: bytes,
+    span_gen_starts: np.ndarray,
+    span_buf_offs: np.ndarray,
+    span_lens: np.ndarray,
+    cand_span_idx: np.ndarray,
+    cand_el_s: np.ndarray,
+    cand_el_e: np.ndarray,
+    cand_sum_s: np.ndarray,
+    cand_sum_e: np.ndarray,
+    cand_fl_s: np.ndarray,
+    cand_fl_e: np.ndarray,
+    log_kmer: Optional[np.ndarray],
+    k_core: int,
+    k_meff: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pure-Python bit-exact reference for sliced element Tn5 flank bias ratio and linear M_eff."""
+    n_cands = int(cand_span_idx.size)
+    out_b_rat = np.ones(n_cands, dtype=np.float64)
+    out_meff = np.ones(n_cands, dtype=np.float64)
+    if n_cands == 0:
+        return out_b_rat, out_meff
+    b2i = np.full(256, -1, dtype=np.int8)
+    b2i[ord("A")] = 0; b2i[ord("a")] = 0
+    b2i[ord("C")] = 1; b2i[ord("c")] = 1
+    b2i[ord("G")] = 2; b2i[ord("g")] = 2
+    b2i[ord("T")] = 3; b2i[ord("t")] = 3
+    buf_u8 = np.frombuffer(span_buf, dtype=np.uint8)
+    use_bias = (log_kmer is not None and 1 <= k_core <= 11)
+    lk = np.asarray(log_kmer, dtype=np.float64) if use_bias else None
+    half_k = k_core // 2
+    right_k = k_core - half_k
+    km = k_meff if (1 <= k_meff <= 31) else 0
+    km_mask = (1 << (2 * km)) - 1 if km > 0 else 0
+
+    def _eval_base(sp_b: np.ndarray, rel: int) -> Optional[float]:
+        if rel < half_k or rel + right_k > sp_b.size:
+            return None
+        w = sp_b[rel - half_k : rel + right_k]
+        if np.any(w < 0):
+            return None
+        cf = 0
+        for v in w:
+            cf = (cf << 2) | int(v)
+        cr = 0
+        for v in w[::-1]:
+            cr = (cr << 2) | (3 - int(v))
+        lf = float(np.clip(lk[cf], -6.0, 6.0))
+        lr = float(np.clip(lk[cr], -6.0, 6.0))
+        return 0.5 * (float(np.exp(lf)) + float(np.exp(lr)))
+
+    for i in range(n_cands):
+        si = int(cand_span_idx[i])
+        if si < 0 or si >= int(span_lens.size):
+            continue
+        off = int(span_buf_offs[si]); slen = int(span_lens[si]); gs = int(span_gen_starts[si])
+        if off < 0 or slen <= 0 or off + slen > buf_u8.size:
+            continue
+        sp_b = b2i[buf_u8[off : off + slen]]
+        if use_bias:
+            s0 = max(0, int(cand_sum_s[i]) - gs); s1 = min(slen, int(cand_sum_e[i]) - gs)
+            f0 = max(0, int(cand_fl_s[i]) - gs); f1 = min(slen, int(cand_fl_e[i]) - gs)
+            acc_in = 0.0; n_in = 0
+            for x in range(s0, s1):
+                v = _eval_base(sp_b, x)
+                if v is not None:
+                    acc_in += v; n_in += 1
+            acc_fl = 0.0; n_fl = 0
+            for x in range(f0, s0):
+                v = _eval_base(sp_b, x)
+                if v is not None:
+                    acc_fl += v; n_fl += 1
+            for x in range(s1, f1):
+                v = _eval_base(sp_b, x)
+                if v is not None:
+                    acc_fl += v; n_fl += 1
+            if n_in > 0 and n_fl > 0:
+                out_b_rat[i] = max(1e-3, (acc_in / n_in) / max(acc_fl / n_fl, 1e-6))
+        if km > 0:
+            e0 = max(0, int(cand_el_s[i]) - gs); e1 = min(slen, int(cand_el_e[i]) - gs)
+            if e1 - e0 >= km:
+                codes = []
+                cur = 0; run = 0
+                for b in sp_b[e0:e1]:
+                    bi = int(b)
+                    if bi < 0:
+                        cur = 0; run = 0
+                    else:
+                        cur = ((cur << 2) | bi) & km_mask
+                        run += 1
+                        if run >= km:
+                            codes.append(cur)
+                if codes:
+                    from collections import Counter as _Ctr
+                    ck = _Ctr(codes)
+                    out_meff[i] = max(1.0, sum(float(v) * float(v) for v in ck.values()) / float(len(codes)))
+    return out_b_rat, out_meff
+
+
+def _fit_bg_element_tn5_bias(
+    dataset: ChromatinDataset,
+    fa,
+    enr_pad_by_chr: Dict[str, np.ndarray],
+    cm_bool: Optional[np.ndarray],
+    sub_bp: int = 64,
+    k_core: int = 7,
+    max_bg_per_chrom: int = 400_000,
+):
+    """Fit leave-one-chromosome-out k-mer Tn5 bias strictly on non-enriched (~enr_pad) background fragments.
+
+    Excluding enriched candidate windows eliminates open-chromatin GC/CpG confounding while keeping
+    intrinsic Tn5 sequence-preference hotspots accurately modeled on naked DNA and ATAC libraries.
+    """
+    import ctypes
+    from .fragments import read_chrom_shard
+    from .tn5_bias import Tn5BiasModel, _detect_tn5_cut_shifts, _dedup_shard_subsample_streaming
+
+    lib = get_native_lib()
+    if lib is None or not hasattr(lib, "intaglio_count_tn5_bias_chrom"):
+        return None
+    n_chroms = len(dataset.chroms)
+    block_bp = int(getattr(dataset.physics, "nuc_repeat_bp", 200) or 200)
+    # Cut shift is a library-level Tn5/alignment convention; always auto-detect even when cell_mask is given.
+    shift_L, shift_R = _detect_tn5_cut_shifts(dataset, fa)
+    n_k = 1 << (2 * k_core)
+    obs_k_chr: Dict[str, np.ndarray] = {}
+    bg_k_chr: Dict[str, np.ndarray] = {}
+    obs_d_chr: Dict[str, np.ndarray] = {}
+    bg_d_chr: Dict[str, np.ndarray] = {}
+    tot_bg = 0
+    chunk_bp = ((16_000_000 + block_bp - 1) // block_bp) * block_bp
+    pad_bp = max(block_bp * 20, 4096)
+    pad_bp = ((pad_bp + block_bp - 1) // block_bp) * block_bp
+
+    for cid, cname in enumerate(dataset.chroms):
+        if cname not in fa:
+            continue
+        fa_chr = fa[cname]
+        clen = min(int(dataset.chrom_lengths[cname]), len(fa_chr))
+        if clen < 32:
+            continue
+        fm = read_chrom_shard(dataset.shard_dir, cid, n_chroms, memmap=True)
+        if fm.shape[0] == 0:
+            continue
+        if cm_bool is not None:
+            fm_use = np.ascontiguousarray(fm[cm_bool[fm[:, 2]]], dtype=np.int32)
+            if fm_use.shape[0] == 0:
+                continue
+        else:
+            fm_use = fm
+        frags, _ = _dedup_shard_subsample_streaming(fm_use, lib, max_keep=max_bg_per_chrom)
+        ep = enr_pad_by_chr.get(cname)
+        if ep is not None and frags.shape[0] > 0:
+            nb = ep.size
+            bL = np.clip((frags[:, 0].astype(np.int64) + shift_L) // sub_bp, 0, nb - 1)
+            bR = np.clip((frags[:, 1].astype(np.int64) + shift_R) // sub_bp, 0, nb - 1)
+            keep = (~ep[bL]) & (~ep[bR])
+            frags = np.ascontiguousarray(frags[keep], dtype=np.int32)
+        if frags.shape[0] < 200:
+            continue
+        tot_bg += int(frags.shape[0])
+        ok = np.zeros(n_k, dtype=np.float64)
+        bk = np.zeros(n_k, dtype=np.float64)
+        od = np.zeros(320, dtype=np.float64)
+        bd = np.zeros(320, dtype=np.float64)
+        # Stream FASTA in 16-Mb block_bp-aligned chunks so peak FASTA RAM stays < 40 MB even on 250-Mb chromosomes!
+        f_start = frags[:, 0].astype(np.int64) + shift_L
+        for c0 in range(0, clen, chunk_bp):
+            c1 = min(clen, c0 + chunk_bp)
+            m_ch = (f_start >= c0) & (f_start < c1)
+            if not np.any(m_ch):
+                continue
+            w0 = max(0, c0 - block_bp)
+            w1 = min(clen, c1 + pad_bp)
+            f_ch = np.ascontiguousarray(frags[m_ch], dtype=np.int32).copy()
+            f_ch[:, 0] -= w0
+            f_ch[:, 1] -= w0
+            seq_bytes = str(fa_chr[w0:w1]).encode("ascii")
+            seq_arr = np.frombuffer(seq_bytes, dtype=np.uint8)
+            ok_c = np.zeros(n_k, dtype=np.float64)
+            bk_c = np.zeros(n_k, dtype=np.float64)
+            od_c = np.zeros(320, dtype=np.float64)
+            bd_c = np.zeros(320, dtype=np.float64)
+            lib.intaglio_count_tn5_bias_chrom(
+                f_ch.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int64(f_ch.shape[0]),
+                seq_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.c_int64(seq_arr.size),
+                ctypes.c_int32(block_bp),
+                ctypes.c_int32(k_core),
+                ctypes.c_int32(shift_L),
+                ctypes.c_int32(shift_R),
+                ok_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                bk_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                od_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                bd_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+            ok += ok_c
+            bk += bk_c
+            od += od_c
+            bd += bd_c
+            del seq_bytes, seq_arr, f_ch
+        obs_k_chr[cname] = ok
+        bg_k_chr[cname] = bk
+        obs_d_chr[cname] = od.reshape(20, 16)
+        bg_d_chr[cname] = bd.reshape(20, 16)
+
+    if not obs_k_chr or tot_bg < 200:
+        return None
+    return Tn5BiasModel(
+        k_core=k_core,
+        block_bp=block_bp,
+        chroms=list(obs_k_chr.keys()),
+        obs_kmer_chr=obs_k_chr,
+        bg_kmer_chr=bg_k_chr,
+        obs_dinuc_chr=obs_d_chr,
+        bg_dinuc_chr=bg_d_chr,
+        obs_kmer_tot=sum(obs_k_chr.values()),
+        bg_kmer_tot=sum(bg_k_chr.values()),
+        obs_dinuc_tot=sum(obs_d_chr.values()),
+        bg_dinuc_tot=sum(bg_d_chr.values()),
+        eb_prior_pseudo=10.0,
+        dinuc_weight=0.0,
+        shift_L=shift_L,
+        shift_R=shift_R,
+        _loco_cache={},
+    )
+
+
 def call_accessible_elements(
     dataset: ChromatinDataset,
     cell_mask: Optional[np.ndarray] = None,
@@ -1410,14 +1642,15 @@ def call_accessible_elements(
     min_width_bp: Optional[int] = None,
     max_width_bp: Optional[int] = None,
 ) -> pd.DataFrame:
-    """One-sample peak-free accessible-element caller (MACS3 successor).
+    """Call accessible chromatin elements from a single sample with zero peak-calling heuristics.
 
-    When raw fragment shards are present (`dataset.shard_dir is not None`), deduplicates exact
-    `(start, end, cell_id)` PCR stacks, projects Tn5 cuts onto 64-bp sub-bins with an NFR-derived
-    symmetric window (`~2 * nfr_upper_bp`), evaluates paired-end upper-bound dispersion-scaled
-    Poisson upper tails (`f_pair = 1 + P(flen <= w_bp)`) against an unmasked `max(10 kb, 100 kb, global)`
-    local background, and controls genome-wide FDR via Benjamini-Yekutieli. On tile-only matrices
-    without fragment shards, falls back to the Rivera-Walther multiscale Binomial-GLR scan.
+    Uses the dataset's own NFR-width physics and local background (10 kb / 100 kb / global),
+    paired-end dispersion factor, Benjamini-Yekutieli FDR control, and non-overlapping
+    positive-excess kernel-support shoulders. When ``dataset.fasta_path`` is present on disk
+    with matching chromosome names, scales each candidate's Poisson background (and reported
+    ``expected``, ``fold_enrichment``, ``z_score``, and ``qvalue``) by background-only LOCO
+    7-mer Tn5 bias flank ratio (``b_in / b_fl`` over the 10 kb flank) times linear local
+    k-mer effective self-multiplicity ``M_eff`` at ``k = clip(ceil(log4(L_chrom)), 8, 31)``.
     """
     cols_out = ["chrom", "start", "end", "width_bp", "counts", "expected", "fold_enrichment", "score", "z_glr", "qvalue", "significant"]
 
@@ -1460,11 +1693,9 @@ def call_accessible_elements(
             fr_e = np.asarray(fr_mm[cm_bool[fr_mm[:, 2]]], dtype=np.int32) if cm_bool is not None else np.asarray(fr_mm, dtype=np.int32)
             if fr_e.shape[0] == 0:
                 continue
-            # Deduplicate exact 96-bit (start, end, cell_id) PCR stacks with zero bit-width aliasing
-            triples_e = np.ascontiguousarray(fr_e[:, :3], dtype=np.int32)
-            key_view_e = triples_e.view(np.dtype([("s", np.int32), ("e", np.int32), ("c", np.int32)])).ravel()
-            _, uidx_e = np.unique(key_view_e, return_index=True)
-            fr_e = fr_e[uidx_e]
+            # Deduplicate exact 96-bit (start, end, cell_id) PCR stacks (native C++20 when available)
+            from .footprinting import _dedup_frags_96bit
+            fr_e = _dedup_frags_96bit(np.array(fr_e[:, :3], dtype=np.int32, order="C", copy=True), get_native_lib())
             tot_cuts_el += 2 * int(fr_e.shape[0])
             tL_e = np.clip(fr_e[:, 0].astype(np.int64) // sub_bp, 0, nb_e - 1)
             tR_e = np.clip(fr_e[:, 1].astype(np.int64) // sub_bp, 0, nb_e - 1)
@@ -1478,8 +1709,23 @@ def call_accessible_elements(
         H_by_el = float(np.log(max(n_ind_el, 2.0)) + 0.5772156649)
 
         hw_el = w_bins // 2
+        flank_half_bp = (156 // 2) * sub_bp  # Exact 10 kb local background half-width matching _wm_el(156)
         cands_el = []
         summit_p_el = []
+        enr_pad_by_chr: Dict[str, np.ndarray] = {}
+        cands_idx_by_chr: Dict[str, List[int]] = {}
+        fa_path_el = getattr(dataset, "fasta_path", None)
+        has_fa_el = False
+        if fa_path_el is not None:
+            if os.path.exists(str(fa_path_el)):
+                has_fa_el = True
+            else:
+                warnings.warn(
+                    f"dataset.fasta_path ({fa_path_el}) does not exist on disk; skipping sequence-aware element background adjustment.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
         for cname_e, clen_e, nb_e, cs_e in per_chr_el:
             idx_ar = np.arange(nb_e)
             def _wm_el(w: int) -> np.ndarray:
@@ -1491,14 +1737,23 @@ def call_accessible_elements(
             sw_e = _wm_el(w_bins) * float(w_bins)
             mu_rate_e = np.maximum(np.maximum(_wm_el(156), _wm_el(1562)), lam_glob_el)
             mu_bg_e = mu_rate_e * float(w_bins)
-            sel_e = np.flatnonzero((sw_e >= 3.0) & (sw_e > mu_bg_e + 2.5 * np.sqrt(np.maximum(f_pair * mu_bg_e, 0.5))))
+            is_enr_e = (sw_e >= 3.0) & (sw_e > mu_bg_e + 2.5 * np.sqrt(np.maximum(f_pair * mu_bg_e, 0.5)))
+            sel_e = np.flatnonzero(is_enr_e)
+            if has_fa_el:
+                ep_e = is_enr_e.copy()
+                if sel_e.size > 0:
+                    for off_p in (-2, -1, 1, 2):
+                        ep_e[np.clip(sel_e + off_p, 0, nb_e - 1)] = True
+                enr_pad_by_chr[cname_e] = ep_e
             if sel_e.size == 0:
+                del c64_e, sw_e, mu_rate_e, mu_bg_e, is_enr_e
                 continue
             pos_exc_e = c64_e > mu_rate_e
             pv_e = np.clip(_gammainc_el(sw_e[sel_e] / f_pair, mu_bg_e[sel_e] / f_pair), 1e-300, 1.0)
             br_e = np.flatnonzero(np.diff(sel_e) > 2) + 1
             st_g = np.concatenate([[0], br_e])
             en_g = np.concatenate([br_e, [sel_e.size]])
+            chr_idxs = []
             for a_i, b_i in zip(st_g, en_g):
                 b_grp = sel_e[a_i:b_i]
                 p_sub = pv_e[a_i:b_i]
@@ -1507,11 +1762,161 @@ def call_accessible_elements(
                 # Copy only the tiny local shoulder boolean slice so full-chrom c64_e/mu_rate_e free immediately!
                 w_lo_s = max(0, int(b_grp[0]) - hw_el)
                 w_hi_s = min(nb_e, int(b_grp[-1]) + hw_el + 1)
-                cands_el.append((cname_e, clen_e, nb_e, w_lo_s, pos_exc_e[w_lo_s:w_hi_s].copy(), b_grp, p_sub, sw_e[b_grp], mu_bg_e[b_grp], cs_e))
-            del c64_e, sw_e, mu_rate_e, mu_bg_e, pos_exc_e
+                chr_idxs.append(len(cands_el))
+                cands_el.append([cname_e, clen_e, nb_e, w_lo_s, pos_exc_e[w_lo_s:w_hi_s].copy(), b_grp, p_sub, sw_e[b_grp], mu_bg_e[b_grp], cs_e])
+            cands_idx_by_chr[cname_e] = chr_idxs
+            del c64_e, sw_e, mu_rate_e, mu_bg_e, pos_exc_e, is_enr_e
 
         if not summit_p_el:
             return pd.DataFrame(columns=cols_out)
+
+        # Sequence-aware inhomogeneous Poisson background correction when FASTA is available:
+        # mu_bg_adj = mu_bg * (b_Tn5_bg(summit) / b_Tn5_bg(10 kb flank)) * M_eff(k = ceil(log4(L_chrom)), p = 1)
+        # Scored strictly on merged sliced pyfaidx candidate spans (zero full-chrom track allocation!).
+        if has_fa_el:
+            import ctypes, math as _math
+            import pyfaidx as _pyfaidx
+            fa_el = _pyfaidx.Fasta(str(fa_path_el), sequence_always_upper=True)
+            try:
+                shared_fa = [c for c in dataset.chroms if c in fa_el]
+                if not shared_fa:
+                    warnings.warn(
+                        "dataset.fasta_path shares no chromosome names with dataset.chroms; skipping sequence-aware element background adjustment.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    enr_pad_by_chr.clear()
+                    tn5_bg_el = None
+                    cands_to_score = {}
+                else:
+                    lib_el = get_native_lib()
+                    if lib_el is None or not hasattr(lib_el, "intaglio_count_tn5_bias_chrom"):
+                        warnings.warn(
+                            "Native C++20 core unavailable; skipping background Tn5 bias fit in call_accessible_elements (applying local k-mer M_eff only).",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                    tn5_bg_el = _fit_bg_element_tn5_bias(dataset, fa_el, enr_pad_by_chr, cm_bool, sub_bp=sub_bp, k_core=7)
+                    enr_pad_by_chr.clear()
+                    cands_to_score = cands_idx_by_chr
+                lib_el = get_native_lib()
+                use_cpp_sc = (lib_el is not None and hasattr(lib_el, "intaglio_score_element_cands_chrom"))
+                for cname_e, chr_idxs in cands_to_score.items():
+                    if not chr_idxs or cname_e not in fa_el:
+                        continue
+                    fa_chr = fa_el[cname_e]
+                    clen_e = min(int(dataset.chrom_lengths[cname_e]), len(fa_chr))
+                    if clen_e <= 0:
+                        continue
+                    k_meff = max(8, min(31, int(_math.ceil(_math.log(max(clen_e, 16), 4)))))
+                    k_core_c = int(tn5_bg_el.k_core) if tn5_bg_el is not None else 0
+                    half_k_c = k_core_c // 2
+                    right_k_c = k_core_c - half_k_c
+                    lk_f64 = None
+                    if tn5_bg_el is not None:
+                        lk32, _ = tn5_bg_el.get_loco_log_tables(holdout_chrom=cname_e)
+                        lk_f64 = np.ascontiguousarray(lk32, dtype=np.float64)
+
+                    nc_c = len(chr_idxs)
+                    el_s_a = np.empty(nc_c, dtype=np.int64)
+                    el_e_a = np.empty(nc_c, dtype=np.int64)
+                    sum_s_a = np.empty(nc_c, dtype=np.int64)
+                    sum_e_a = np.empty(nc_c, dtype=np.int64)
+                    fl_s_a = np.empty(nc_c, dtype=np.int64)
+                    fl_e_a = np.empty(nc_c, dtype=np.int64)
+                    win_s_a = np.empty(nc_c, dtype=np.int64)
+                    win_e_a = np.empty(nc_c, dtype=np.int64)
+                    for j_loc, g_idx in enumerate(chr_idxs):
+                        it = cands_el[g_idx]
+                        b_grp = it[5]; p_sub = it[6]
+                        b_pk = int(b_grp[int(np.argmin(p_sub))])
+                        es = max(0, int(b_grp[0]) * sub_bp)
+                        ee = min(clen_e, (int(b_grp[-1]) + 1) * sub_bp)
+                        ss = max(0, (b_pk - hw_el) * sub_bp)
+                        se = min(clen_e, (b_pk + (w_bins - hw_el)) * sub_bp)
+                        fs = max(0, ss - flank_half_bp)
+                        fe = min(clen_e, se + flank_half_bp)
+                        el_s_a[j_loc] = es; el_e_a[j_loc] = ee
+                        sum_s_a[j_loc] = ss; sum_e_a[j_loc] = se
+                        fl_s_a[j_loc] = fs; fl_e_a[j_loc] = fe
+                        win_s_a[j_loc] = max(0, min(es, fs) - half_k_c)
+                        win_e_a[j_loc] = min(clen_e, max(ee, fe) + right_k_c)
+
+                    # Merge overlapping candidate windows into compact disjoint pyfaidx slices
+                    ord_w = np.argsort(win_s_a, kind="stable")
+                    m_gs: List[int] = [int(win_s_a[ord_w[0]])]
+                    m_ge: List[int] = [int(win_e_a[ord_w[0]])]
+                    c_sp_idx = np.empty(nc_c, dtype=np.int32)
+                    c_sp_idx[ord_w[0]] = 0
+                    for o_i in ord_w[1:]:
+                        ws = int(win_s_a[o_i]); we = int(win_e_a[o_i])
+                        if ws <= m_ge[-1]:
+                            if we > m_ge[-1]:
+                                m_ge[-1] = we
+                        else:
+                            m_gs.append(ws); m_ge.append(we)
+                        c_sp_idx[o_i] = len(m_gs) - 1
+
+                    chunks = []
+                    sp_offs = np.empty(len(m_gs), dtype=np.int64)
+                    sp_lens = np.empty(len(m_gs), dtype=np.int64)
+                    cur_off = 0
+                    for s_i, (gs0, ge0) in enumerate(zip(m_gs, m_ge)):
+                        sb = str(fa_chr[gs0:ge0]).encode("ascii")
+                        chunks.append(sb)
+                        sp_offs[s_i] = cur_off
+                        sp_lens[s_i] = len(sb)
+                        cur_off += len(sb)
+                    span_buf = b"".join(chunks)
+                    del chunks
+                    sp_gs_a = np.asarray(m_gs, dtype=np.int64)
+
+                    if use_cpp_sc:
+                        buf_u8 = np.frombuffer(span_buf, dtype=np.uint8)
+                        b_rat_a = np.ones(nc_c, dtype=np.float64)
+                        meff_a = np.ones(nc_c, dtype=np.float64)
+                        lib_el.intaglio_score_element_cands_chrom(
+                            buf_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                            ctypes.c_int64(buf_u8.size),
+                            sp_gs_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                            sp_offs.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                            sp_lens.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                            ctypes.c_int32(len(m_gs)),
+                            c_sp_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                            el_s_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                            el_e_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                            sum_s_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                            sum_e_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                            fl_s_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                            fl_e_a.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                            ctypes.c_int32(nc_c),
+                            lk_f64.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if lk_f64 is not None else ctypes.POINTER(ctypes.c_double)(),
+                            ctypes.c_int32(k_core_c),
+                            ctypes.c_int32(k_meff),
+                            b_rat_a.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                            meff_a.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        )
+                        del buf_u8
+                    else:
+                        b_rat_a, meff_a = _score_element_cands_py(
+                            span_buf, sp_gs_a, sp_offs, sp_lens, c_sp_idx,
+                            el_s_a, el_e_a, sum_s_a, sum_e_a, fl_s_a, fl_e_a,
+                            lk_f64, k_core_c, k_meff,
+                        )
+                    del span_buf
+
+                    for j_loc, g_idx in enumerate(chr_idxs):
+                        mult_c = float(b_rat_a[j_loc]) * float(meff_a[j_loc])
+                        if mult_c != 1.0:
+                            it = cands_el[g_idx]
+                            sw_g = it[7]
+                            mu_adj = it[8] * mult_c
+                            pv_adj = np.where(sw_g > mu_adj, np.clip(_gammainc_el(sw_g / f_pair, mu_adj / f_pair), 1e-300, 1.0), 1.0)
+                            it[6] = pv_adj
+                            it[8] = mu_adj
+                            summit_p_el[g_idx] = float(np.min(pv_adj))
+            finally:
+                fa_el.close()
         sp_arr = np.asarray(summit_p_el, dtype=np.float64)
         ord_sp = np.argsort(sp_arr, kind="stable")
         ranks_sp = np.arange(1, sp_arr.size + 1, dtype=np.float64)

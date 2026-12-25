@@ -5146,7 +5146,7 @@ def test_v0131_rnfr_semicircle_bound_cures_long_fragment_null(tmp_path):
 
 
 def test_v0131_footprint_posterior_pins_pi_sqrt3_and_mass_action_offset():
-    """Pin exact pi/sqrt(3) logistic openness slope and alpha*((1-alpha)+P(occ)) mass-action prior."""
+    """Pin exact pi/sqrt(3) logistic openness slope and pure multiplicative alpha*P(occ) mass-action prior."""
     from scipy.special import expit
     from intaglio.footprinting import _compute_sbb_binding_posterior
 
@@ -5185,7 +5185,7 @@ def test_v0131_footprint_posterior_pins_pi_sqrt3_and_mass_action_offset():
     p_occ_ref = expit((s_chrom - 0.5 * (lo_s + hi_s)) + seq_term)
     for idx in (2, 3, 4):
         B_i = float(-np.e * qvals[idx] * np.log(qvals[idx]))
-        pi_i = float(np.clip(alpha * ((1.0 - alpha) + p_occ_ref[idx]), 1e-15, 1.0 - 1e-15))
+        pi_i = float(np.clip(alpha * p_occ_ref[idx], 1e-15, 1.0 - 1e-15))
         p_a = p_open_ref[idx] * (pi_i * (1.0 - B_i)) / (pi_i + (1.0 - pi_i) * B_i)
         ref = p_a + (1.0 - p_a) * (alpha * p_occ_ref[idx])
         assert np.isclose(pb[idx], ref, rtol=1e-5, atol=1e-6), f"idx={idx}: got {pb[idx]} vs ref {ref}"
@@ -5225,3 +5225,221 @@ def test_v0131_constant_length_library_and_small_rnfr_kernel_shape(tmp_path):
     tn5 = intaglio.fit_tn5_bias_model(ds, fasta_path=fa, k_candidates=(6,))
     df, _ = intaglio.footprint_tfs(ds, tn5, [mot])
     assert isinstance(df, pd.DataFrame)
+def test_v0140_element_scoring_cpp_python_parity_and_rc_invariance():
+    """Verify exact C++20 vs pure-Python parity (<1e-12) and exact 0.0 reverse-complement invariance of b_in/b_fl and M_eff."""
+    import ctypes
+    from intaglio._native import get_native_lib
+    from intaglio.differential import _score_element_cands_py
+
+    lib = get_native_lib()
+    rng = np.random.default_rng(1401)
+    bases = np.array(list("ACGT"))
+    s1 = "".join(rng.choice(bases, size=6000))
+    s2 = "".join(rng.choice(bases, size=2500)) + ("CT" * 160) + "".join(rng.choice(bases, size=2500))
+    rc_tbl = str.maketrans("ACGTacgt", "TGCAtgca")
+    s1_rc = s1.translate(rc_tbl)[::-1]
+    s2_rc = s2.translate(rc_tbl)[::-1]
+
+    k_core = 7
+    k_meff = 13
+    lk = rng.normal(0.0, 0.8, size=1 << (2 * k_core)).astype(np.float64)
+
+    def _run_both(seq_a: str, seq_b: str):
+        buf = (seq_a + seq_b).encode("ascii")
+        sp_gs = np.array([1000, 20000], dtype=np.int64)
+        sp_offs = np.array([0, len(seq_a)], dtype=np.int64)
+        sp_lens = np.array([len(seq_a), len(seq_b)], dtype=np.int64)
+        c_si = np.array([0, 1], dtype=np.int32)
+        el_s = np.array([1000 + 2800, 20000 + 2500], dtype=np.int64)
+        el_e = np.array([1000 + 3200, 20000 + 2820], dtype=np.int64)
+        sum_s = np.array([1000 + 2850, 20000 + 2500], dtype=np.int64)
+        sum_e = np.array([1000 + 3150, 20000 + 2820], dtype=np.int64)
+        fl_s = np.array([1000 + 350, 20000 + 100], dtype=np.int64)
+        fl_e = np.array([1000 + 5650, 20000 + 5220], dtype=np.int64)
+
+        b_py, m_py = _score_element_cands_py(
+            buf, sp_gs, sp_offs, sp_lens, c_si, el_s, el_e, sum_s, sum_e, fl_s, fl_e, lk, k_core, k_meff
+        )
+        assert lib is not None and hasattr(lib, "intaglio_score_element_cands_chrom")
+        u8 = np.frombuffer(buf, dtype=np.uint8)
+        b_c = np.zeros(2, dtype=np.float64)
+        m_c = np.zeros(2, dtype=np.float64)
+        lib.intaglio_score_element_cands_chrom(
+            u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ctypes.c_int64(u8.size),
+            sp_gs.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            sp_offs.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            sp_lens.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), ctypes.c_int32(2),
+            c_si.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            el_s.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            el_e.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            sum_s.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            sum_e.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            fl_s.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            fl_e.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), ctypes.c_int32(2),
+            lk.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), ctypes.c_int32(k_core), ctypes.c_int32(k_meff),
+            b_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            m_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+        assert np.allclose(b_c, b_py, rtol=0.0, atol=1e-12), f"b_rat mismatch: {b_c} vs {b_py}"
+        assert np.allclose(m_c, m_py, rtol=0.0, atol=1e-12), f"M_eff mismatch: {m_c} vs {m_py}"
+        return b_c, m_c
+
+    b_fwd, m_fwd = _run_both(s1, s2)
+    b_rev, m_rev = _run_both(s1_rc, s2_rc)
+    assert m_fwd[0] < 1.05 and m_fwd[1] > 50.0, f"Unexpected M_eff: {m_fwd}"
+    assert np.max(np.abs(b_fwd - b_rev)) < 1e-12, f"b_rat RC diff: {b_fwd} vs {b_rev}"
+    assert np.max(np.abs(m_fwd - m_rev)) == 0.0, f"M_eff RC diff: {m_fwd} vs {m_rev}"
+
+
+def test_v0140_elements_suppress_microsatellite_hotspot_keep_planted_peaks_and_chrom_subset_invariance(tmp_path):
+    """Verify microsatellite hotspots are suppressed while true peaks are recovered, fasta_path=None
+    matches unadjusted behavior, 0 overlaps occur, and per-chromosome k=ceil(log4(L_chrom)) stays
+    invariant across single-chrom vs multi-chrom runs."""
+    import gzip
+
+    rng = np.random.default_rng(1402)
+    clen = 400_000
+    bases = np.array(list("ACGT"))
+    seq1 = list(rng.choice(bases, size=clen))
+    seq2 = list(rng.choice(bases, size=clen))
+    rep_centers = [30_000 + i * 20_000 for i in range(8)]
+    true_centers = [210_000 + i * 20_000 for i in range(8)]
+    unit = list("CATGCATGCGTA")
+    for c0 in rep_centers:
+        seq1[c0 - 180 : c0 + 180] = unit * 30
+    fa_p = tmp_path / "syn_el.fa"
+    fa_p.write_text(">chr1\n" + "".join(seq1) + "\n>chr2\n" + "".join(seq2) + "\n")
+
+    fr_rows = []
+    for cname in ("chr1", "chr2"):
+        s_bg = rng.integers(500, clen - 500, size=2500, dtype=np.int32)
+        e_bg = s_bg + rng.integers(70, 140, size=2500, dtype=np.int32)
+        for s0, e0 in zip(s_bg, e_bg):
+            fr_rows.append((cname, int(s0), int(e0)))
+    for c0 in rep_centers:
+        for k in range(14):
+            s0 = int(c0 - 60 + k * 7)
+            fr_rows.append(("chr1", s0, s0 + 75))
+    for c0 in true_centers:
+        for k in range(28):
+            s0 = int(c0 - 80 + k * 5)
+            fr_rows.append(("chr1", s0, s0 + 80))
+    fr_rows.sort()
+    fp_all = tmp_path / "syn_el.tsv.gz"
+    fp_c1 = tmp_path / "syn_el_c1.tsv.gz"
+    with gzip.open(fp_all, "wt") as gz_a, gzip.open(fp_c1, "wt") as gz_1:
+        for c, s0, e0 in fr_rows:
+            line = f"{c}\t{s0}\t{e0}\tBULK\t1\n"
+            gz_a.write(line)
+            if c == "chr1":
+                gz_1.write(line)
+
+    ds_fa = intaglio.ingest_fragments(fp_all, ["BULK"], {"chr1": clen, "chr2": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh_fa")
+    ds_c1 = intaglio.ingest_fragments(fp_c1, ["BULK"], {"chr1": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh_c1")
+    ds_no = intaglio.ingest_fragments(fp_all, ["BULK"], {"chr1": clen, "chr2": clen}, fasta_path=None, shard_dir=tmp_path / "sh_no")
+
+    el_fa = intaglio.call_accessible_elements(ds_fa)
+    el_c1 = intaglio.call_accessible_elements(ds_c1)
+    el_no = intaglio.call_accessible_elements(ds_no)
+    sig_fa = el_fa[el_fa["significant"]]
+    sig_c1 = el_c1[el_c1["significant"]]
+    sig_no = el_no[el_no["significant"]]
+
+    def _hits(df, centers):
+        return sum(1 for c0 in centers if len(df[(df["chrom"] == "chr1") & (df["start"] <= c0 + 150) & (df["end"] >= c0 - 150)]) > 0)
+
+    # Without FASTA: repeat hotspots are called
+    assert _hits(sig_no, rep_centers) >= 6, f"Fixture failed without FASTA: {_hits(sig_no, rep_centers)}"
+    assert _hits(sig_no, true_centers) == 8
+    # With FASTA (both multi-chrom and single-chrom subset): 0 repeat hotspots, 8/8 true peaks, 0 overlaps!
+    assert _hits(sig_fa, rep_centers) == 0, f"Microsatellite hotspots leaked: {_hits(sig_fa, rep_centers)}"
+    assert _hits(sig_fa, true_centers) == 8
+    assert _hits(sig_c1, rep_centers) == 0
+    assert _hits(sig_c1, true_centers) == 8
+    for _, grp in sig_fa.groupby("chrom"):
+        st = grp["start"].to_numpy(np.int64); en = grp["end"].to_numpy(np.int64)
+        od = np.argsort(st)
+        if st.size > 1:
+            assert int(np.sum(st[od][1:] < en[od][:-1])) == 0
+def test_v0140_masked_elements_match_unmasked_on_preshifted_library_with_fasta(tmp_path):
+    """An all-True cell_mask must produce identical elements and expected values as cell_mask=None
+    on a pre-shifted (0, 0) library with a FASTA (never falling back to hardcoded (4, -5) cut shifts)."""
+    import gzip
+
+    rng = np.random.default_rng(1411)
+    clen = 220_000
+    bases = np.array(list("ACGT"))
+    # Plant a strong palindromic 9-bp Tn5 cut motif at exact (0, 0) cut positions across 3 chromosomes
+    motif_f = list("GGCCAGGCC")
+    fa_lines = []
+    fr_rows = []
+    for ci, cname in enumerate(("chr1", "chr2", "chr3")):
+        seq = list(rng.choice(bases, size=clen))
+        # 600 pre-shifted background fragments whose exact 0-offset left & right cuts sit on the motif
+        pos = np.sort(rng.integers(200, clen - 400, size=600, dtype=np.int32))
+        for p0 in pos:
+            p1 = int(p0 + rng.integers(80, 140))
+            seq[p0 - 4 : p0 + 5] = motif_f
+            seq[p1 - 4 : p1 + 5] = motif_f
+            fr_rows.append((cname, int(p0), p1, f"C{ci % 2}"))
+        # 6 real peaks on chr1
+        if cname == "chr1":
+            for pk in range(6):
+                c0 = 25_000 + pk * 25_000
+                for k in range(20):
+                    s0 = int(c0 - 50 + k * 5)
+                    fr_rows.append((cname, s0, s0 + 90, f"C{k % 2}"))
+        fa_lines.append(f">{cname}\n" + "".join(seq) + "\n")
+    fa_p = tmp_path / "preshifted.fa"
+    fa_p.write_text("".join(fa_lines))
+    fr_rows.sort()
+    fp_p = tmp_path / "preshifted.tsv.gz"
+    with gzip.open(fp_p, "wt") as gz:
+        for c, s0, e0, bc in fr_rows:
+            gz.write(f"{c}\t{s0}\t{e0}\t{bc}\t1\n")
+
+    ds = intaglio.ingest_fragments(fp_p, ["C0", "C1"], {"chr1": clen, "chr2": clen, "chr3": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh")
+    el_none = intaglio.call_accessible_elements(ds, cell_mask=None)
+    el_all = intaglio.call_accessible_elements(ds, cell_mask=np.array([True, True], dtype=bool))
+    assert len(el_none) == len(el_all) and len(el_none) > 0
+    assert (el_none[["chrom", "start", "end", "significant"]].values == el_all[["chrom", "start", "end", "significant"]].values).all()
+    assert np.allclose(el_none["expected"].to_numpy(np.float64), el_all["expected"].to_numpy(np.float64), rtol=0.0, atol=1e-12)
+
+
+def test_v0140_elements_short_fasta_and_missing_or_mismatched_fasta_warnings(tmp_path):
+    """A FASTA shorter than chrom_lengths must not raise IndexError; missing or mismatched FASTA warns cleanly."""
+    import gzip
+
+    rng = np.random.default_rng(1412)
+    clen = 120_000
+    short_len = 80_000
+    fa_short = tmp_path / "short.fa"
+    fa_short.write_text(">chr1\n" + "".join(rng.choice(list("ACGT"), size=short_len)) + "\n")
+    fa_wrong = tmp_path / "wrong.fa"
+    fa_wrong.write_text(">chrZ\n" + "".join(rng.choice(list("ACGT"), size=short_len)) + "\n")
+
+    s_bg = np.sort(rng.integers(500, clen - 500, size=1000, dtype=np.int32))
+    rows = [(int(s0), int(s0) + 80) for s0 in s_bg]
+    for k in range(30):
+        rows.append((40_000 + k * 4, 40_080 + k * 4))
+    rows.sort()
+    fp_p = tmp_path / "short.tsv.gz"
+    with gzip.open(fp_p, "wt") as gz:
+        for s0, e0 in rows:
+            gz.write(f"chr1\t{s0}\t{e0}\tB\t1\n")
+
+    # 1. Short FASTA must succeed cleanly without IndexError
+    ds_s = intaglio.ingest_fragments(fp_p, ["B"], {"chr1": clen}, fasta_path=fa_short, shard_dir=tmp_path / "sh_s")
+    el_s = intaglio.call_accessible_elements(ds_s)
+    assert isinstance(el_s, pd.DataFrame) and int(el_s["significant"].sum()) >= 1
+
+    # 2. Mismatched contig names must emit RuntimeWarning
+    ds_w = intaglio.ingest_fragments(fp_p, ["B"], {"chr1": clen}, fasta_path=fa_wrong, shard_dir=tmp_path / "sh_w")
+    with pytest.warns(RuntimeWarning, match="shares no chromosome names"):
+        intaglio.call_accessible_elements(ds_w)
+
+    # 3. Missing FASTA on disk must emit RuntimeWarning
+    ds_m = intaglio.ingest_fragments(fp_p, ["B"], {"chr1": clen}, fasta_path=fa_short, shard_dir=tmp_path / "sh_m")
+    ds_m.fasta_path = str(tmp_path / "nonexistent.fa")
+    with pytest.warns(RuntimeWarning, match="does not exist"):
+        intaglio.call_accessible_elements(ds_m)

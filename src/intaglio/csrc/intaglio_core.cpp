@@ -2258,6 +2258,148 @@ int64_t intaglio_dedup_frags_inplace(int32_t* frags, int64_t n_frags) {
     return n_uniq;
 }
 
+void intaglio_score_element_cands_chrom(
+    const uint8_t* span_buf,
+    int64_t total_buf_len,
+    const int64_t* span_gen_starts,
+    const int64_t* span_buf_offs,
+    const int64_t* span_lens,
+    int32_t n_spans,
+    const int32_t* cand_span_idx,
+    const int64_t* cand_el_s,
+    const int64_t* cand_el_e,
+    const int64_t* cand_sum_s,
+    const int64_t* cand_sum_e,
+    const int64_t* cand_fl_s,
+    const int64_t* cand_fl_e,
+    int32_t n_cands,
+    const double* log_kmer,
+    int32_t k_core,
+    int32_t k_meff,
+    double* out_b_rat,
+    double* out_meff
+) {
+    if (n_cands <= 0 || !out_b_rat || !out_meff) return;
+    const bool use_bias = (log_kmer != nullptr && k_core >= 1 && k_core <= 11);
+    const int32_t half_k = k_core / 2;
+    const int32_t right_k = k_core - half_k;
+    const int32_t km = (k_meff >= 1 && k_meff <= 31) ? k_meff : 0;
+    const uint64_t km_mask = (km > 0) ? ((uint64_t{1} << (2 * km)) - uint64_t{1}) : uint64_t{0};
+
+    auto eval_base_bias = [&](const uint8_t* sp, int64_t sp_len, int64_t rel, double& val) -> bool {
+        if (rel < half_k || rel + right_k > sp_len) return false;
+        uint32_t cf = 0u;
+        uint32_t cr = 0u;
+        for (int32_t j = 0; j < k_core; ++j) {
+            int bf = base_to_2bit(sp[rel - half_k + j]);
+            if (bf < 0) return false;
+            cf = (cf << 2) | static_cast<uint32_t>(bf);
+        }
+        for (int32_t j = k_core - 1; j >= 0; --j) {
+            int br = base_to_2bit(sp[rel - half_k + j]);
+            cr = (cr << 2) | static_cast<uint32_t>(3 - br);
+        }
+        double lf = log_kmer[cf];
+        double lr = log_kmer[cr];
+        if (lf < -6.0) lf = -6.0;
+        if (lf > 6.0) lf = 6.0;
+        if (lr < -6.0) lr = -6.0;
+        if (lr > 6.0) lr = 6.0;
+        val = 0.5 * (std::exp(lf) + std::exp(lr));
+        return true;
+    };
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 32)
+#endif
+    for (int32_t i = 0; i < n_cands; ++i) {
+        out_b_rat[i] = 1.0;
+        out_meff[i] = 1.0;
+        const int32_t si = cand_span_idx[i];
+        if (si < 0 || si >= n_spans || !span_buf) continue;
+        const int64_t sp_off = span_buf_offs[si];
+        const int64_t sp_len = span_lens[si];
+        if (sp_off < 0 || sp_len <= 0 || sp_off + sp_len > total_buf_len) continue;
+        const uint8_t* sp = span_buf + sp_off;
+        const int64_t sp_gs = span_gen_starts[si];
+
+        // 1. Exact RC-invariant local-flank Tn5 cleavage propensity ratio b_in / b_fl
+        if (use_bias) {
+            int64_t s0 = std::max<int64_t>(0, cand_sum_s[i] - sp_gs);
+            int64_t s1 = std::min<int64_t>(sp_len, cand_sum_e[i] - sp_gs);
+            int64_t f0 = std::max<int64_t>(0, cand_fl_s[i] - sp_gs);
+            int64_t f1 = std::min<int64_t>(sp_len, cand_fl_e[i] - sp_gs);
+            double acc_in = 0.0;
+            int64_t n_in = 0;
+            for (int64_t x = s0; x < s1; ++x) {
+                double v = 0.0;
+                if (eval_base_bias(sp, sp_len, x, v)) {
+                    acc_in += v;
+                    ++n_in;
+                }
+            }
+            double acc_fl = 0.0;
+            int64_t n_fl = 0;
+            for (int64_t x = f0; x < s0; ++x) {
+                double v = 0.0;
+                if (eval_base_bias(sp, sp_len, x, v)) {
+                    acc_fl += v;
+                    ++n_fl;
+                }
+            }
+            for (int64_t x = s1; x < f1; ++x) {
+                double v = 0.0;
+                if (eval_base_bias(sp, sp_len, x, v)) {
+                    acc_fl += v;
+                    ++n_fl;
+                }
+            }
+            if (n_in > 0 && n_fl > 0) {
+                const double b_in = acc_in / static_cast<double>(n_in);
+                const double b_fl = acc_fl / static_cast<double>(n_fl);
+                out_b_rat[i] = std::max(1e-3, b_in / std::max(b_fl, 1e-6));
+            }
+        }
+
+        // 2. Exact RC-invariant linear (p = 1) local k-mer effective self-multiplicity M_eff
+        if (km > 0) {
+            int64_t e0 = std::max<int64_t>(0, cand_el_s[i] - sp_gs);
+            int64_t e1 = std::min<int64_t>(sp_len, cand_el_e[i] - sp_gs);
+            const int64_t el_n = e1 - e0;
+            if (el_n >= km) {
+                std::vector<uint64_t> codes;
+                codes.reserve(static_cast<size_t>(el_n - km + 1));
+                uint64_t cur = 0u;
+                int32_t run = 0;
+                for (int64_t x = e0; x < e1; ++x) {
+                    int b = base_to_2bit(sp[x]);
+                    if (b < 0) {
+                        cur = 0u;
+                        run = 0;
+                    } else {
+                        cur = ((cur << 2) | static_cast<uint64_t>(b)) & km_mask;
+                        ++run;
+                        if (run >= km) codes.push_back(cur);
+                    }
+                }
+                const size_t n_v = codes.size();
+                if (n_v > 0) {
+                    std::sort(codes.begin(), codes.end());
+                    double sum_sq = 0.0;
+                    for (size_t a = 0; a < n_v;) {
+                        size_t b_i = a + 1;
+                        while (b_i < n_v && codes[b_i] == codes[a]) ++b_i;
+                        const double cnt = static_cast<double>(b_i - a);
+                        sum_sq += cnt * cnt;
+                        a = b_i;
+                    }
+                    out_meff[i] = std::max(1.0, sum_sq / static_cast<double>(n_v));
+                }
+            }
+        }
+    }
+}
+
 
 
 // ---------------------------------------------------------------------------

@@ -339,7 +339,7 @@ def _compute_sbb_binding_posterior(
        local and absolute openness enrichment across all control counts.
     3. Direct steric footprint detection ``p_A = P(open_i) * [pi_i * (1 - B(q_i))] / [pi_i + (1 - pi_i) * B(q_i)]``
        with Sellke-Bayarri-Berger ``B(q) = min(1, -e * q * ln(q))`` for ``q < 1/e`` (``1`` for ``q >= 1/e``)
-       and mass-action prior ``pi_i = alpha * ((1 - alpha) + P(occ_i))``, combined via the Law of Total Probability
+       and pure multiplicative mass-action prior ``pi_i = alpha * P(occ_i)``, combined via the Law of Total Probability
        with residual dynamic occupancy ``alpha * P(occ_i)``:
            ``p_bind = 1_{M >= min_cuts} * [p_A + (1 - p_A) * alpha * P(occ_i)]``.
        Whenever ``q >= 1/e`` (no steric footprint), ``p_A = 0`` continuously and ``p_bind <= alpha``.
@@ -390,7 +390,7 @@ def _compute_sbb_binding_posterior(
     p_occ = _expit_sbb((sch - c_chrom) + seq_t)
 
     sbb_b = np.where(q_clip < (1.0 / np.e), np.minimum(1.0, -np.e * q_clip * np.log(q_clip)), 1.0)
-    pi_i = np.clip(a_prior * ((1.0 - a_prior) + p_occ), 1e-15, 1.0 - 1e-15)
+    pi_i = np.clip(a_prior * p_occ, 1e-15, 1.0 - 1e-15)
     p_a = p_open * ((pi_i * (1.0 - sbb_b)) / (pi_i + (1.0 - pi_i) * sbb_b))
     p_bind = np.where(valid_site, p_a + (1.0 - p_a) * (a_prior * p_occ), 0.0)
     occ_score = np.where(valid_site, z_f_clean, 0.0)

@@ -162,6 +162,16 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         lib.intaglio_dedup_frags_inplace.argtypes = [c_i32_p, ctypes.c_int64]
         lib.intaglio_dedup_frags_inplace.restype = ctypes.c_int64
 
+    if hasattr(lib, "intaglio_score_element_cands_chrom"):
+        lib.intaglio_score_element_cands_chrom.argtypes = [
+            c_u8_p, ctypes.c_int64,
+            c_i64_p, c_i64_p, c_i64_p, ctypes.c_int32,
+            c_i32_p, c_i64_p, c_i64_p, c_i64_p, c_i64_p, c_i64_p, c_i64_p, ctypes.c_int32,
+            c_f64_p, ctypes.c_int32, ctypes.c_int32,
+            c_f64_p, c_f64_p,
+        ]
+        lib.intaglio_score_element_cands_chrom.restype = None
+
     lib.intaglio_rivera_walther_scan.argtypes = [
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
         ctypes.c_int32, ctypes.c_double, ctypes.c_double,
