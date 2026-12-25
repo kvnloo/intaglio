@@ -1,4 +1,4 @@
-# INTAGLIO v0.14.1
+# INTAGLIO v0.14.2
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -17,11 +17,25 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
 
+## What's new in v0.14.2
+
+- **Retires open constant #16 (`eb_pseudo = 10` -> Gamma-Poisson EB MLE, `differential.py`):** Replaces hardcoded `eb_pseudo = 10` in element Tn5 bias with INTAGLIO's Gamma-Poisson MLE (`_fit_gamma_poisson_eb_alpha`; `10.0` fallback on tiny counts, 0 new constants), cutting `chr19–22` `SRR5123141` naked elements 40 -> 36 (-10%) and lifting K562, HepG2, and PBMC 3k bp-F1.
+- **Strictly bounded `<=1 MiB` tiled C++20 prefix sums (`intaglio_core.cpp`, `differential.py`):** Caps merged candidate spans at 1 Mb and tiles giant spans inside `intaglio_score_element_cands_chrom` (`<=12 MiB`/thread), slashing dense 32-Mb compact-genome Peak RSS 752.8 -> 431.4 MB (-321 MB) and forced 120-Mb single-span RAM delta +1,373.6 -> +1.4 MB (981x less RAM, 445x faster).
+- **UTF-8 `.fai` reading, docs & tradeoffs:** Reads `.fai` as UTF-8 so non-ASCII contig names work (an on-disk malformed `.fai` still raises in `pyfaidx`, while `_FastFastaReader`'s second parser catches `(OSError, ValueError, UnicodeDecodeError)`), clarifies up to 799,999 strided rows/chrom, and retires #16 (16 -> 15). Tradeoffs: GM12878 bp-F1 -0.004 pp, container RSS +18–27 MB, PBMC 3k +0.13 s.
+
+| Paired element, RAM & constant-retirement benchmark (8-thread, one run per version) | v0.14.1 | v0.14.2 | Delta vs v0.14.1 | Reference / Notes |
+|---|---:|---:|---:|---|
+| `chr19–22` `SRR5123141` naked elements (calls / wall s) | 40 / 5.124 | **36 / 4.868** | **-10.0%** (one run) | 50%/30% 3 / 1; planted 286 -> 286 of 300 (bg FPs 79 -> 76) |
+| K562 elements (22 chroms: bp-F1 / >=70%-GC CpG / wall s) | 0.66073 / 9539 / 38.753 | **0.66095 / 9556 / 34.896** | **+0.02 pp / +17** (one run) | Beats v0.13.1 (0.66092); chr19 ZNF 434 == 434 |
+| Blind HepG2 elements (22 chroms: bp-F1 / wall s / overlaps) | 0.80964 / 40.324 / 0 | **0.80970 / 38.744 / 0** | **+0.01 pp / 0 ov** (one run) | PBMC 3k bp-F1 0.61429 -> 0.61433; GM12878 0.84468 |
+| Dense 32-Mb compact genome Peak RSS (MB / wall s) | 752.75 / 1.740 | **431.43 / 1.509** | **-321.3 MB** (one run) | Peaks every 4 kb; `n_sig` 0 == 0 |
+| Forced 120-Mb single merged span C++ RAM delta (MB / wall s) | 1373.55 / 0.890 | **1.40 / 0.002** | **981x less / 445x** | 12-seed strong biased synthetic null: 0 == 0 |
+
 ## What's new in v0.14.1
 
 - **1.33x–1.53x faster FASTA element calling (`differential.py`, `intaglio_core.cpp`):** Reuses Pass-1 floor-strided background slices, skips dinucleotide counts when `dinuc_weight=0`, precomputes a 128 KB `exp_sym[4^7]` LUT with `O(span_len)` prefix sums, and batches FASTA spans in <=16-Mb reads (`os.pread` / Windows `seek+read`, LF/CRLF/corrupt-`.fai` fallback).
 - **Exact parity across all 243,930 called elements & all 5 null classes:** Matches v0.14.0 interval-for-interval across K562 (36,341), GM12878 (82,531), blind HepG2 (68,671), PBMC 3k (56,347), and `chr19–22` `SRR5123141` (40; 30%/50%-thinned 1/3; planted 123/63) with max `expected` diff <=3.34e-10 and no null class regression relative to v0.14.0.
-- **Memory tradeoffs & audit polish:** Caching <=400k background slices across Pass 2 adds +107.8 MB 5-atlas container RSS (1,629 -> 1,737 MB) and +28.4 MB on isolated 240-Mb chr1 (599 -> 628 MB; wall 2.03 -> 1.48 s). Emits `RuntimeWarning` on partial missing FASTA contigs, updates open audited constants to 16 (#14 `k` mult, #15 `7-mer`, #16 `eb_pseudo=10`), and fixes `score`/`z_glr` docs.
+- **Memory tradeoffs & audit polish:** Caching up to 799,999 floor-strided rows/chrom adds +107.8 MB 5-atlas RSS (1,629 -> 1,737 MB) and +28.4 MB on isolated 240-Mb chr1 (599 -> 628 MB; wall 2.03 -> 1.48 s). Warns on partial missing FASTA contigs, updates open audited constants to 16 (#14 `k` mult, #15 `7-mer`, #16 `eb_pseudo=10`), and fixes `score`/`z_glr` docs.
 
 | Interleaved 3-rep paired element benchmark (8-thread) | v0.14.0 | v0.14.1 | Speedup / Parity | Reference / Notes |
 |---|---:|---:|---:|---|
@@ -227,7 +241,7 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 | Mouse atlas 45k purity / RAM | 0.8365 / 32.37 GB | **0.8365 / 32.37 GB** | Bit-exact (388 vs. 358 s, ~6.7% avg slower) |
 | BMMC unseen Site 4 `transform()` Q->R purity | 0.7885 | **0.7885** | Max abs diff 1.2e-10 |
 
-## Known issues (0.14.1)
+## Known issues (0.14.2)
 
 - **Native C++20 requirement and size ceiling:** `fit_embedding()` requires the bundled C++20 extension (prebuilt Linux/macOS wheels or C++20 compiler from source; no pure-Python fallback for `fit_embedding()` and no Windows wheel). Inputs are capped at 2^31 - 1 (2.147B) nonzeros, and `CompactChromatinStore` loads to CSR in RAM during `fit_embedding()`.
 - **Weakly bridged unrelated groups:** On the simple 2-group test, 0, 1, and 2 stray reads give 1.0000 purity, but adding 500 unrelated contiguous-region cells bridged by >=2 stray reads into Chen 1k drops Chen 1k purity (0.985 -> 0.412 on 120 bins; ~0.692 on wider bins vs. ~0.909 in v0.6.1).
@@ -236,8 +250,8 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 - **Synthetic batch and stress trades:** On v0.6.1 fixtures, ordinary batch mixing is 0.353 vs. 0.463 (opposite-GC rises 0.0004 -> 0.207) and pure-GC imbalanced types give rank 0 (vs. 0.993); unscaled NB2 repeats give 4/5 FPs, and 11/32 extreme 1 Mb contig rare cases keep 4 axes.
 - **Raw-count paired DA can reverse broad contrasts (also in v0.7.1):** On BMMC monocytes vs. rest, raw counts call all 10 markers down (605 calls); 0/1 counts give 9 up, 0 down without GC (8,153 calls; with GC, 5 up and 3 down). Binary/capped paired DA with GC takes 2.6x–3.4x longer at flat peak RAM (-3 MB on 2.31M bins).
 - **Overdispersed NB2 elements, uneven nulls & TF panels:** Uniform 2 Mb Poisson noise yields 0 false elements, while NB2 (phi=5) yields 116 FPs on a 6k-frag 2 Mb fixture and up to 610 FPs at 60k frags (0–3 at very shallow 0.1–0.2/bin). Uneven open-chromatin nulls still reach 9.7% at 130 bp and 5.9% on two-peak libraries; ENCODE footprint tables score 19 K562 / 19 GM12878 / 24 HepG2 TFs.
-- **CPU execution, replay, and constants:** `fit_embedding()` runs on CPU (`device="auto"|"cuda"`), `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 16 open audited constants remain (`k` mult #14: 8/40/81 `chr19–22` calls at 0.5x/1x/2x; element `7-mer` #15; `eb_pseudo=10` #16).
-- **Short tandem repeats & deep naked `fp_significant`:** `M_eff` suppresses real accessible peaks sitting directly on long short-tandem-repeat tracts (e.g., 0/16 strong planted peaks on >=100 bp synthetic `(GGAA)_n` vs. 16/16 in v0.13.1; 300/300 planted recovery is for real K562 IDR peaks). On 5x deep naked DNA, `fp_significant` stays 13,331 (filter on `p_bind >= 0.5`, which drops 185 -> 90).
+- **CPU execution, replay, and constants:** `fit_embedding()` runs on CPU (`device="auto"|"cuda"`), `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 15 open audited constants remain (`k` mult #14: v0.14.1 8/40/81 `chr19–22` calls at 0.5x/1x/2x, 36 at 1x in v0.14.2; element `7-mer` #15; #16 retired).
+- **Short tandem repeats & deep naked `fp_significant`:** `M_eff` suppresses peaks on >=100 bp `(GGAA)_n` repeats (0/16 vs 16/16 in v0.13.1; real K562 planted recovery is 300/300 at full proper-pair depth, 286/300 on half-depth forward-R1 chr19–22). On 5x deep naked DNA, `fp_significant` stays 13,331 (filter on `p_bind >= 0.5`: 185 -> 90).
 - **Focal tumor amplicons:** On narrow focal 4 Mb tumor amplicons where one subclone spans >1 Mb without distal contrast, copy-number-correlated cis pairs can stay elevated because only trans and >1 Mb distal chromatin serve as null controls.
 
 ## What's new in v0.7.0
@@ -528,7 +542,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
 | Motif-deviation quadrature | 8 log-accessibility strata × 16 GC bins, degree 3 | Per-cell conditioning (`lam_eb = 0.25`, logits ±12, step ±1.5, decoy target ≥ 16, chunk 16,384 cells) |
 | Genomic-horizon signed null, TW pad & Lanczos | 4 random-phase draws (`H_bp = max(32768, 32*w)`, `rho <= 1.0`, unit mass `1.0`); `edge + sqrt(2)*3.5*tw`; dense `eigvalsh` for `n <= 256`, `min_steps = 24` + 2-step convergence | Uncapped rank (`max_rank = None`), polar `D = 2*K*` unit-sphere readout (`2.0 * sqrt(k_eff)`) |
 | DA mirrors, widths and capped-count expectation | `n_mirrors = max(20, ceil(1 / alpha) - 1)`; `max_width_bp = None`; 32 depth bins, self-stopping Newton (`tol = 1e-10`), `P(Pois(mu_top) > C) > 1e-3` trigger | Mirror count scales with α; exact censored-Poisson expectation in cell, paired-donor, and nested-donor designs |
-| One-sample element background | Fragment path: 64-bp sub-bins, 96-bit dedup, `2*nfr_upper` window, 10/100 kb + global bg, `f_pair`, BY FDR; FASTA seq step: bg-only LOCO 7-mer (sensitive #15; `eb_pseudo=10` sensitive #16, `400k`/chr cap, `>=200` frags, `+/-2`-bin exclusion pad, `10 kb` flank, `+/-6` log clip, 16-Mb chunks) x linear `M_eff` (`k=clip(ceil(log4(L_chrom)),8,31)`); tile fallback: `mu+4*sqrt(mu)` trim, `C_pois=1000` | Peak-free element calling with sequence-aware background & BY FDR |
+| One-sample element background | Fragment path: 64-bp sub-bins, 96-bit dedup, `2*nfr_upper` window, 10/100 kb + global bg, `f_pair`, BY FDR; FASTA seq step: bg-only LOCO 7-mer (sensitive #15; Gamma-Poisson EB MLE `alpha` with `10.0` fallback if <4 k-mers/<10 counts, up to `799,999` strided rows/chr, `>=200` frags, `+/-2`-bin exclusion pad, `10 kb` flank, `+/-6` log clip, 16-Mb chunks) x linear `M_eff` (`k=clip(ceil(log4(L_chrom)),8,31)`); tile fallback: `mu+4*sqrt(mu)` trim, `C_pois=1000` | Peak-free element calling with sequence-aware background & BY FDR |
 | Differential footprinting variance | Paired-end factor 2.0; `d0 = 10`; `df = max(2, 0.5*(TA+TB) - 2)` | Two-cuts-per-fragment bound, dispersion floor and fragment-df Student-t |
 | Footprinting centering and `p_bind` | Closed-chromatin `rho_m` (`T_m >= 1`, >=30 controls, median-T weights, 50 pseudo-count), tested `T_m >= 5`, per-motif BY `fp_qvalue`, SBB `B(q)`, decoupled `P(open)` (`pi/sqrt(3)` normal-logistic scale, `z_open=min(z_rel, z_abs)`), 1D-DP mean-field NFR Boltzmann `P(occ)` (`occ_temp=1.0`, `kl_mult=2.0`, `jeffreys=0.5`), pure multiplicative Noisy-OR prior `alpha * P(occ)` | Strictly per-motif calibration; zero cross-motif pooling; `p_bind <= alpha` when `q >= 1/e` |
 | Nucleosome periodicity | > 1.15x both valleys; z >= 5.0; peak > 0.05 * NFR mode | Two-sided Poisson prominence test |
@@ -548,7 +562,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.14.1},
+  version = {0.14.2},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

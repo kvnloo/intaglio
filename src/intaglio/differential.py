@@ -1530,7 +1530,7 @@ class _FastFastaReader:
         if os.path.exists(fai_p) and not self._fa_path.lower().endswith((".gz", ".bgz", ".bgzf")):
             try:
                 parsed: Dict[str, Tuple[int, int, int, int]] = {}
-                with open(fai_p, "rt", encoding="ascii") as fh:
+                with open(fai_p, "rt", encoding="utf-8") as fh:
                     for ln in fh:
                         ps = ln.rstrip("\r\n").split("\t")
                         if len(ps) < 5:
@@ -1544,7 +1544,7 @@ class _FastFastaReader:
                     else:
                         self._fh = open(self._fa_path, "rb")
                     self._fai = parsed
-            except OSError:
+            except (OSError, ValueError, UnicodeDecodeError):
                 self._close_direct()
 
     def _close_direct(self) -> None:
@@ -1754,7 +1754,7 @@ def _fit_bg_element_tn5_bias(
     """
     import ctypes
     from .fragments import read_chrom_shard
-    from .tn5_bias import Tn5BiasModel, _detect_tn5_cut_shifts, _dedup_shard_subsample_streaming
+    from .tn5_bias import Tn5BiasModel, _dedup_shard_subsample_streaming, _fit_gamma_poisson_eb_alpha
 
     lib = get_native_lib()
     if lib is None or not hasattr(lib, "intaglio_count_tn5_bias_chrom"):
@@ -1853,6 +1853,9 @@ def _fit_bg_element_tn5_bias(
 
     if not obs_k_chr or tot_bg < 200:
         return None
+    obs_k_tot = sum(obs_k_chr.values())
+    bg_k_tot = sum(bg_k_chr.values())
+    eb_alpha = float(_fit_gamma_poisson_eb_alpha(obs_k_tot, bg_k_tot))
     return Tn5BiasModel(
         k_core=k_core,
         block_bp=block_bp,
@@ -1861,11 +1864,11 @@ def _fit_bg_element_tn5_bias(
         bg_kmer_chr=bg_k_chr,
         obs_dinuc_chr=obs_d_chr,
         bg_dinuc_chr=bg_d_chr,
-        obs_kmer_tot=sum(obs_k_chr.values()),
-        bg_kmer_tot=sum(bg_k_chr.values()),
+        obs_kmer_tot=obs_k_tot,
+        bg_kmer_tot=bg_k_tot,
         obs_dinuc_tot=sum(obs_d_chr.values()),
         bg_dinuc_tot=sum(bg_d_chr.values()),
-        eb_prior_pseudo=10.0,
+        eb_prior_pseudo=eb_alpha,
         dinuc_weight=0.0,
         shift_L=shift_L,
         shift_R=shift_R,
@@ -1959,7 +1962,7 @@ def call_accessible_elements(
             c64_e = (np.bincount(tL_e, minlength=nb_e) + np.bincount(tR_e, minlength=nb_e)).astype(np.float64)
             per_chr_el.append((cname_e, clen_e, nb_e, np.concatenate([[0.0], np.cumsum(c64_e)])))
             if has_fa_el and n_u_e > 0:
-                # Exact floor stride matching _dedup_shard_subsample_streaming (0 extra shard reads!)
+                # Exact floor stride matching _dedup_shard_subsample_streaming (up to 799,999 rows/chrom, 0 extra shard reads)
                 step_bg = max(1, n_u_e // 400_000)
                 cached_bg_el[cname_e] = np.ascontiguousarray(fr_e[::step_bg], dtype=np.int32).copy()
                 if cm_bool is None and len(cached_sh_el) < 4 and n_u_e >= 200:
@@ -2120,7 +2123,7 @@ def call_accessible_elements(
                     c_sp_idx[ord_w[0]] = 0
                     for o_i in ord_w[1:]:
                         ws = int(win_s_a[o_i]); we = int(win_e_a[o_i])
-                        if ws <= m_ge[-1]:
+                        if ws <= m_ge[-1] and (we - m_gs[-1]) <= 1_000_000:
                             if we > m_ge[-1]:
                                 m_ge[-1] = we
                         else:

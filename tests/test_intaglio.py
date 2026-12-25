@@ -5511,3 +5511,136 @@ def test_v0141_partial_missing_fasta_contigs_warns(tmp_path):
     assert len(el) >= 0
     msgs = [str(w.message) for w in rec if issubclass(w.category, RuntimeWarning)]
     assert any("missing 1 chromosome(s)" in m and "chr2" in m for m in msgs), f"Expected partial-missing warning, got: {msgs}"
+def test_v0142_bg_element_tn5_bias_uses_gamma_poisson_eb_mle(tmp_path):
+    """Verify _fit_bg_element_tn5_bias learns data-driven Gamma-Poisson EB shrinkage alpha instead of hardcoded 10.0."""
+    import gzip
+    from intaglio.differential import _FastFastaReader, _fit_bg_element_tn5_bias
+    rng = np.random.default_rng(1421)
+    seq1 = "".join(rng.choice(list("ACGT"), size=60_000))
+    seq2 = "".join(rng.choice(list("ACGT"), size=60_000))
+    fa_p = tmp_path / "eb.fa"
+    fa_p.write_text(
+        ">chr1\n" + "\n".join(seq1[i : i + 80] for i in range(0, len(seq1), 80)) + "\n"
+        + ">chr2\n" + "\n".join(seq2[i : i + 80] for i in range(0, len(seq2), 80)) + "\n"
+    )
+    fp_p = tmp_path / "unif.tsv.gz"
+    with gzip.open(fp_p, "wt") as gz:
+        for ch in ("chr1", "chr2"):
+            for s0 in sorted(rng.integers(500, 59_000, size=2000)):
+                gz.write(f"{ch}\t{int(s0)}\t{int(s0) + 120}\tC1\t1\n")
+    ds = intaglio.ingest_fragments(
+        str(fp_p), ["C1"], {"chr1": 60_000, "chr2": 60_000}, fasta_path=str(fa_p), shard_dir=str(tmp_path / "sh")
+    )
+    fr = _FastFastaReader(str(fa_p))
+    try:
+        m = _fit_bg_element_tn5_bias(ds, fr, {}, None)
+    finally:
+        fr.close()
+    assert m is not None
+    assert m.eb_prior_pseudo > 50.0, f"Expected data-driven EB alpha >> 10 on uniform cuts, got {m.eb_prior_pseudo}"
+
+
+def test_v0142_fast_fasta_reader_non_ascii_contig_and_malformed_fai(tmp_path, monkeypatch):
+    """Verify _FastFastaReader reads UTF-8 non-ASCII contig names and that its second-pass .fai parser catches ValueError cleanly."""
+    import builtins
+    from intaglio.differential import _FastFastaReader
+    seq = "ACGT" * 250
+    fa_u = tmp_path / "utf8.fa"
+    fa_u.write_bytes((">chr_α1\n" + "\n".join(seq[i : i + 50] for i in range(0, len(seq), 50)) + "\n").encode("utf-8"))
+    r = _FastFastaReader(str(fa_u))
+    try:
+        assert "chr_α1" in r
+        assert r.read_slice_bytes("chr_α1", 10, 90, upper=True) == seq[10:90].encode("ascii")
+    finally:
+        r.close()
+
+    # Simulate malformed .fai line encountered by our direct .fai parser -> catches ValueError and falls back to pyfaidx
+    fa_m = tmp_path / "malformed.fa"
+    fa_m.write_bytes((">chr1\n" + "\n".join(seq[i : i + 50] for i in range(0, len(seq), 50)) + "\n").encode("ascii"))
+    r0 = _FastFastaReader(str(fa_m))
+    r0.close()
+    real_open = builtins.open
+    fai_target = str(fa_m) + ".fai"
+    def _bad_fai_open(file, mode="r", *args, **kwargs):
+        if str(file) == fai_target and "rt" in str(mode):
+            import io
+            return io.StringIO("chr1\tNOT_AN_INT\t6\t50\t51\n")
+        return real_open(file, mode, *args, **kwargs)
+    monkeypatch.setattr(builtins, "open", _bad_fai_open)
+    r_m = _FastFastaReader(str(fa_m))
+    try:
+        assert r_m._fai == {}
+        assert r_m.read_slice_bytes("chr1", 10, 90, upper=True) == seq[10:90].encode("ascii")
+    finally:
+        r_m.close()
+
+
+def test_v0142_tiled_giant_span_cpp_matches_python_reference_and_bounds_ram():
+    """Verify intaglio_score_element_cands_chrom handles a >1 MiB single merged span via <=1 MiB tiling
+    with < 1e-10 parity against pure Python reference AND strictly bounded prefix-sum RSS (< 64 MB on 24 Mb span)."""
+    import ctypes
+    from intaglio._native import get_native_lib
+    from intaglio.differential import _score_element_cands_py
+
+    lib = get_native_lib()
+    if lib is None or not hasattr(lib, "intaglio_score_element_cands_chrom"):
+        pytest.skip("Native C++20 core unavailable")
+    rng = np.random.default_rng(1423)
+    L = 2_400_000
+    seq = "".join(rng.choice(list("ACGT"), size=L)).encode("ascii")
+    span_arr = np.frombuffer(seq, dtype=np.uint8)
+    lk = rng.normal(0.0, 0.4, size=1 << 14).astype(np.float64)
+    starts = np.linspace(50_000, 2_300_000, 12, dtype=np.int64)
+    c_sp = np.zeros(12, dtype=np.int32)
+    c_es = starts; c_ee = starts + 400
+    c_ss = starts + 100; c_se = starts + 300
+    c_fs = starts - 5_000; c_fe = starts + 5_400
+    sp_gs = np.array([0], dtype=np.int64)
+    sp_offs = np.array([0], dtype=np.int64)
+    sp_lens = np.array([L], dtype=np.int64)
+    out_b = np.ones(12, dtype=np.float64)
+    out_m = np.ones(12, dtype=np.float64)
+    lib.intaglio_score_element_cands_chrom(
+        span_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ctypes.c_int64(L),
+        sp_gs.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        sp_offs.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        sp_lens.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), ctypes.c_int32(1),
+        c_sp.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        c_es.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), c_ee.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        c_ss.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), c_se.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        c_fs.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), c_fe.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ctypes.c_int32(12),
+        lk.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), ctypes.c_int32(7), ctypes.c_int32(11),
+        out_b.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), out_m.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    py_b, py_m = _score_element_cands_py(seq, sp_gs, sp_offs, sp_lens, c_sp, c_es, c_ee, c_ss, c_se, c_fs, c_fe, lk, 7, 11)
+    assert float(np.max(np.abs(out_b - py_b))) < 1e-10
+    assert float(np.max(np.abs(out_m - py_m))) == 0.0
+
+    # Linux VmHWM bound check on a 24-Mb single merged span (untiled v0.14.1 spikes ~275 MB; tiled <= 20 MB!)
+    if os.path.exists("/proc/self/status"):
+        L2 = 24_000_000
+        big_arr = np.full(L2, ord("A"), dtype=np.uint8)
+        def _vm():
+            for ln in Path("/proc/self/status").read_text().splitlines():
+                if ln.startswith("VmHWM:"): return int(ln.split()[1]) / 1024.0
+            return 0.0
+        vm0 = _vm()
+        c_sp2 = np.zeros(2, dtype=np.int32)
+        c_es2 = np.array([50_000, 23_000_000], dtype=np.int64); c_ee2 = c_es2 + 300
+        c_ss2 = c_es2 + 50; c_se2 = c_es2 + 250
+        c_fs2 = c_es2 - 5_000; c_fe2 = c_ee2 + 5_000
+        sp_gs2 = np.array([0], dtype=np.int64); sp_offs2 = np.array([0], dtype=np.int64); sp_lens2 = np.array([L2], dtype=np.int64)
+        ob2 = np.ones(2, dtype=np.float64); om2 = np.ones(2, dtype=np.float64)
+        lib.intaglio_score_element_cands_chrom(
+            big_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ctypes.c_int64(L2),
+            sp_gs2.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), sp_offs2.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            sp_lens2.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), ctypes.c_int32(1),
+            c_sp2.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            c_es2.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), c_ee2.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            c_ss2.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), c_se2.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            c_fs2.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), c_fe2.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            ctypes.c_int32(2), lk.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), ctypes.c_int32(7), ctypes.c_int32(11),
+            ob2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), om2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+        assert (_vm() - vm0) < 64.0, f"Tiled 24-Mb giant span exceeded 64 MB RAM delta: {_vm() - vm0:.1f} MB"
