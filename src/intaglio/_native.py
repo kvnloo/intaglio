@@ -22,6 +22,14 @@ except Exception:
 
 @contextlib.contextmanager
 def _single_thread_blas():
+    """Reference-counted single-thread BLAS scope across concurrent Python threads.
+
+    Uses ``ThreadpoolController`` with ``clear_controlling_thread(force=True)`` for
+    ``threadpoolctl`` 3.6–3.8 pthreads OpenBLAS compatibility. Caveats shared with
+    save-and-restore limiters: if external code exits its own ``threadpool_limits(1)``
+    while an INTAGLIO scope remains open in another thread, BLAS stays at 1 thread;
+    with OpenMP-backed OpenBLAS builds, thread limits are per-thread.
+    """
     global _BLAS_SINGLE_THREAD_DEPTH, _BLAS_SAVED_THREADS
     if not _HAVE_THREADPOOLCTL or _BLAS_CONTROLLER is None:
         yield

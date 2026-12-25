@@ -241,7 +241,7 @@ def _is_start_sorted(frags_mm: np.ndarray, check_chunk: int = 4_000_000) -> bool
 
 
 def _iter_dedup_shard_chunks(frags_mm: np.ndarray, lib, chunk_rows: int = 4_000_000):
-    """Yield copied unique 96-bit (start, end, cell_id) chunks (~137 MB NumPy peak on 40M sorted rows)."""
+    """Yield copied unique 96-bit (start, end, cell_id) chunks (~137 MB NumPy peak on 40M sorted rows; unsorted >4M-row shards fall back to a full-shard single-pass load)."""
     from .footprinting import _dedup_frags_96bit
     n_raw = int(frags_mm.shape[0])
     if n_raw == 0:

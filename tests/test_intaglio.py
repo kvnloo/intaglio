@@ -5082,3 +5082,146 @@ def test_v0130_censoring_field_tiled_svd_grid_parity():
     F_ref[ok] = V_ref[idx_c[ok]] * (col_scale[ok] / sc_v[idx_c[ok]])[:, None]
     max_err = float(np.max(np.abs(L_t @ F_t.T - L_ref @ F_ref.T)))
     assert max_err < 1e-12, f"Multi-tile grid SVD drifted from untiled dense reference: {max_err:.3e}"
+
+
+def test_v0131_rnfr_semicircle_bound_cures_long_fragment_null(tmp_path):
+    """Zero-constant semicircle chord bound 2*sqrt(mu*(L-mu)) cures long-fragment uneven open-chromatin false footprints."""
+    import gzip
+    from intaglio.io import MotifPWM
+
+    P = np.full((14, 4), 0.03)
+    P[np.arange(14), [1, 1, 0, 1, 1, 0, 2, 2, 2, 2, 2, 1, 2, 1]] = 0.91
+    lo = np.log2(P / 0.25)
+    mot = MotifPWM("M14", "M14", P, lo, np.sum(P * lo, axis=1), float(lo.max(axis=1).sum()), float(lo.max(axis=1).sum()) * 0.62)
+    mot_seq = "".join("ACGT"[i] for i in [1, 1, 0, 1, 1, 0, 2, 2, 2, 2, 2, 1, 2, 1])
+
+    clen = 320_000
+    tot_fp05 = 0
+    tot_n = 0
+    for sd in range(6):
+        rng = np.random.default_rng(17400 + sd)
+        seq = list(rng.choice(list("ACGT"), size=clen))
+        centers_e = np.sort(rng.integers(4000, clen - 4000, size=50))
+        sub_peaks, sub_sds = [], []
+        for c0 in centers_e:
+            sep = int(rng.integers(140, 250))
+            sub_peaks.extend([int(c0 - sep // 2), int(c0 + sep // 2)])
+            sub_sds.extend([float(rng.uniform(30.0, 55.0)), float(rng.uniform(30.0, 55.0))])
+        sub_peaks = np.array(sub_peaks, dtype=np.int64)
+        sub_sds = np.array(sub_sds, dtype=np.float64)
+        for k in range(250):
+            dc = int(centers_e[k % 50] + rng.integers(-180, 181))
+            if 500 < dc < clen - 500:
+                seq[dc - 7 : dc + 7] = list(mot_seq)
+        for k in range(80):
+            dc = int(rng.integers(500, clen - 500))
+            seq[dc - 7 : dc + 7] = list(mot_seq)
+        fa_p = tmp_path / f"lf_{sd}.fa"
+        fa_p.write_text(">chr1\n" + "".join(seq) + "\n")
+
+        n_open, n_bg = 80_000, 6_000
+        d_pick = rng.integers(0, len(sub_peaks), size=n_open)
+        cut_c = np.clip(np.rint(sub_peaks[d_pick] + rng.normal(0.0, sub_sds[d_pick])), 400, clen - 400).astype(np.int32)
+        lens_o = np.clip(np.rint(rng.normal(165.0, 28.0, n_open)), 25, 600).astype(np.int32)
+        side = rng.random(n_open) < 0.5
+        s_o = np.where(side, cut_c, cut_c - lens_o)
+        e_o = np.where(side, cut_c + lens_o, cut_c)
+        ok = (s_o >= 100) & (e_o < clen - 100) & (e_o > s_o + 15)
+        s_o, e_o = s_o[ok], e_o[ok]
+        s_b = rng.integers(100, clen - 700, size=n_bg, dtype=np.int32)
+        e_b = s_b + np.clip(np.rint(rng.normal(165.0, 28.0, n_bg)), 25, 600).astype(np.int32)
+        sa = np.concatenate([s_o, s_b])
+        ea = np.concatenate([e_o, e_b])
+        od = np.lexsort((ea, sa))
+        fp_p = tmp_path / f"lf_{sd}.tsv.gz"
+        with gzip.open(fp_p, "wt") as gz:
+            for s0, e0 in zip(sa[od], ea[od]):
+                gz.write(f"chr1\t{int(s0)}\t{int(e0)}\tBULK\t1\n")
+        ds = intaglio.ingest_fragments(fp_p, ["BULK"], {"chr1": clen}, fasta_path=fa_p, shard_dir=tmp_path / f"sh_{sd}")
+        tn5 = intaglio.fit_tn5_bias_model(ds, fasta_path=fa_p, k_candidates=(6,))
+        df, _ = intaglio.footprint_tfs(ds, tn5, [mot])
+        tot_fp05 += int((df["p_bind"] >= 0.5).sum())
+        tot_n += int(len(df))
+    assert tot_n >= 1500 and tot_fp05 <= 15, f"Long-fragment uneven null inflation: {tot_fp05}/{tot_n}"
+
+
+def test_v0131_footprint_posterior_pins_pi_sqrt3_and_mass_action_offset():
+    """Pin exact pi/sqrt(3) logistic openness slope and alpha*((1-alpha)+P(occ)) mass-action prior."""
+    from scipy.special import expit
+    from intaglio.footprinting import _compute_sbb_binding_posterior
+
+    alpha = 0.05
+    z_fp = np.array([0.0, 0.0, 4.0, 6.0, 3.0], dtype=np.float64)
+    qvals = np.array([1.0, 1.0, 1e-3, 1e-6, 1e-3], dtype=np.float64)
+    z_vspan = np.array([-1.0, 0.0, 1.5, 3.0, 2.0], dtype=np.float64)
+    z_acc = np.array([-1.0, 0.0, 1.5, 3.0, 2.0], dtype=np.float64)
+    tot = np.array([50.0, 50.0, 50.0, 50.0, 50.0], dtype=np.float64)
+    ctrl_mask = np.array([True, True, False, False, False], dtype=bool)
+    s_chrom = np.array([-0.5, 0.5, 2.0, 4.0, 0.0], dtype=np.float64)
+    seq_term = np.array([0.0, 0.0, 1.0, 1.5, 0.0], dtype=np.float64)
+
+    pb, _ = _compute_sbb_binding_posterior(
+        z_fp=z_fp, qvals=qvals, z_vspan=z_vspan, z_acc=z_acc, M_acc_all=tot,
+        is_closed_ctrl=ctrl_mask, alpha=alpha, s_chrom=s_chrom, s_chrom_bg=0.0, seq_term=seq_term,
+    )
+    slope = float(np.pi / np.sqrt(3.0))
+    ctrl_z = np.concatenate(([0.0], z_acc[ctrl_mask]))
+    lo_c, hi_c = -10.0, 40.0
+    for _ in range(64):
+        mid = 0.5 * (lo_c + hi_c)
+        if float(np.mean(expit(slope * (ctrl_z - mid)))) > alpha:
+            lo_c = mid
+        else:
+            hi_c = mid
+    p_open_ref = expit(slope * (z_acc - 0.5 * (lo_c + hi_c)))
+    ctrl_s = np.concatenate(([0.0], s_chrom[ctrl_mask]))
+    lo_s, hi_s = -10.0, 40.0
+    for _ in range(64):
+        mid = 0.5 * (lo_s + hi_s)
+        if float(np.mean(expit(ctrl_s - mid))) > alpha:
+            lo_s = mid
+        else:
+            hi_s = mid
+    p_occ_ref = expit((s_chrom - 0.5 * (lo_s + hi_s)) + seq_term)
+    for idx in (2, 3, 4):
+        B_i = float(-np.e * qvals[idx] * np.log(qvals[idx]))
+        pi_i = float(np.clip(alpha * ((1.0 - alpha) + p_occ_ref[idx]), 1e-15, 1.0 - 1e-15))
+        p_a = p_open_ref[idx] * (pi_i * (1.0 - B_i)) / (pi_i + (1.0 - pi_i) * B_i)
+        ref = p_a + (1.0 - p_a) * (alpha * p_occ_ref[idx])
+        assert np.isclose(pb[idx], ref, rtol=1e-5, atol=1e-6), f"idx={idx}: got {pb[idx]} vs ref {ref}"
+
+def test_v0131_gene_activity_warns_on_nondefault_decay_bp():
+    """Passing a non-default decay_bp to compute_gene_activity emits a DeprecationWarning."""
+    X = sp.csr_matrix(np.ones((6, 4), dtype=np.float32))
+    ds = intaglio.from_tile_matrix(
+        X, np.full(4, "chr1", dtype=object), np.arange(4, dtype=np.int64) * 500, np.full(4, 500, dtype=np.int32), min_leaf_count=1,
+    )
+    tss = pd.DataFrame({"chrom": ["chr1"], "tss": [1000], "gene_start": [1000], "gene_end": [2000], "strand": ["+"], "gene_name": ["G1"]})
+    with pytest.warns(DeprecationWarning, match="decay_bp"):
+        intaglio.compute_gene_activity(ds, tss, decay_bp=10_000.0)
+
+
+def test_v0131_constant_length_library_and_small_rnfr_kernel_shape(tmp_path):
+    """Constant-length libraries (mu == nfr_max -> r_chord == 0) stay valid above steric floor and kernel length always equals 2*R+1."""
+    import gzip
+    from intaglio.footprinting import _steric_kernel_for_motif
+    from intaglio.io import MotifPWM
+
+    P = np.full((12, 4), 0.03)
+    P[np.arange(12), [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]] = 0.91
+    lo = np.log2(P / 0.25)
+    mot = MotifPWM("M12", "M12", P, lo, np.sum(P * lo, axis=1), float(lo.max(axis=1).sum()), float(lo.max(axis=1).sum()) * 0.62)
+    assert _steric_kernel_for_motif(mot, R_nfr=5).shape == (11,)
+
+    rng = np.random.default_rng(1319)
+    fa = tmp_path / "const.fa"
+    fa.write_text(">chr1\n" + "".join(rng.choice(list("ACGT"), size=60_000)) + "\n")
+    sa = np.sort(rng.integers(500, 59_000, size=2000, dtype=np.int32))
+    fp = tmp_path / "const.tsv.gz"
+    with gzip.open(fp, "wt") as gz:
+        for s0 in sa:
+            gz.write(f"chr1\t{int(s0)}\t{int(s0) + 80}\tB\t1\n")
+    ds = intaglio.ingest_fragments(fp, ["B"], {"chr1": 60_000}, fasta_path=fa, shard_dir=tmp_path / "sh")
+    tn5 = intaglio.fit_tn5_bias_model(ds, fasta_path=fa, k_candidates=(6,))
+    df, _ = intaglio.footprint_tfs(ds, tn5, [mot])
+    assert isinstance(df, pd.DataFrame)

@@ -1145,7 +1145,13 @@ def compute_gene_activity(
     unsupervised tile specificity ``log2(1 + sqrt(n_cells / max(df_j, 1))) >= 1.0`` computed
     strictly from ``dataset.X_leaf``. ``decay_bp`` is retained for API compatibility.
     """
-    _ = decay_bp
+    if decay_bp != 5000.0:
+        warnings.warn(
+            "compute_gene_activity(decay_bp=...) is deprecated and ignored since v0.13.0 "
+            "(gene-body exponential decay was removed in favor of uniform body + promoter specificity weighting).",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     n_cells, n_leaves = dataset.X_leaf.shape
     chr_to_cid = {c: i for i, c in enumerate(dataset.chroms)}
     chr_l = {}

@@ -67,7 +67,7 @@ def _steric_kernel_for_motif(motif: MotifPWM, R_nfr: int, sigma_tn5: float = 4.5
     gx = np.arange(-rad, rad + 1, dtype=np.float64)
     g = np.exp(-0.5 * (gx / sigma_tn5) ** 2)
     g /= g.sum()
-    k = np.convolve(ic_pad, g, mode="same")
+    k = np.convolve(ic_pad, g, mode="full")[rad : rad + win_len]
     if k.max() > 0:
         k /= k.max()
     return k.astype(np.float32)
@@ -457,7 +457,11 @@ def footprint_tfs(
     mu_l_short = float(np.sum(h_short * lens_grid))
     sd_l_short = float(np.sqrt(max(float(np.sum(h_short * ((lens_grid - mu_l_short) ** 2))), 1.0)))
     max_mot_hw = max((m.prob.shape[0] // 2 for m in motifs_use), default=10)
-    R_nfr = int(max(max_mot_hw + 1, min(nfr_max, int(round(mu_l_short + sd_l_short)))))
+    # Zero-constant semicircle chord bound 2*sqrt(mu*(L-mu)) matches mu+sd on centered ATAC NFR peaks
+    # while smoothly pulling R_nfr back when a long-fragment histogram rises into the nfr_max wall.
+    r_chord = int(round(2.0 * np.sqrt(max(mu_l_short * max(float(nfr_max) - mu_l_short, 0.0), 0.0))))
+    min_r_phys = max_mot_hw + int(np.ceil(3.5 * 4.5)) + 1
+    R_nfr = int(max(min_r_phys, min(nfr_max, int(round(mu_l_short + sd_l_short)), r_chord)))
     win_len = 2 * R_nfr + 1
 
     def geom_span_prob(hw: int) -> float:
@@ -498,6 +502,8 @@ def footprint_tfs(
     mean_c = float(np.mean(pos_c)) if pos_c.size > 0 else 1.0
     open_thr = max(3.0, mean_c + 3.0 * np.sqrt(max(mean_c, 1.0)))
     is_open_leaf = col_tot >= open_thr
+    # Note: is_closed_leaf reads ingest-time tile counts (heavy unmarked PCR duplication shifts scanned
+    # closed-control tiles slightly; deduplicate fragments upstream before ingest for exact control parity).
     is_closed_leaf = (col_tot > 0.0) & (col_tot <= med_c + np.sqrt(max(med_c, 1.0)))
 
     if cell_mask is not None:

@@ -454,7 +454,7 @@ class IntaglioEmbedding:
         ``opk_precision`` controls on-disk storage of the query projection matrix ``opk_W``:
         ``"int16"`` (default, per-row symmetric int16, ~1.8x smaller and ~2.1x-2.2x faster than float32
         with exact 0.0 round-trip parity for models fitted in v0.13.0+; legacy float32 files loaded and
-        re-saved at default int16 quantize within ~1e-6), ``"int8"`` (~3.5x-3.6x smaller, ~3.6x-3.8x faster,
+        re-saved at default int16 quantize within ~1e-6), ``"int8"`` (~3.5x-3.6x smaller, ~3.4x-3.6x faster,
         ~0.9995 15-NN Jaccard), or ``"float32"`` (unquantized 32-bit; also required if the file must be
         read by INTAGLIO v0.12.0 or earlier).
         """
