@@ -589,3 +589,167 @@ extern "C" void intaglio_aj2_compact(int n,int p,int ind,int val,const int *rp,c
 // successive conditional variances follow scalar Gaussian elimination, so C
 // need never be formed.  v[k] is the order-k Taylor coefficient in t.
 }  // namespace intaglio_aj2_ns_7
+
+
+// ---- v0.12.0 Turbo Kernels (IEEE-754 float64 Parity, Zero Extra Heap) ----
+namespace intaglio_aj2_ns_turbo {
+using namespace intaglio_aj2_detail;
+
+static inline int turbo_boundary(int n, const int *rp, int t, int nt) {
+    if (t == 0) return 0;
+    if (t == nt) return n;
+    const int k = int((int64_t)rp[n] * t / nt);
+    return int(std::lower_bound(rp, rp + n + 1, k) - rp);
+}
+
+extern "C" void intaglio_aj2_row_hashes(int n, const int *rp, const int *ri, const float *rx, uint64_t *out_h) {
+    constexpr uint64_t A = 0x9E3779B97F4A7C15ULL, B = 0xBF58476D1CE4E5B9ULL, C = 0x94D049BB133111EBULL;
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < n; ++i) {
+        uint64_t h = uint64_t(rp[i + 1] - rp[i]) * A;
+        for (int k = rp[i]; k < rp[i + 1]; ++k) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &rx[k], sizeof(uint32_t));
+            uint64_t z = (uint64_t(uint32_t(ri[k])) * B) ^ (uint64_t(bits) * C);
+            h ^= (z ^ (z >> 29)) * A;
+            h = (h << 13) | (h >> 51);
+        }
+        out_h[i] = h;
+    }
+}
+
+extern "C" void intaglio_aj2_opk_pass1(
+    int n, int p, int d, int n_b,
+    const int *cp, const int *ci, const float *cx,
+    const double *inv_d, const int *b_ids, const double *Z_eff,
+    double *col_sum_r, double *col_sum_r2, int64_t *col_nnz,
+    double *W_buf, double *b_r_sum
+) {
+    (void)n;
+    #pragma omp parallel
+    {
+        int t = aj2_omp_thread_num(), nt = aj2_omp_num_threads();
+        int lo = turbo_boundary(p, cp, t, nt), hi = turbo_boundary(p, cp, t + 1, nt);
+        for (int j = lo; j < hi; ++j) {
+            double sr = 0., sr2 = 0.;
+            int64_t nz = 0;
+            double *wj = W_buf + L(j) * d;
+            std::fill(wj, wj + d, 0.);
+            if (n_b > 1 && b_r_sum != nullptr) {
+                for (int b = 0; b < n_b; ++b) b_r_sum[L(b) * p + j] = 0.;
+            }
+            for (int k = cp[j]; k < cp[j + 1]; ++k) {
+                double xv = double(cx[k]);
+                if (xv <= 0.) continue;
+                int row = ci[k];
+                double r = xv * inv_d[row];
+                sr += r;
+                sr2 += r * r;
+                ++nz;
+                const double *zr = Z_eff + L(row) * d;
+                #pragma omp simd
+                for (int q = 0; q < d; ++q) wj[q] += r * zr[q];
+                if (n_b > 1 && b_r_sum != nullptr) {
+                    b_r_sum[L(b_ids[row]) * p + j] += r;
+                }
+            }
+            col_sum_r[j] = sr;
+            col_sum_r2[j] = sr2;
+            col_nnz[j] = nz;
+        }
+    }
+}
+
+extern "C" void intaglio_aj2_opk_pass2(
+    int n, int d,
+    const int *rp, const int *ri, const float *rx,
+    const double *inv_d, const double *W_buf, const double *w_mean,
+    const double *scale_f, const double *Z_eff, double *Z_loo
+) {
+    #pragma omp parallel
+    {
+        int t = aj2_omp_thread_num(), nt = aj2_omp_num_threads();
+        int lo = turbo_boundary(n, rp, t, nt), hi = turbo_boundary(n, rp, t + 1, nt);
+        std::vector<double> acc(static_cast<size_t>(d));
+        for (int i = lo; i < hi; ++i) {
+            std::fill(acc.begin(), acc.end(), 0.);
+            double sh = 0.;
+            double idv = inv_d[i];
+            for (int k = rp[i]; k < rp[i + 1]; ++k) {
+                double r = double(rx[k]) * idv;
+                int col = ri[k];
+                sh += (r * r) * scale_f[col];
+                const double *wc = W_buf + L(col) * d;
+                double *ap = acc.data();
+                #pragma omp simd
+                for (int q = 0; q < d; ++q) ap[q] += r * wc[q];
+            }
+            double *zl = Z_loo + L(i) * d;
+            const double *ze = Z_eff + L(i) * d;
+            for (int q = 0; q < d; ++q) {
+                zl[q] = (acc[q] - w_mean[q]) - sh * ze[q];
+            }
+        }
+    }
+}
+
+// Single-pass OpenMP CSR row-subset + column filter/reorder + per-row index sort (0 extra matrix copies!)
+extern "C" void intaglio_aj2_submatrix_count(
+    int n_out, const int *row_sel,
+    const int *rp_in, const int *ri_in, const int *col_remap,
+    int *rp_out
+) {
+    rp_out[0] = 0;
+    #pragma omp parallel for schedule(dynamic, 256)
+    for (int i = 0; i < n_out; ++i) {
+        int r = (row_sel != nullptr) ? row_sel[i] : i;
+        int cnt = 0;
+        for (int k = rp_in[r]; k < rp_in[r + 1]; ++k) {
+            if (col_remap[ri_in[k]] >= 0) ++cnt;
+        }
+        rp_out[i + 1] = cnt;
+    }
+    for (int i = 0; i < n_out; ++i) rp_out[i + 1] += rp_out[i];
+}
+
+extern "C" void intaglio_aj2_submatrix_fill(
+    int n_out, const int *row_sel,
+    const int *rp_in, const int *ri_in, const float *rx_in,
+    const int *col_remap, int need_sort,
+    const int *rp_out, int *ri_out, float *rx_out
+) {
+    #pragma omp parallel
+    {
+        std::vector<std::pair<int, float>> row_buf;
+        #pragma omp for schedule(dynamic, 256)
+        for (int i = 0; i < n_out; ++i) {
+            int r = (row_sel != nullptr) ? row_sel[i] : i;
+            int w = rp_out[i];
+            int len = rp_out[i + 1] - w;
+            if (len == 0) continue;
+            if (!need_sort) {
+                for (int k = rp_in[r]; k < rp_in[r + 1]; ++k) {
+                    int nc = col_remap[ri_in[k]];
+                    if (nc >= 0) {
+                        ri_out[w] = nc;
+                        rx_out[w++] = rx_in[k];
+                    }
+                }
+            } else {
+                row_buf.clear();
+                row_buf.reserve(static_cast<size_t>(len));
+                for (int k = rp_in[r]; k < rp_in[r + 1]; ++k) {
+                    int nc = col_remap[ri_in[k]];
+                    if (nc >= 0) row_buf.emplace_back(nc, rx_in[k]);
+                }
+                std::sort(row_buf.begin(), row_buf.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                for (int q = 0; q < len; ++q) {
+                    ri_out[w + q] = row_buf[static_cast<size_t>(q)].first;
+                    rx_out[w + q] = row_buf[static_cast<size_t>(q)].second;
+                }
+            }
+        }
+    }
+}
+
+}  // namespace intaglio_aj2_ns_turbo

@@ -10,7 +10,7 @@ import scipy.sparse as sp
 from scipy.special import expit, gammainc, gammaincc
 from scipy.stats import norm
 
-from ._native import get_native_lib
+from ._native import _blas_lock_if_needed, _single_thread_blas, get_native_lib
 from .fragments import ChromatinDataset
 from .store import CompactChromatinStore
 from .tn5_bias import GC_BINS, _build_gc_partition, _eval_stieltjes_deg2
@@ -174,6 +174,14 @@ def _pooled_permutation_qvalues(
 # Backward-compatible alias
 
 
+def _with_blas_lock(fn):
+    def _wrapped(*args, **kwargs):
+        with _blas_lock_if_needed():
+            return fn(*args, **kwargs)
+    return _wrapped
+
+
+@_with_blas_lock
 def _fit_conditional_gc_p0(
     cnt_A: np.ndarray,
     cnt_B: np.ndarray,
@@ -255,6 +263,7 @@ def _solve_1d_armijo_offset(
     return float(dl)
 
 
+@_with_blas_lock
 def _solve_censored_gc_block(
     l_base_b: np.ndarray,
     c_bin: np.ndarray,
@@ -338,6 +347,7 @@ def _solve_censored_gc_block(
     return eA_d, eB_d, J_exact, None
 
 
+@_with_blas_lock
 def _fit_conditional_gc_p0_paired(
     X_dA: sp.spmatrix,
     X_dAB: sp.spmatrix,
@@ -1047,10 +1057,12 @@ def differential_accessibility(
                     bl = nz_idx_s1[b0:b1]
                     if beta_cap_paired is None or not np.any(beta_cap_paired):
                         g_blk = g_mat_cap[b0:b1]
-                        eA_m = (g_blk @ w_dA_T_s1) * dd_pos
-                        eB_m = (g_blk @ w_dB_T_s1) * dd_neg
+                        with _blas_lock_if_needed():
+                            eA_m = (g_blk @ w_dA_T_s1) * dd_pos
+                            eB_m = (g_blk @ w_dB_T_s1) * dd_neg
                     else:
-                        eta_b = beta_cap_paired[0] + P_leaf[bl] @ beta_cap_paired[1:]
+                        with _blas_lock_if_needed():
+                            eta_b = beta_cap_paired[0] + P_leaf[bl] @ beta_cap_paired[1:]
                         eA_m, eB_m, _, _ = _solve_censored_gc_block(
                             l_cur_cap[b0:b1], c_cur_cap, eta_b, wA_tot_s1, wB_tot_s1,
                             target_nz_cap[b0:b1], cap_C_c, w_dA_T_s1, w_dB_T_s1, need_jac=False,
@@ -1080,8 +1092,9 @@ def differential_accessibility(
                     bb_m = (~c_is_a_eff) & (cell_bin_cap >= 0)
                     wA_b = np.bincount(cell_bin_cap[ba_m], minlength=n_b_cap).astype(np.float64)
                     wB_b = np.bincount(cell_bin_cap[bb_m], minlength=n_b_cap).astype(np.float64)
-                    eA_c = (g_mat_cap @ wA_b) * hA_leaf[nz_cap]
-                    eB_c = (g_mat_cap @ wB_b) * hB_leaf[nz_cap]
+                    with _blas_lock_if_needed():
+                        eA_c = (g_mat_cap @ wA_b) * hA_leaf[nz_cap]
+                        eB_c = (g_mat_cap @ wB_b) * hB_leaf[nz_cap]
                     p0_leaf = np.full(n_leaves, 0.5, dtype=np.float64)
                     p0_leaf[nz_cap] = np.clip(eA_c / np.maximum(eA_c + eB_c, 1e-15), 1e-12, 1.0 - 1e-12)
 
@@ -1164,10 +1177,12 @@ def differential_accessibility(
                                 lu_ok = loc_u[ok_u]
                                 if beta_cap_paired is None or not np.any(beta_cap_paired):
                                     g_iv = g_mat_cap[lu_ok]
-                                    eA_iv = (g_iv @ w_dA_T_s1) * dd_pos
-                                    eB_iv = (g_iv @ w_dB_T_s1) * dd_neg
+                                    with _blas_lock_if_needed():
+                                        eA_iv = (g_iv @ w_dA_T_s1) * dd_pos
+                                        eB_iv = (g_iv @ w_dB_T_s1) * dd_neg
                                 else:
-                                    eta_iv = beta_cap_paired[0] + P_leaf[g_u[ok_u]] @ beta_cap_paired[1:]
+                                    with _blas_lock_if_needed():
+                                        eta_iv = beta_cap_paired[0] + P_leaf[g_u[ok_u]] @ beta_cap_paired[1:]
                                     eA_iv, eB_iv, _, _ = _solve_censored_gc_block(
                                         l_cur_cap[lu_ok], c_cur_cap, eta_iv, wA_tot_s1, wB_tot_s1,
                                         target_nz_cap[lu_ok], cap_C_c, w_dA_T_s1, w_dB_T_s1, need_jac=False,
@@ -1201,7 +1216,7 @@ def differential_accessibility(
                             c_loc = X_iv_AB.indices[r0_i:r1_i]
                             v_loc = X_iv_AB.data[r0_i:r1_i].astype(np.float64)
                             p0_loc = np.clip(expit(float(logit_base_d[d_i]) + lgc_sub[c_loc]), 1e-12, 1.0 - 1e-12)
-                            ea_iv_d[d_i] = float(np.dot(v_loc, p0_loc))
+                            ea_iv_d[d_i] = float(np.sum(v_loc * p0_loc))
                     p0_d = np.where(m_d > 0.0, np.clip(ea_iv_d / np.maximum(m_d, 1e-12), 1e-12, 1.0 - 1e-12), 0.5)
                     logit0 = np.log(p0_d / (1.0 - p0_d))
                     delta = 0.0
@@ -1359,7 +1374,7 @@ def differential_accessibility(
     _omp_t = int(_os_da.environ.get("OMP_NUM_THREADS", "0") or 0)
     _n_w = min(len(mirror_specs), 4, _omp_t if _omp_t > 0 else min(_os_da.cpu_count() or 1, 4))
     if _n_w > 1 and not is_store:
-        with _TPE_da(max_workers=_n_w) as _ex:
+        with _single_thread_blas(), _TPE_da(max_workers=_n_w) as _ex:
             mirror_results = list(_ex.map(_run_one_contrast, mirror_specs))
     else:
         mirror_results = [_run_one_contrast(ms) for ms in mirror_specs]

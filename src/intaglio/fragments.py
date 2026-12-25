@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from ._native import get_native_lib
+from ._native import _single_thread_blas, get_native_lib
 from .store import CompactChromatinStore
 
 SparseLike = Union[sp.csr_matrix, CompactChromatinStore]
@@ -596,7 +596,7 @@ def ingest_samples(
 
     n_w = min(max_workers, len(samples))
     per_sample = [None] * len(samples)
-    with ThreadPoolExecutor(max_workers=n_w) as ex:
+    with _single_thread_blas(), ThreadPoolExecutor(max_workers=n_w) as ex:
         for i, sid, ds_i, s_sub in ex.map(_one, enumerate(samples)):
             per_sample[i] = (sid, ds_i, s_sub)
 
@@ -740,12 +740,24 @@ def _estimate_noise_variance_function(
             nnz_j += np.bincount(idx_nz, minlength=n_feat)
         s_xmu = pi * s_nx
     else:
-        X2 = X_csr.copy()
-        X2.data = X2.data.astype(np.float64) ** 2
-        s_x2 = np.asarray(X2.sum(axis=0)).ravel()
+        s_x2 = np.zeros(n_feat, dtype=np.float64)
+        nnz_j = np.zeros(n_feat, dtype=np.int64)
+        d_arr = X_csr.data
+        i_arr = X_csr.indices
+        step_nnz = 1 << 23
+        for p0 in range(0, d_arr.size, step_nnz):
+            p1 = min(d_arr.size, p0 + step_nnz)
+            ds = d_arr[p0:p1]
+            is_ = i_arr[p0:p1]
+            nz_s = ds != 0
+            if not bool(np.all(nz_s)):
+                ds = ds[nz_s]
+                is_ = is_[nz_s]
+            if ds.size > 0:
+                df64 = ds.astype(np.float64)
+                s_x2 += np.bincount(is_, weights=df64 * df64, minlength=n_feat)
+                nnz_j += np.bincount(is_, minlength=n_feat)
         s_xmu = pi * np.asarray(ni @ X_csr).ravel()
-        idx_nz = X_csr.indices[X_csr.data != 0] if float(X_csr.data.min()) <= 0.0 else X_csr.indices
-        nnz_j = np.bincount(idx_nz, minlength=n_feat)
     if int(nnz_j.sum()) < 20:
         return 1.0, 0.0
     sum_n2 = float(np.sum(ni * ni))
@@ -873,18 +885,25 @@ def from_tile_matrix(
         X_csr.sort_indices()
     if X_csr.nnz > 0:
         d_raw = X_csr.data
-        if (not np.all(np.isfinite(d_raw))) or bool(np.any(d_raw < 0.0)):
-            raise ValueError(
-                "INTAGLIO requires raw non-negative count (fragment, insertion, or binary 0/1) matrices; "
-                "received negative or non-finite values. Pass raw counts instead."
-            )
-        if bool(np.any(np.abs(d_raw.astype(np.float64) - np.rint(d_raw.astype(np.float64))) > 1e-4)):
-            raise ValueError(
-                "INTAGLIO requires raw non-negative count (fragment, insertion, or binary 0/1) matrices; "
-                "received non-integer continuous float values (such as log1p-normalized or TF-IDF entries). "
-                "Pass raw integer counts instead."
-            )
-        if float(d_raw.min()) == 0.0:
+        has_zero = False
+        step_chk = 1 << 22
+        for p0 in range(0, d_raw.size, step_chk):
+            sl = d_raw[p0 : p0 + step_chk]
+            if (not np.all(np.isfinite(sl))) or bool(np.any(sl < 0.0)):
+                raise ValueError(
+                    "INTAGLIO requires raw non-negative count (fragment, insertion, or binary 0/1) matrices; "
+                    "received negative or non-finite values. Pass raw counts instead."
+                )
+            sl64 = sl.astype(np.float64, copy=False)
+            if bool(np.any(np.abs(sl64 - np.rint(sl64)) > 1e-4)):
+                raise ValueError(
+                    "INTAGLIO requires raw non-negative count (fragment, insertion, or binary 0/1) matrices; "
+                    "received non-integer continuous float values (such as log1p-normalized or TF-IDF entries). "
+                    "Pass raw integer counts instead."
+                )
+            if float(sl.min()) == 0.0:
+                has_zero = True
+        if has_zero:
             X_csr.eliminate_zeros()
     n_cells, n_feat = X_csr.shape
     bc_arr = np.array([f"cell_{i}" for i in range(n_cells)], dtype=str) if barcodes is None else np.asarray(barcodes, dtype=str)
@@ -902,8 +921,6 @@ def from_tile_matrix(
     if not np.any(keep):
         keep = col_tot > 0
 
-    if not bool(np.all(keep)):
-        X_csr = X_csr[:, keep].tocsr()
     chr_arr = chr_arr[keep]
     st_arr = st_arr[keep]
     wd_arr = wd_arr[keep]
@@ -915,8 +932,46 @@ def from_tile_matrix(
 
     order = np.lexsort((wd_arr, st_arr, cid_arr))
     source_col_idx = np.flatnonzero(keep)[order].astype(np.int32)
-    if order.size > 1 and not bool(np.all(order[:-1] <= order[1:])):
-        X_csr = X_csr[:, order].tocsr()
+    need_filter = not bool(np.all(keep))
+    need_reorder = bool(order.size > 1 and not bool(np.all(order[:-1] <= order[1:])))
+    if need_filter or need_reorder:
+        lib_ftm = get_native_lib()
+        if (
+            lib_ftm is not None
+            and hasattr(lib_ftm, "intaglio_aj2_submatrix_fill")
+            and (n_cells + n_feat <= np.iinfo(np.int32).max)
+            and (X_csr.nnz <= np.iinfo(np.int32).max)
+        ):
+            if X_csr.indptr.dtype != np.int32:
+                X_csr.indptr = X_csr.indptr.astype(np.int32, copy=False)
+            if X_csr.indices.dtype != np.int32:
+                X_csr.indices = X_csr.indices.astype(np.int32, copy=False)
+            col_remap = np.full(n_feat, -1, dtype=np.int32)
+            col_remap[source_col_idx] = np.arange(source_col_idx.size, dtype=np.int32)
+            rp_out = np.empty(n_cells + 1, dtype=np.int32)
+            lib_ftm.intaglio_aj2_submatrix_count(
+                n_cells, 0,
+                int(X_csr.indptr.ctypes.data), int(X_csr.indices.ctypes.data),
+                int(col_remap.ctypes.data), int(rp_out.ctypes.data),
+            )
+            nnz_out = int(rp_out[n_cells])
+            ri_out = np.empty(nnz_out, dtype=np.int32)
+            rx_out = np.empty(nnz_out, dtype=np.float32)
+            lib_ftm.intaglio_aj2_submatrix_fill(
+                n_cells, 0,
+                int(X_csr.indptr.ctypes.data), int(X_csr.indices.ctypes.data), int(X_csr.data.ctypes.data),
+                int(col_remap.ctypes.data), 1 if need_reorder else 0,
+                int(rp_out.ctypes.data), int(ri_out.ctypes.data), int(rx_out.ctypes.data),
+            )
+            del X_csr
+            X_csr = sp.csr_matrix((rx_out, ri_out, rp_out), shape=(n_cells, source_col_idx.size), copy=False)
+            X_csr.has_canonical_format = True
+            del col_remap, rp_out, ri_out, rx_out
+        else:
+            if need_filter:
+                X_csr = X_csr[:, keep].tocsr()
+            if need_reorder:
+                X_csr = X_csr[:, order].tocsr()
     cid_arr = cid_arr[order]
     st_arr = st_arr[order].astype(np.int64)
     wd_arr = wd_arr[order].astype(np.int32)
@@ -1165,8 +1220,9 @@ def from_fragments_fast(
     """Fast parallel BGZF direct count-only fragment reader for the embedding path.
 
     Decompresses BGZF blocks in parallel via OpenMP + standard zlib with int64 CSR indptr
-    (safe above 2^31-1 nonzeros). Note on RAM: reads the compressed BGZF file plus retained
-    fragment triplets into RAM (~1x compressed file size + 12 bytes per retained fragment).
+    (safe above 2^31-1 nonzeros). Streams compressed BGZF blocks through a bounded 8 MiB
+    sliding pread window instead of buffering the full compressed file in RAM; decoded
+    retained fragment triplets (~12 bytes each) remain in RAM during binning.
     Deliberately skips fragment shards, GC moments, diploid allelic collision counts
     (``cell_collisions`` and ``doublet_collision_z`` are set to 0), and motif features; use
     ``ingest_fragments()`` / ``from_fragments()`` for doublet scoring, elements, or footprinting.
@@ -1266,24 +1322,39 @@ def from_fragments_fast(
         n_cells = len(bc_list)
         rp = np.empty(n_cells + 1, dtype=np.int64)
         ri = np.empty(nnz, dtype=np.int32)
-        rx = np.empty(nnz, dtype=np.int32)
+        has_f32_cp = hasattr(lib, "intaglio_bgzf_copy_events_f32")
+        rx = np.empty(nnz, dtype=np.float32 if has_f32_cp else np.int32)
         l_chrom = np.empty(n_leaves, dtype=np.int32)
         l_start = np.empty(n_leaves, dtype=np.int64)
         cell_depth = np.empty(n_cells, dtype=np.int64)
-        lib.intaglio_bgzf_copy_events(
-            handle,
-            rp.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            ri.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            rx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            l_chrom.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            l_start.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            cell_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-        )
+        if has_f32_cp:
+            lib.intaglio_bgzf_copy_events_f32(
+                handle,
+                rp.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                ri.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                rx.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                l_chrom.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                l_start.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                cell_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            )
+        else:
+            lib.intaglio_bgzf_copy_events(
+                handle,
+                rp.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                ri.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                rx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                l_chrom.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                l_start.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                cell_depth.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            )
     finally:
         lib.intaglio_bgzf_free_events(handle)
 
     indptr = rp.astype(np.int32) if nnz <= np.iinfo(np.int32).max else rp
-    X_leaf = sp.csr_matrix((rx.astype(np.float32), ri, indptr), shape=(n_cells, n_leaves))
+    del rp
+    rx_f32 = rx if rx.dtype == np.float32 else rx.astype(np.float32)
+    del rx
+    X_leaf = sp.csr_matrix((rx_f32, ri, indptr), shape=(n_cells, n_leaves), copy=False)
     X_leaf.has_canonical_format = True
     return ChromatinDataset(
         X_leaf=X_leaf,

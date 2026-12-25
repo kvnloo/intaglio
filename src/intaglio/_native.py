@@ -2,6 +2,46 @@
 from __future__ import annotations
 
 import ctypes
+import contextlib
+import threading
+
+# Thread-pool safety guard: serialize concurrent Python-thread dense BLAS entries with
+# _BLAS_LOCK and a 1-thread BLAS scope to prevent shared BLAS thread-pool contention and
+# non-determinism across thread counts even when threadpoolctl is not installed.
+_BLAS_LOCK = threading.RLock()
+_BLAS_SINGLE_THREAD_DEPTH = 0
+try:
+    from threadpoolctl import threadpool_limits as _threadpool_limits  # type: ignore
+    _HAVE_THREADPOOLCTL = True
+except Exception:
+    _threadpool_limits = None
+    _HAVE_THREADPOOLCTL = False
+
+
+@contextlib.contextmanager
+def _single_thread_blas():
+    global _BLAS_SINGLE_THREAD_DEPTH
+    if not _HAVE_THREADPOOLCTL or _threadpool_limits is None:
+        yield
+        return
+    with _threadpool_limits(limits=1, user_api="blas"):
+        with _BLAS_LOCK:
+            _BLAS_SINGLE_THREAD_DEPTH += 1
+        try:
+            yield
+        finally:
+            with _BLAS_LOCK:
+                _BLAS_SINGLE_THREAD_DEPTH -= 1
+
+
+@contextlib.contextmanager
+def _blas_lock_if_needed():
+    if _HAVE_THREADPOOLCTL and _BLAS_SINGLE_THREAD_DEPTH > 0:
+        yield
+        return
+    with _BLAS_LOCK:
+        yield
+
 import hashlib
 import os
 import shutil
@@ -78,8 +118,19 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
                 ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
             ]
             lib.intaglio_bgzf_copy_events.restype = None
+            if hasattr(lib, "intaglio_bgzf_copy_events_f32"):
+                lib.intaglio_bgzf_copy_events_f32.argtypes = [
+                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
+                ]
+                lib.intaglio_bgzf_copy_events_f32.restype = None
             lib.intaglio_bgzf_free_events.argtypes = [ctypes.c_void_p]
             lib.intaglio_bgzf_free_events.restype = None
+
+    if hasattr(lib, "intaglio_dedup_frags_inplace"):
+        lib.intaglio_dedup_frags_inplace.argtypes = [c_i32_p, ctypes.c_int64]
+        lib.intaglio_dedup_frags_inplace.restype = ctypes.c_int64
 
     lib.intaglio_rivera_walther_scan.argtypes = [
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
@@ -164,6 +215,11 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
             ("intaglio_aj2_transpose", [ci, ci, vp, vp, vp, vp, vp, vp], None),
             ("intaglio_aj2_rowsums", [ci, vp, vp, vp, vp, vp, vp], None),
             ("intaglio_aj2_compact", [ci, ci, ci, ci, vp, vp, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_row_hashes", [ci, vp, vp, vp, vp], None),
+            ("intaglio_aj2_opk_pass1", [ci, ci, ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_opk_pass2", [ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_submatrix_count", [ci, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_submatrix_fill", [ci, vp, vp, vp, vp, vp, ci, vp, vp, vp], None),
         ]
         for fname, argt, rest in _aj2_map:
             fn = getattr(lib, fname)

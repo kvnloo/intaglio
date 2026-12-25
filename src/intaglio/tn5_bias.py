@@ -352,7 +352,8 @@ def fit_tn5_bias_model(
             continue
         # Deterministic strided cap at 5M frags/chrom keeps peak RAM <200 MB even on 1M-cell chr1 (850M frags!)
         step = max(1, frags_mm.shape[0] // max_frags_per_chrom)
-        frags = np.ascontiguousarray(frags_mm[::step], dtype=np.int32)
+        from .footprinting import _dedup_frags_96bit
+        frags = _dedup_frags_96bit(np.ascontiguousarray(frags_mm[::step], dtype=np.int32), lib)
         clen = int(dataset.chrom_lengths[cname])
         seq_bytes = str(fa[cname][:clen]).encode("ascii")
         seq_arr = np.frombuffer(seq_bytes, dtype=np.uint8)

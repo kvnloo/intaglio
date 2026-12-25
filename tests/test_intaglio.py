@@ -4432,3 +4432,281 @@ def test_v0110_darwin_dylib_loader_resolution(monkeypatch, tmp_path):
     lib2 = NAT.get_native_lib(compile_if_missing=True)
     assert lib2 is sentinel
     assert any(n.startswith("libintaglio_core_") and n.endswith(".dylib") for n in seen_cache), f"Expected cached .dylib probe, saw {seen_cache}"
+
+
+def test_v0120_turbo_multicomp_grid_and_empty_lowrank_parity(tmp_path):
+    """Multi-component / grid censoring / QR-OPK parity and zero-column _compress_lowrank guard."""
+    import intaglio._aj2_core as _aj2
+
+    # 1. Zero-column _compress_lowrank returns empty factors cleanly without crashing BLAS dgemm
+    L0, V0, st0 = _aj2._compress_lowrank(np.empty((20, 0), dtype=np.float64), np.ones(20), np.ones((20, 1)) / np.sqrt(20.0))
+    assert L0.shape == (20, 0) and V0.shape == (0, 0) and st0["rank"] == 0
+
+    # 2. Multi-component + duplicate-row + binary ubiquitous-column ("grid" / "thin") + batch OPK transform parity
+    rng = np.random.default_rng(2026)
+    N, P = 420, 1200
+    rates = np.full((N, P), 0.03)
+    rates[:140, :300] = 0.65
+    rates[140:280, 300:600] = 0.70
+    rates[280:418, 600:900] = 0.60
+    X = rng.poisson(rates).astype(np.int32)
+    X[5:15] = X[:10]          # exact duplicate rows
+    X[418:, :] = 0
+    X[418, 1198] = 3          # tiny disconnected 2-cell component
+    X[419, 1198] = 4
+    ch = np.array(["chr1"] * 600 + ["chr2"] * 600, dtype=object)
+    st = np.tile(np.arange(600, dtype=np.int64) * 500, 2)
+    wi = np.full(P, 500, dtype=np.int32)
+    batch = np.tile(["B0", "B1", "B2"], N // 3)
+
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(X), ch, st, wi, min_leaf_count=1)
+    emb = intaglio.fit_embedding(ds, batch_labels=batch, seed=0)
+    assert emb.k_star >= 2
+    Zq_all = emb.transform(sp.csr_matrix(X)[:25])
+    Zq_one = np.vstack([emb.transform(sp.csr_matrix(X)[i : i + 1]) for i in range(25)])
+    assert float(np.max(np.abs(Zq_all - Zq_one))) < 1e-6
+
+
+def test_v0120_pcr_duplicate_stack_naked_dna_footprinting_null(tmp_path):
+    """Unmarked 25x PCR-jackpot duplicate stacks on pure Tn5-bias naked DNA produce 0 false p_bind>=0.5 calls (fails on HEAD~1)."""
+    rng = np.random.default_rng(707)
+    b2i = {"A": 0, "C": 1, "G": 2, "T": 3}
+    chrom_len = 400_000
+    seq_arr = rng.choice(list("ACGT"), size=chrom_len)
+
+    prob_m = np.full((12, 4), 0.03, dtype=np.float64)
+    cons_idx = [1, 2, 0, 3, 1, 2, 2, 1, 3, 0, 2, 1]
+    for j, b in enumerate(cons_idx):
+        prob_m[j, b] = 0.91
+    lo_m = np.log2(prob_m / 0.25)
+    from intaglio.footprinting import MotifPWM, compute_exact_pwm_threshold
+    mot = MotifPWM("PCRMOT", "PCRMOT", prob_m, lo_m, np.sum(prob_m * lo_m, axis=1), float(lo_m.max(1).sum()), compute_exact_pwm_threshold(lo_m, pvalue=5e-4))
+    cons_str = "".join("ACGT"[b] for b in cons_idx)
+
+    # Plant 40 motif consensus sites across chr1 on pure naked DNA (ZERO TF steric protection — 100% unbound!)
+    jackpot_ctrs = np.arange(10_000, 10_000 + 40 * 9_000, 9_000)
+    for c in jackpot_ctrs:
+        seq_arr[c - 6 : c + 6] = list(cons_str)
+
+    fa_p = tmp_path / "pcr_null.fa"
+    fa_p.write_text(">chr1\n" + "".join(seq_arr) + "\n")
+
+    kmer_bias = np.exp(rng.normal(0.0, 0.55, size=4096))
+    idx_b = np.array([b2i[c] for c in seq_arr], dtype=np.int32)
+    code6 = np.zeros(chrom_len, dtype=np.int32)
+    for off in range(6):
+        code6[3 : chrom_len - 3] = (code6[3 : chrom_len - 3] << 2) | idx_b[off : chrom_len - 6 + off]
+    rate = kmer_bias[code6].copy()
+    rate[:400] = 0.0
+    rate[-400:] = 0.0
+    prob = rate / rate.sum()
+
+    # Draw 45,000 unique naked-DNA molecules strictly from Tn5 bias (0% TF protection!)
+    n_unique = 45_000
+    cuts = rng.choice(chrom_len, size=n_unique, replace=True, p=prob)
+    lens = rng.integers(55, 130, size=n_unique)
+    starts = np.clip(cuts - 4, 0, chrom_len - 150)
+    ends = starts + lens
+
+    # Simulate localized 25x unmarked PCR jackpot duplicate stacks around the 40 unbound motif loci
+    in_jackpot = np.zeros(n_unique, dtype=bool)
+    for c in jackpot_ctrs:
+        in_jackpot |= (np.abs(starts - c) <= 180)
+    mult = np.where(in_jackpot, 25, 1)
+    s_pcr = np.repeat(starts, mult)
+    e_pcr = np.repeat(ends, mult)
+    ord_f = np.lexsort((e_pcr, s_pcr))
+    frag_p = tmp_path / "pcr_jackpot.fragments.tsv.gz"
+    import gzip as _gz
+    with _gz.open(frag_p, "wt") as gz:
+        for s, e in zip(s_pcr[ord_f], e_pcr[ord_f]):
+            gz.write(f"chr1\t{int(s)}\t{int(e)}\tBULK\t1\n")
+
+    ds = intaglio.ingest_fragments(frag_p, ["BULK"], {"chr1": chrom_len}, fasta_path=fa_p, shard_dir=tmp_path / "sh_pcr")
+    tn5 = intaglio.fit_tn5_bias_model(ds, fasta_path=fa_p, k_candidates=(6,))
+    fp_df, _ = intaglio.footprint_tfs(ds, tn5, [mot])
+    assert len(fp_df) >= 35
+    assert int((fp_df["p_bind"] >= 0.5).sum()) == 0
+
+
+def test_v0120_blas_serialization_and_unsorted_pcr_dedup(monkeypatch, tmp_path):
+    """Verify threaded DA runs 1-thread BLAS when threadpoolctl is active and serializes via _BLAS_LOCK when unavailable."""
+    import gzip
+    import threading
+    import time as _time
+    import intaglio._native as _nat
+
+    ds_da, labels_da, _, _, _ = _make_synthetic_tile_dataset(
+        n_cells=320, n_bins=1600, gc_skew_strength=1.1, depth_spread_10x=True, n_types=2, seed=444
+    )
+
+    # 1a. When threadpoolctl is installed, verify worker BLAS pools are capped at 1 thread during concurrent mirrors
+    if _nat._HAVE_THREADPOOLCTL:
+        from threadpoolctl import threadpool_info
+        seen_blas_threads = []
+        orig_solve_a = np.linalg.solve
+
+        def _check_1t_solve(*a, **kw):
+            if threading.current_thread() is not threading.main_thread():
+                for info in threadpool_info():
+                    if info.get("user_api") == "blas":
+                        seen_blas_threads.append(int(info.get("num_threads", 1)))
+            return orig_solve_a(*a, **kw)
+
+        np.linalg.solve = _check_1t_solve
+        try:
+            da_tp = intaglio.differential_accessibility(ds_da, group_a=(labels_da == 0), n_mirrors=8, seed=0)
+        finally:
+            np.linalg.solve = orig_solve_a
+        assert len(da_tp) > 0
+        if seen_blas_threads:
+            assert max(seen_blas_threads) == 1, f"Expected 1-thread BLAS inside DA workers, got {seen_blas_threads}"
+
+    # 1b. When threadpoolctl is unavailable, verify fallback _BLAS_LOCK enforces <= 1 concurrent np.linalg.solve call
+    monkeypatch.setattr(_nat, "_HAVE_THREADPOOLCTL", False)
+    active = 0
+    max_active = 0
+    n_calls = 0
+    guard_m = threading.Lock()
+    orig_solve = np.linalg.solve
+
+    def _instrumented_solve(*a, **kw):
+        nonlocal active, max_active, n_calls
+        with guard_m:
+            active += 1
+            n_calls += 1
+            if active > max_active:
+                max_active = active
+        try:
+            _time.sleep(0.0005)
+            return orig_solve(*a, **kw)
+        finally:
+            with guard_m:
+                active -= 1
+
+    np.linalg.solve = _instrumented_solve
+    try:
+        da_mt = intaglio.differential_accessibility(ds_da, group_a=(labels_da == 0), n_mirrors=8, seed=0)
+    finally:
+        np.linalg.solve = orig_solve
+        monkeypatch.undo()
+    assert n_calls > 0, "Expected np.linalg.solve to be exercised in DA"
+    assert max_active == 1, f"Concurrent Python-thread BLAS detected without threadpoolctl: max_active={max_active}"
+    assert len(da_mt) > 0
+
+    # 2. Unsorted / shuffled multi-cell fragments with 15x PCR duplicate stacks give bit-exact footprinting vs sorted!
+    rng = np.random.default_rng(202612)
+    clen = 120_000
+    seq = "".join(rng.choice(list("ACGT"), size=clen))
+    cons = "CGATCGCTAGCA"
+    for pos in range(8_000, 110_000, 8_000):
+        seq = seq[:pos] + cons + seq[pos + len(cons) :]
+    fa_p = tmp_path / "unsort_pcr.fa"
+    fa_p.write_text(f">chr1\n{seq}\n")
+
+    prob_m = np.full((12, 4), 0.03, dtype=np.float64)
+    b2i = {"A": 0, "C": 1, "G": 2, "T": 3}
+    for j, ch in enumerate(cons):
+        prob_m[j, b2i[ch]] = 0.91
+    lo_m = np.log2(prob_m / 0.25)
+    from intaglio.footprinting import MotifPWM, compute_exact_pwm_threshold
+    mot_f = MotifPWM("ASYM", "ASYM", prob_m, lo_m, np.sum(prob_m * lo_m, axis=1), float(lo_m.max(1).sum()), compute_exact_pwm_threshold(lo_m, pvalue=5e-4))
+    mot_r = MotifPWM("ASYM", "ASYM", prob_m[::-1, ::-1].copy(), lo_m[::-1, ::-1].copy(), np.sum(prob_m * lo_m, axis=1)[::-1].copy(), mot_f.max_score, mot_f.threshold)
+
+    bcs = ["C0", "C1", "C2", "C3"]
+    s_u = rng.integers(500, clen - 1000, size=6_000, dtype=np.int32)
+    e_u = s_u + rng.integers(55, 220, size=6_000, dtype=np.int32)
+    c_u = rng.integers(0, 4, size=6_000, dtype=np.int32)
+    # Add 15x PCR duplicate stacks of 150 random fragments
+    s_all = np.concatenate([s_u, np.repeat(s_u[:150], 14)])
+    e_all = np.concatenate([e_u, np.repeat(e_u[:150], 14)])
+    c_all = np.concatenate([c_u, np.repeat(c_u[:150], 14)])
+
+    ord_s = np.lexsort((c_all, e_all, s_all))
+    perm_u = rng.permutation(s_all.size)
+
+    f_sorted = tmp_path / "sorted.tsv.gz"
+    f_shuf = tmp_path / "shuffled.tsv.gz"
+    for fp_out, idx_o in ((f_sorted, ord_s), (f_shuf, perm_u)):
+        with gzip.open(fp_out, "wt") as gz:
+            for s, e, c in zip(s_all[idx_o], e_all[idx_o], c_all[idx_o]):
+                gz.write(f"chr1\t{int(s)}\t{int(e)}\t{bcs[int(c)]}\t1\n")
+
+    ds_s = intaglio.ingest_fragments(f_sorted, bcs, {"chr1": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh_s")
+    ds_u = intaglio.ingest_fragments(f_shuf, bcs, {"chr1": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh_u")
+    tn5_s = intaglio.fit_tn5_bias_model(ds_s, fasta_path=fa_p, k_candidates=(6,))
+    tn5_u = intaglio.fit_tn5_bias_model(ds_u, fasta_path=fa_p, k_candidates=(6,))
+    fp_s, _ = intaglio.footprint_tfs(ds_s, tn5_s, [mot_f])
+    fp_u_same_tn5, _ = intaglio.footprint_tfs(ds_u, tn5_s, [mot_f])
+    fp_u, _ = intaglio.footprint_tfs(ds_u, tn5_u, [mot_f])
+    fp_rc, _ = intaglio.footprint_tfs(ds_u, tn5_u, [mot_r])
+
+    mg_exact = fp_s.merge(fp_u_same_tn5, on=["chrom", "center", "motif_id"], suffixes=("_s", "_u"))
+    assert len(mg_exact) == len(fp_s) and len(fp_s) >= 10
+    assert float(np.max(np.abs(mg_exact["z_fp_s"] - mg_exact["z_fp_u"]))) == 0.0
+    assert float(np.max(np.abs(mg_exact["p_bind_s"] - mg_exact["p_bind_u"]))) == 0.0
+
+    mg_su = fp_s.merge(fp_u, on=["chrom", "center", "motif_id"], suffixes=("_s", "_u"))
+    assert len(mg_su) == len(fp_s)
+    assert float(np.max(np.abs(mg_su["z_fp_s"] - mg_su["z_fp_u"]))) < 1e-5
+    assert float(np.max(np.abs(mg_su["p_bind_s"] - mg_su["p_bind_u"]))) < 1e-6
+
+    mg_rc = fp_u.merge(fp_rc, on=["chrom", "center", "motif_id"], suffixes=("_f", "_r"))
+    assert len(mg_rc) == len(fp_u)
+    assert float(np.max(np.abs(mg_rc["p_bind_f"] - mg_rc["p_bind_r"]))) < 1e-12
+
+
+def test_v0120_qr_opk_transform_row_order_invariance_disjoint_batches():
+    """Householder QR projection uses exact eps*max(n_c, D) rcond so transform() stays row-order invariant on disjoint batches."""
+    r = np.random.default_rng(0)
+    n, p = 2000, 1000
+    bl = r.choice(4, size=n, p=[0.1, 0.2, 0.3, 0.4])
+    st = r.integers(0, 3, size=n)
+    prog = r.gamma(0.6, 1.0, size=(12, p)) * 0.4
+    rate = np.zeros((n, p))
+    for b in range(4):
+        for s in range(3):
+            rate[np.ix_((bl == b) & (st == s), np.arange(b * 250, (b + 1) * 250))] = prog[b * 3 + s, b * 250 : (b + 1) * 250]
+    X = r.poisson(rate * r.gamma(3.0, 1.0 / 3.0, size=(n, 1))).astype(np.float32)
+    lab = np.array([f"B{b}" for b in bl])
+    tr, te = np.arange(1700), np.arange(1700, n)
+    G = []
+    for order in (tr, np.random.default_rng(1).permutation(tr)):
+        ds = intaglio.from_tile_matrix(sp.csr_matrix(X[order]), ["chr1"] * p, np.arange(p) * 500, [500] * p, min_leaf_count=1)
+        e = intaglio.fit_embedding(ds, batch_labels=lab[order], seed=0, compute_knn=False)
+        Q = e.transform(ds.align_query(sp.csr_matrix(X[te]))).astype(float)
+        G.append(Q @ Q.T)
+    assert float(np.abs(G[0] - G[1]).max()) < 1e-4
+
+
+def test_v0120_bgzf_large_xlen_and_pcr_dedup_numpy_fallback(tmp_path):
+    """Streaming BGZF reader handles RFC 1952 XLEN > 1024 headers, and 96-bit PCR dedup fallback matches native C++20 exactly."""
+    import struct, zlib
+    from intaglio.footprinting import _dedup_frags_96bit
+    from intaglio._native import get_native_lib
+
+    payload = b"chr1\t1000\t1150\tC0\t1\nchr1\t1500\t1650\tC1\t1\n"
+    comp = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+    cdata = comp.compress(payload) + comp.flush()
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    pad_sf = b"XX" + struct.pack("<H", 1990) + (b"\x00" * 1990)
+    bc_sf = b"BC" + struct.pack("<HH", 2, 0)
+    xlen = len(pad_sf) + len(bc_sf)
+    assert xlen == 2000
+    bsize = 12 + xlen + len(cdata) + 8 - 1
+    bc_sf = b"BC" + struct.pack("<HH", 2, bsize)
+    blk = b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff" + struct.pack("<H", xlen) + pad_sf + bc_sf + cdata + struct.pack("<II", crc, len(payload))
+    eof = b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00BC\x02\x00\x1b\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    bgzf_p = tmp_path / "xlen2000.fragments.tsv.gz"
+    bgzf_p.write_bytes(blk + eof)
+    ds = intaglio.from_fragments_fast(bgzf_p, ["C0", "C1"], {"chr1": 10_000}, min_leaf_count=1, leaf_bp=500)
+    assert int(ds.X_leaf.sum()) == 2
+
+    rg = np.random.default_rng(99)
+    base_f = np.column_stack([rg.integers(-10, 500, size=200, dtype=np.int32),
+                              rg.integers(0, 600, size=200, dtype=np.int32),
+                              rg.integers(0, 8, size=200, dtype=np.int32)])
+    dup_f = np.vstack([base_f, base_f[:50], base_f[:25]])[rg.permutation(275)]
+    u_cpp = _dedup_frags_96bit(dup_f.copy(), get_native_lib())
+    u_py = _dedup_frags_96bit(dup_f.copy(), None)
+    assert np.array_equal(u_cpp, u_py)

@@ -179,25 +179,68 @@ def _fit_compact_opk_transform(
         Z_eff = Z_c
         b_r_sum = None
 
-    for s0, s1, Xc in _iter_chunks():
-        Xc64 = Xc.astype(np.float64, copy=True)
-        Xc64.sum_duplicates()
-        if Xc64.nnz > 0 and float(Xc64.data.min()) <= 0.0:
-            Xc64.eliminate_zeros()
-        dc = np.asarray(Xc64.sum(axis=1)).ravel()
-        d_cell[s0:s1] = dc
-        inv_d = np.where(dc > 0.0, 1.0 / np.maximum(dc, 1.0), 0.0)
-        Xc64.data *= np.repeat(inv_d, np.diff(Xc64.indptr))
-        col_sum_r += np.bincount(Xc64.indices, weights=Xc64.data, minlength=P)
-        col_sum_r2 += np.bincount(Xc64.indices, weights=Xc64.data * Xc64.data, minlength=P)
-        col_nnz += np.bincount(Xc64.indices, minlength=P)
-        W_buf += np.asarray(Xc64.T @ Z_eff[s0:s1], dtype=np.float64)
-        if b_r_sum is not None:
-            bc = b_ids[s0:s1]
-            for b_i in range(n_b):
-                m_b = bc == b_i
-                if np.any(m_b):
-                    b_r_sum[b_i] += np.asarray(Xc64[m_b].sum(axis=0)).ravel()
+    from ._native import get_native_lib
+    _lib_opk = get_native_lib()
+    _use_fast_opk = (
+        (not is_st)
+        and sp.isspmatrix_csr(X_csr)
+        and X_csr.has_canonical_format
+        and X_csr.indptr.dtype == np.int32 and X_csr.indptr.flags.c_contiguous
+        and X_csr.indices.dtype == np.int32 and X_csr.indices.flags.c_contiguous
+        and X_csr.data.dtype == np.float32 and X_csr.data.flags.c_contiguous
+        and hasattr(_lib_opk, "intaglio_aj2_opk_pass1")
+        and (X_csr.nnz == 0 or float(X_csr.data.min()) > 0.0)
+    )
+    if _use_fast_opk:
+        d_cell.fill(0.0)
+        for _r0 in range(0, n_c, 16384):
+            _r1 = min(n_c, _r0 + 16384)
+            _ip_b = X_csr.indptr[_r0 : _r1 + 1]
+            _p0, _p1 = int(_ip_b[0]), int(_ip_b[-1])
+            if _p1 > _p0:
+                _d64 = X_csr.data[_p0:_p1].astype(np.float64)
+                _loc = _ip_b - _p0
+                _nz_b = np.flatnonzero(_loc[1:] > _loc[:-1])
+                d_cell[_r0 + _nz_b] = np.add.reduceat(_d64, _loc[_nz_b])
+        inv_d_all = np.ascontiguousarray(np.where(d_cell > 0.0, 1.0 / np.maximum(d_cell, 1.0), 0.0), dtype=np.float64)
+        cp_t = np.empty(P + 1, dtype=np.int32)
+        ci_t = np.empty(X_csr.nnz, dtype=np.int32)
+        cx_t = np.empty(X_csr.nnz, dtype=np.float32)
+        _lib_opk.intaglio_aj2_transpose(
+            n_c, P,
+            int(X_csr.indptr.ctypes.data), int(X_csr.indices.ctypes.data), int(X_csr.data.ctypes.data),
+            int(cp_t.ctypes.data), int(ci_t.ctypes.data), int(cx_t.ctypes.data),
+        )
+        b_i32 = np.ascontiguousarray(b_ids, dtype=np.int32) if b_ids is not None else np.zeros(1, dtype=np.int32)
+        z_eff_c = np.ascontiguousarray(Z_eff, dtype=np.float64)
+        _lib_opk.intaglio_aj2_opk_pass1(
+            n_c, P, D, n_b,
+            int(cp_t.ctypes.data), int(ci_t.ctypes.data), int(cx_t.ctypes.data),
+            int(inv_d_all.ctypes.data), int(b_i32.ctypes.data), int(z_eff_c.ctypes.data),
+            int(col_sum_r.ctypes.data), int(col_sum_r2.ctypes.data), int(col_nnz.ctypes.data),
+            int(W_buf.ctypes.data), int(b_r_sum.ctypes.data) if b_r_sum is not None else 0,
+        )
+        del cp_t, ci_t, cx_t
+    else:
+        for s0, s1, Xc in _iter_chunks():
+            Xc64 = Xc.astype(np.float64, copy=True)
+            Xc64.sum_duplicates()
+            if Xc64.nnz > 0 and float(Xc64.data.min()) <= 0.0:
+                Xc64.eliminate_zeros()
+            dc = np.asarray(Xc64.sum(axis=1)).ravel()
+            d_cell[s0:s1] = dc
+            inv_d = np.where(dc > 0.0, 1.0 / np.maximum(dc, 1.0), 0.0)
+            Xc64.data *= np.repeat(inv_d, np.diff(Xc64.indptr))
+            col_sum_r += np.bincount(Xc64.indices, weights=Xc64.data, minlength=P)
+            col_sum_r2 += np.bincount(Xc64.indices, weights=Xc64.data * Xc64.data, minlength=P)
+            col_nnz += np.bincount(Xc64.indices, minlength=P)
+            W_buf += np.asarray(Xc64.T @ Z_eff[s0:s1], dtype=np.float64)
+            if b_r_sum is not None:
+                bc = b_ids[s0:s1]
+                for b_i in range(n_b):
+                    m_b = bc == b_i
+                    if np.any(m_b):
+                        b_r_sum[b_i] += np.asarray(Xc64[m_b].sum(axis=0)).ravel()
 
     mu_rate = col_sum_r / max(float(n_c), 1.0)
     n_dof = max(float(n_c - n_b), 1.0)
@@ -226,17 +269,34 @@ def _fit_compact_opk_transform(
     # Exact analytical leave-one-out reference projections Z_ref_loo for unbiased OLS calibration
     Z_loo = np.zeros((n_c, D), dtype=np.float64)
     w_mean = mu_rate @ W_buf
-    for s0, s1, Xc in _iter_chunks():
-        Xc64 = Xc.astype(np.float64, copy=True)
-        Xc64.sum_duplicates()
-        inv_d = np.where(d_cell[s0:s1] > 0.0, 1.0 / np.maximum(d_cell[s0:s1], 1.0), 0.0)
-        Xc64.data *= np.repeat(inv_d, np.diff(Xc64.indptr))
-        raw_p = np.asarray(Xc64 @ W_buf, dtype=np.float64) - w_mean[None, :]
-        Xc64.data *= Xc64.data
-        self_h = np.asarray(Xc64 @ scale_f).ravel()
-        Z_loo[s0:s1] = raw_p - self_h[:, None] * Z_eff[s0:s1]
+    if _use_fast_opk:
+        wm_c = np.ascontiguousarray(w_mean, dtype=np.float64)
+        sf_c = np.ascontiguousarray(scale_f, dtype=np.float64)
+        _lib_opk.intaglio_aj2_opk_pass2(
+            n_c, D,
+            int(X_csr.indptr.ctypes.data), int(X_csr.indices.ctypes.data), int(X_csr.data.ctypes.data),
+            int(inv_d_all.ctypes.data), int(W_buf.ctypes.data), int(wm_c.ctypes.data),
+            int(sf_c.ctypes.data), int(z_eff_c.ctypes.data), int(Z_loo.ctypes.data),
+        )
+    else:
+        for s0, s1, Xc in _iter_chunks():
+            Xc64 = Xc.astype(np.float64, copy=True)
+            Xc64.sum_duplicates()
+            inv_d = np.where(d_cell[s0:s1] > 0.0, 1.0 / np.maximum(d_cell[s0:s1], 1.0), 0.0)
+            Xc64.data *= np.repeat(inv_d, np.diff(Xc64.indptr))
+            raw_p = np.asarray(Xc64 @ W_buf, dtype=np.float64) - w_mean[None, :]
+            Xc64.data *= Xc64.data
+            self_h = np.asarray(Xc64 @ scale_f).ravel()
+            Z_loo[s0:s1] = raw_p - self_h[:, None] * Z_eff[s0:s1]
 
-    A_mat, _, _, _ = np.linalg.lstsq(Z_loo, Z_c, rcond=None)
+    if n_c >= 4 * max(D, 1) and D > 0:
+        import scipy.linalg as _sla
+        Q_zl, R_zl = _sla.qr(Z_loo, mode="economic", check_finite=False)
+        rhs_zl = Q_zl.T @ Z_c
+        del Q_zl
+        A_mat, _, _, _ = np.linalg.lstsq(R_zl, rhs_zl, rcond=float(np.finfo(np.float64).eps) * max(n_c, D))
+    else:
+        A_mat, _, _, _ = np.linalg.lstsq(Z_loo, Z_c, rcond=None)
     W_proj = np.empty((P, D), dtype=np.float32)
     b_acc = np.zeros(D, dtype=np.float64)
     for f0 in range(0, P, feat_blk):

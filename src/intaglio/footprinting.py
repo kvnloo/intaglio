@@ -396,6 +396,26 @@ def _compute_sbb_binding_posterior(
     return p_bind, occ_score
 
 
+def _dedup_frags_96bit(frags: np.ndarray, lib=None) -> np.ndarray:
+    """In-place 96-bit (start, end, cell_id) PCR duplicate removal with exact NumPy fallback."""
+    if frags.shape[0] <= 1:
+        return frags
+    if lib is not None and hasattr(lib, "intaglio_dedup_frags_inplace"):
+        if not frags.flags.writeable or not frags.flags.c_contiguous or frags.dtype != np.int32:
+            frags = np.ascontiguousarray(frags, dtype=np.int32).copy()
+        n_uniq = int(
+            lib.intaglio_dedup_frags_inplace(
+                frags.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int64(frags.shape[0]),
+            )
+        )
+        return frags[:n_uniq] if n_uniq < frags.shape[0] else frags
+    f_c = np.ascontiguousarray(frags, dtype=np.int32)
+    f_view = f_c.view(np.dtype([("s", "<i4"), ("e", "<i4"), ("c", "<i4")])).ravel()
+    u = np.unique(f_view)
+    return np.ascontiguousarray(u.view(np.int32).reshape(-1, 3))
+
+
 def footprint_tfs(
     dataset: ChromatinDataset,
     tn5_model: Tn5BiasModel,
@@ -510,9 +530,10 @@ def footprint_tfs(
         frags_mm = read_chrom_shard(dataset.shard_dir, cid, n_chroms_total, memmap=True)
         if frags_mm.shape[0] == 0:
             continue
-        frags = np.asarray(frags_mm[cell_mask[frags_mm[:, 2]]], dtype=np.int32) if cell_mask is not None else np.asarray(frags_mm, dtype=np.int32)
+        frags = np.ascontiguousarray(frags_mm[cell_mask[frags_mm[:, 2]]] if cell_mask is not None else frags_mm, dtype=np.int32)
         if frags.shape[0] == 0:
             continue
+        frags = _dedup_frags_96bit(frags, lib)
 
         clen = int(dataset.chrom_lengths[cname])
         seq_bytes = str(fa[cname][:clen]).encode("ascii")

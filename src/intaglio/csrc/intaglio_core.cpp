@@ -1800,28 +1800,22 @@ struct Result {
 struct In {
     int fd = -1;
     size_t n = 0;
-    std::unique_ptr<uint8_t[]> bytes;
     ~In() { if (fd >= 0) ::close(fd); }
-    void read_all(const char* path) {
+    void open_file(const char* path) {
         fd = ::open(path, O_RDONLY);
         struct stat st{};
         if (fd < 0 || ::fstat(fd, &st) != 0 || st.st_size <= 0)
             throw std::runtime_error("cannot read compressed file");
         n = static_cast<size_t>(st.st_size);
-        bytes.reset(new uint8_t[n]);
-        int bad = 0;
-        constexpr size_t chunk = 1u << 20;
-        #pragma omp parallel for schedule(dynamic) reduction(|:bad)
-        for (size_t i = 0; i < n; i += chunk) {
-            size_t len = std::min(n - i, chunk), got = 0;
-            while (got < len) {
-                ssize_t b = ::pread(fd, bytes.get() + i + got, len - got, static_cast<off_t>(i + got));
-                if (b < 0 && errno == EINTR) continue;
-                if (b <= 0) { bad = 1; break; }
-                got += static_cast<size_t>(b);
-            }
+    }
+    void pread_exact(uint8_t* dst, size_t len, size_t off) const {
+        size_t got = 0;
+        while (got < len) {
+            ssize_t b = ::pread(fd, dst + got, len - got, static_cast<off_t>(off + got));
+            if (b < 0 && errno == EINTR) continue;
+            if (b <= 0) throw std::runtime_error("incomplete read");
+            got += static_cast<size_t>(b);
         }
-        if (bad) throw std::runtime_error("incomplete read");
     }
 };
 
@@ -1834,21 +1828,37 @@ static inline unsigned u32(const uint8_t* x) {
 
 static std::vector<Block> scan_blocks(const In& f) {
     std::vector<Block> out;
+    constexpr size_t WBUF = 8u << 20;
+    const size_t cap = std::min<size_t>(WBUF, std::max<size_t>(f.n, 1));
+    std::unique_ptr<uint8_t[]> wbuf(new uint8_t[cap]);
+    size_t w_off = 0, w_len = 0;
+    auto ensure = [&](size_t pos, size_t need) -> const uint8_t* {
+        if (pos < w_off || pos + need > w_off + w_len) {
+            w_off = pos;
+            w_len = std::min<size_t>(cap, f.n - w_off);
+            f.pread_exact(wbuf.get(), w_len, w_off);
+        }
+        return wbuf.get() + (pos - w_off);
+    };
     for (size_t i = 0; i < f.n;) {
-        const uint8_t* b = f.bytes.get() + i;
-        if (f.n - i < 26 || u16(b) != 0x8b1f || b[2] != 8 || !(b[3] & 4))
+        if (f.n - i < 26) throw std::runtime_error("input is not BGZF");
+        size_t peek = std::min<size_t>(1024, f.n - i);
+        const uint8_t* hdr = ensure(i, peek);
+        if (u16(hdr) != 0x8b1f || hdr[2] != 8 || !(hdr[3] & 4))
             throw std::runtime_error("input is not BGZF");
-        size_t h = 12 + u16(b + 10), len = 0;
+        size_t h = 12 + u16(hdr + 10), len = 0;
         if (h + 8 > f.n - i) throw std::runtime_error("truncated BGZF header");
+        if (h > peek) hdr = ensure(i, h);
         for (size_t t = 12; t < h;) {
-            if (t + 4 > h || t + 4 + u16(b + t + 2) > h)
+            if (t + 4 > h || t + 4 + u16(hdr + t + 2) > h)
                 throw std::runtime_error("invalid BGZF extra field");
-            if (b[t] == 'B' && b[t + 1] == 'C' && u16(b + t + 2) == 2)
-                len = 1 + u16(b + t + 4);
-            t += 4 + u16(b + t + 2);
+            if (hdr[t] == 'B' && hdr[t + 1] == 'C' && u16(hdr + t + 2) == 2)
+                len = 1 + u16(hdr + t + 4);
+            t += 4 + u16(hdr + t + 2);
         }
         if (len < h + 8 || len > f.n - i) throw std::runtime_error("invalid BGZF block length");
-        size_t uncomp = u32(b + len - 4);
+        const uint8_t* tail4 = ensure(i + len - 4, 4);
+        size_t uncomp = u32(tail4);
         if (uncomp > 65536) throw std::runtime_error("oversized BGZF block");
         out.push_back({i, len, uncomp});
         i += len;
@@ -1918,7 +1928,7 @@ static void read_bgzf(
     }
     const H bc = make_idmap(n, bcs), chrom = make_idmap(p, chroms);
     In file;
-    file.read_all(path);
+    file.open_file(path);
     const auto bl = scan_blocks(file);
     std::vector<size_t> cuts{0};
     size_t total = 0;
@@ -1940,13 +1950,17 @@ static void read_bgzf(
 
             size_t bytes = 0;
             for (size_t j = cuts[q]; j < cuts[q + 1]; ++j) bytes += bl[j].total;
+            const size_t c_off0 = bl[cuts[q]].off;
+            const size_t c_len = (bl[cuts[q + 1] - 1].off + bl[cuts[q + 1] - 1].len) - c_off0;
+            std::unique_ptr<uint8_t[]> cbuf(new uint8_t[c_len]);
+            file.pread_exact(cbuf.get(), c_len, c_off0);
             std::unique_ptr<char[]> buf(new char[bytes + 1]);
             size_t used = 0;
             for (size_t j = cuts[q]; j < cuts[q + 1]; ++j) {
                 auto b = bl[j];
                 if (inflateReset2(&zs, 16 + MAX_WBITS) != Z_OK)
                     throw std::runtime_error("zlib inflateReset2 failed");
-                zs.next_in = const_cast<Bytef*>(file.bytes.get() + b.off);
+                zs.next_in = const_cast<Bytef*>(cbuf.get() + (b.off - c_off0));
                 zs.avail_in = static_cast<uInt>(b.len);
                 zs.next_out = reinterpret_cast<Bytef*>(buf.get() + used);
                 zs.avail_out = static_cast<uInt>(b.total);
@@ -2155,6 +2169,34 @@ void intaglio_bgzf_copy_events(
     }
 }
 
+void intaglio_bgzf_copy_events_f32(
+    void* handle, int64_t* rp, int32_t* ri, float* rx_f32,
+    int32_t* chrom, int64_t* start, int64_t* cell_depth
+) {
+    auto* r = static_cast<bgzf_fast::Result*>(handle);
+    std::copy(r->ptr.begin(), r->ptr.end(), rp);
+    std::copy(r->chrom.begin(), r->chrom.end(), chrom);
+    std::copy(r->start.begin(), r->start.end(), start);
+    std::copy(r->cell_depth.begin(), r->cell_depth.end(), cell_depth);
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (int64_t i = 0; i < r->n; ++i) {
+        int64_t h = rp[i];
+        int64_t b0 = r->begin[static_cast<size_t>(i)];
+        int64_t b1 = r->begin[static_cast<size_t>(i + 1)];
+        for (int64_t k = b0; k < b1;) {
+            int32_t j = r->mids[static_cast<size_t>(k)];
+            int64_t a = k++;
+            while (k < b1 && r->mids[static_cast<size_t>(k)] == j) ++k;
+            int32_t col = r->cols[static_cast<size_t>(j)];
+            if (col >= 0) {
+                ri[h] = col;
+                rx_f32[h++] = static_cast<float>(k - a);
+            }
+        }
+    }
+}
+
+
 void intaglio_bgzf_free_events(void* handle) {
     delete static_cast<bgzf_fast::Result*>(handle);
 }
@@ -2173,6 +2215,48 @@ int32_t intaglio_bgzf_bin_events(void*, int32_t, int32_t, int64_t*, char* err_51
 void intaglio_bgzf_copy_events(void*, int64_t*, int32_t*, int32_t*, int32_t*, int64_t*, int64_t*) {}
 void intaglio_bgzf_free_events(void*) {}
 #endif
+
+int64_t intaglio_dedup_frags_inplace(int32_t* frags, int64_t n_frags) {
+    if (n_frags <= 1) return n_frags;
+    struct Frag3 {
+        int32_t s, e, c;
+        bool operator<(const Frag3& o) const noexcept {
+            return (s != o.s) ? (s < o.s) : ((e != o.e) ? (e < o.e) : (c < o.c));
+        }
+        bool operator==(const Frag3& o) const noexcept {
+            return s == o.s && e == o.e && c == o.c;
+        }
+    };
+    std::vector<Frag3> buf(static_cast<size_t>(n_frags));
+    bool start_sorted = true;
+    for (int64_t i = 0; i < n_frags; ++i) {
+        const size_t base = static_cast<size_t>(i) * 3u;
+        const int32_t s = frags[base];
+        buf[static_cast<size_t>(i)] = Frag3{s, frags[base + 1u], frags[base + 2u]};
+        if (i > 0 && s < buf[static_cast<size_t>(i - 1)].s) start_sorted = false;
+    }
+    if (start_sorted) {
+        for (size_t i = 0, n = buf.size(); i < n;) {
+            size_t j = i + 1;
+            const int32_t s0 = buf[i].s;
+            while (j < n && buf[j].s == s0) ++j;
+            if (j - i > 1) std::sort(buf.begin() + static_cast<std::ptrdiff_t>(i), buf.begin() + static_cast<std::ptrdiff_t>(j));
+            i = j;
+        }
+    } else {
+        std::sort(buf.begin(), buf.end());
+    }
+    auto end_it = std::unique(buf.begin(), buf.end());
+    const int64_t n_uniq = static_cast<int64_t>(end_it - buf.begin());
+    for (int64_t i = 0; i < n_uniq; ++i) {
+        const size_t base = static_cast<size_t>(i) * 3u;
+        const Frag3& f = buf[static_cast<size_t>(i)];
+        frags[base] = f.s;
+        frags[base + 1u] = f.e;
+        frags[base + 2u] = f.c;
+    }
+    return n_uniq;
+}
 
 
 

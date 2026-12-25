@@ -1,4 +1,4 @@
-# INTAGLIO v0.11.0
+# INTAGLIO v0.12.0
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,28 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.12.0
+
+- **Turbo C++20/OpenMP embedding engine (1.86x lower total wall time across 13 open atlases, exact 1.000000 15-NN Jaccard):** Speeds up every dataset (1.02x to 2.12x each; summed ingest rises 26.34 -> 28.69 s inside those totals) while cutting Peak RSS 35%–47% on the five largest atlases and 1%–33% on the rest (0 new statistical constants; 18 open audited constants unchanged).
+- **Large-atlas speed & memory breakthroughs:** Cusanovich 45k drops 380.7 -> 179.2 s (2.12x faster) and 28.89 -> 16.75 GB Peak RSS (-12.14 GB, -42.0%); BMMC 69k drops 124.7 -> 78.6 s (1.59x) and 15.59 -> 8.31 GB (-7.28 GB, -46.7%).
+- **Mid-size atlas gains:** Drosophila 23k drops 44.6 -> 31.1 s and 8.17 -> 4.82 GB (-41.1%); PBMC 10k peaks drops 34.4 -> 19.1 s and 6.37 -> 3.83 GB (-39.9%); Zebrafish 23k drops 27.4 -> 16.4 s and 3.51 -> 2.29 GB (-34.8%).
+- **Bounded 8 MiB streaming BGZF ingest:** `from_fragments_fast()` streams compressed BGZF blocks through a sliding 8 MiB pread window (handling RFC 1952 extra fields > 1,024 bytes; decoded fragments stay in RAM during binning), cutting PBMC 10k raw BGZF Peak RSS 12.26 -> 11.12 GB (-1.14 GB) and total wall time 209.0 -> 157.2 s with 0.0 `Z` drift.
+- **96-bit `(start, end, cell_id)` PCR dedup in footprinting & Tn5 bias:** Deduplicates fragment stacks across all platforms (C++20 + NumPy fallback), cutting 8x PCR-dup real naked DNA (`SRR5123141`, 23 TFs) from 1,557 / 19,491 to 0 / 0 calls and 1x 879-JASPAR naked `fp_sig` from 19 to 4 (0.00000 AUROC/call change on K562, GM12878, HepG2).
+- **Zero-overhead thread-safe BLAS guard:** Caps BLAS to 1 thread via `threadpoolctl` inside threaded `differential_accessibility()` mirrors (with automatic `_BLAS_LOCK` fallback when `threadpoolctl` is absent), preserving full parallel paired-donor speed (55k raw: 1.57 vs. 1.59 s; 12k binary: 1.89 vs. 1.92 s; 0.0 1T vs. 8T score diff on Buenrostro, <= 2.1e-14 on synthetic GC contrasts).
+- **PCR duplicate calibration scope & minor tradeoffs:** `fit_tn5_bias_model()` and `footprint_tfs()` deduplicate fragments on the fly, while `X_leaf` tile openness priors reflect ingest-time counts (heavy unmarked PCR duplicates err conservatively with 0 FPs; deduplicate upstream before `ingest_fragments()` for full recall).
+- **Honest minor tradeoffs:** K562/HepG2/naked879 footprinting run faster, while GM12878 wall time ticks +0.34 s (+1.1%) and K562/HepG2 Peak RSS ticks +13/+27 MB (+0.5%/+0.8%).
+
+| Paired embedding, BGZF & footprinting benchmark (same-container 8-thread) | v0.11.0 | v0.12.0 | Delta vs v0.11.0 | Quality / Parity |
+|---|---:|---:|---:|---:|
+| 13-atlas total embedding wall time (mean 15-NN purity) | 634.17 s (0.84184) | 341.11 s / 0.84184 | 1.86x faster | Min 15-NN Jaccard 1.000000 |
+| Cusanovich 45k wall time / Peak RSS | 380.7 s / 28,894 MB | 179.2 s / 16,750 MB | 2.12x / -12.14 GB | `Z` max diff 0.0 |
+| BMMC 69k wall time / Peak RSS (`batch_ilisi_norm`) | 124.7 s / 15,592 MB | 78.6 s / 8,311 MB | 1.59x / -7.28 GB | `Z` diff 0.0; iLISI 0.13692 |
+| Drosophila 23k wall time / Peak RSS | 44.6 s / 8,174 MB | 31.1 s / 4,816 MB | 1.43x / -3.36 GB | `Z` max diff 0.0 |
+| PBMC 10k raw BGZF (195M nnz) total time / Peak RSS | 209.0 s / 12,261 MB | 157.2 s / 11,124 MB | -51.8 s / -1.14 GB | `Z` diff 0.0; pur15 0.70052 |
+| 8x PCR-dup real naked DNA (23 TFs) `p_bind>=0.5` / `fp_sig` | 1,557 / 19,491 | 0 / 0 | Eliminated 100% | Exact 0 false calls |
+| 1x 879-JASPAR naked DNA `p_bind>=0.5` / `fp_sig` | 0 / 19 | 0 / 4 | -79% `fp_sig` | 0 `p_bind>=0.5` |
+| Bulk TF footprinting (23 K562 / 22 GM12878 / 35 HepG2) AUROC | 0.7678 / 0.7853 / 0.7943 | 0.7678 / 0.7853 / 0.7943 | 0.0000 (exact) | HepG2 elem F1 0.62122 |
 
 ## What's new in v0.11.0
 
@@ -128,7 +150,7 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 | Mouse atlas 45k purity / RAM | 0.8365 / 32.37 GB | **0.8365 / 32.37 GB** | Bit-exact (388 vs. 358 s, ~6.7% avg slower) |
 | BMMC unseen Site 4 `transform()` Q->R purity | 0.7885 | **0.7885** | Max abs diff 1.2e-10 |
 
-## Known issues (0.11.0)
+## Known issues (0.12.0)
 
 - **Native C++20 requirement and size ceiling:** `fit_embedding()` requires the bundled C++20 extension (prebuilt Linux/macOS wheels or C++20 compiler from source; no pure-Python fallback for `fit_embedding()` and no Windows wheel). Inputs are capped at 2^31 - 1 (2.147B) nonzeros, and `CompactChromatinStore` loads to CSR in RAM during `fit_embedding()`.
 - **Weakly bridged unrelated groups:** On the simple 2-group test, 0, 1, and 2 stray reads give 1.0000 purity, but adding 500 unrelated contiguous-region cells bridged by >=2 stray reads into Chen 1k drops Chen 1k purity (0.985 -> 0.412 on 120 bins; ~0.692 on wider bins vs. ~0.909 in v0.6.1).
@@ -342,7 +364,7 @@ K\* for PBMC 10k is shown for v0.2.0 / v0.3.0. On this internal PBMC 10k panel, 
 | Rare plasma cells (0.78%, 93 cells) | 5,305 gained elements, 36.0% outside MACS3 peaks | Shuffled-label null: 0 false discoveries |
 | ENCODE3 ChIP-seq binding, 19 TFs genome-wide (v0.3.0 AUROC) | `p_bind` + accessibility + PWM: 0.695 | Accessibility + PWM: 0.713; accessibility: 0.677; PWM: 0.584 |
 
-Rare-cell hits land on canonical markers (`LILRA4`, `CLEC4C`, `IL3RA`, `MZB1`, `XBP1`, `JCHAIN`, `TNFRSF17`). On footprinting, accessibility + PWM alone still beats adding `p_bind`; see Limitations.
+Rare-cell hits land on canonical markers (`LILRA4`, `CLEC4C`, `IL3RA`, `MZB1`, `XBP1`, `JCHAIN`, `TNFRSF17`). On the v0.3.0 sparse scATAC chr19–22 all-site setup, accessibility + PWM beat adding legacy `p_bind` (no like-for-like PBMC re-evaluation exists for that composite; on the separate v0.10.0+ in-peak GM12878 IDR ChIP benchmark, standalone `p_bind` scores 0.7921–0.8080 on PBMC 3k/10k and beats TOBIAS on K562, GM12878, and blind HepG2).
 
 <details><summary>Per-TF motif AUROC (INTAGLIO vs chromVAR-style)</summary>
 
@@ -398,7 +420,7 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 ## Limitations
 
 - Element calls are broader than MACS3 or 10x narrow peaks (12.21% vs 3.94% of hg38), and narrowest-first claiming can fragment uniform broad domains.
-- Standalone `p_bind` is weak on sparse scATAC: on chr19–22, accessibility + PWM (0.6473) still beats adding `p_bind` (0.6354).
+- Legacy v0.4.0 standalone `p_bind` was weak on the sparse scATAC chr19–22 all-site setup (0.5383; accessibility + PWM 0.6473 vs. adding `p_bind` 0.6354; on the separate v0.10.0+ in-peak GM12878 IDR ChIP setup, standalone `p_bind` scores 0.7921 on PBMC 3k and 0.8080 on PBMC 10k).
 - `batch_labels` removes additive batch offsets only; don't enable it across compositionally distinct conditions such as tumor vs normal.
 - `transform(X_new)` on tile matrices expects columns in the exact leaf order of `dataset.X_leaf`.
 - The v0.4.0 1M-cell timing used the legacy streaming core; v0.7.0 caps `fit_embedding()` at 2^31 - 1 (2.147B) nonzeros and materializes `CompactChromatinStore` to CSR in RAM.
@@ -407,7 +429,7 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 
 - **One-sample element calling (v0.4.0 history):** PBMC 10k coverage fell from 30.82% to 12.21% in v0.4.0 (F1 0.397 vs. Cell Ranger ARC peaks) and was replaced in v0.5.0 by unmasked 10 kb / 100 kb local background (2.14% coverage, F1 0.6835). Use two-sample `differential_accessibility()` for broad marks.
 - **Tile-matrix and AnnData column order:** `from_tile_matrix()` and `from_anndata()` drop low-count tiles (`min_leaf_count`) and sort columns into genomic `(chrom, start)` order; pass `X_new` in the exact leaf order of `dataset.X_leaf`.
-- **Standalone `p_bind` on sparse scATAC:** On 12× enhancer domes, steric filtering separates bound from unbound motifs (AUROC >= 0.95) with 0.0% naked-DNA false footprints. On sparse PBMC 10k chr19–22, `p_bind` AUROC is 0.5383 (`acc+PWM+p_bind` 0.6354 vs. `acc+PWM` 0.6473); true per-base footprinting needs deeper pseudobulk (~100M+ fragments).
+- **Standalone `p_bind` on sparse scATAC:** On 12× enhancer domes, steric filtering reaches AUROC >= 0.95 with 0.0% naked-DNA FPs. On the legacy v0.4.0 sparse PBMC 10k chr19–22 all-site setup, `p_bind` scored 0.5383 (`acc+PWM+p_bind` 0.6354 vs. `acc+PWM` 0.6473); on the different v0.10.0+ in-peak GM12878 IDR ChIP setup, standalone `p_bind` scores 0.8080 (true per-base steric cuts still benefit from deeper pseudobulk).
 - **Motif comparator and GC skew:** the comparator is a Python chromVAR-style implementation, not the R package. Under extreme 16× GC skew, residual motif-group shifts fall from >1.1 (v0.1.0) to ~0.3 z; on a two-group ×3 promoter-class contrast, z std is 1.43 (3.3–4.5 in v0.1.0).
 - **Enhancer–gene links on multi-lineage atlases:** Since v0.8.0, `Intaglio.link_genes()` defaults to `embedding=self.embedding_model` when fitted, combining cell-state manifold correlation and within-state conditional Poisson deviance with data-driven cis-over-trans SNR weights; pass `embedding=False` for raw unconditioned linking (v0.11.0 PBMC 3k planted within-state recall with embedding: 349/400 BH and 311/400 `p_link>=0.5`; v0.9.0 `embedding=False`: 397/400 BH and 370/400 `p_link>=0.5`).
 - **1M-cell benchmark:** 199.1 s and 2.40 GB VRAM were measured on a synthetic replicated 8-type matrix (566.25M nonzeros, `compute_knn=False`); in v0.7.0 `fit_embedding()` is capped at 2^31 - 1 (2.147B) nonzeros and loads `CompactChromatinStore` into CSR RAM.
@@ -447,7 +469,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.11.0},
+  version = {0.12.0},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

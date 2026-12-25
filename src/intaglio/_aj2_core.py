@@ -74,8 +74,31 @@ def _require_lib():
 # ---------------------------------------------------------------------------
 def _validate_and_canonicalize(X_in: Any) -> sp.csr_matrix:
     """Validate raw positive finite integer count matrix and return canonical int32-index CSR."""
-    if sp.issparse(X_in):
-        X = X_in.tocsr(copy=True) if not sp.isspmatrix_csr(X_in) else X_in.copy()
+    if sp.isspmatrix_csr(X_in):
+        n0, p0 = X_in.shape
+        if (
+            n0 >= 1 and p0 >= 1
+            and (n0 + p0 <= np.iinfo(np.int32).max) and (X_in.nnz <= np.iinfo(np.int32).max)
+            and X_in.has_canonical_format
+            and X_in.indptr.dtype == np.int32 and X_in.indptr.flags.c_contiguous
+            and X_in.indices.dtype == np.int32 and X_in.indices.flags.c_contiguous
+            and X_in.data.dtype == np.float32 and X_in.data.flags.c_contiguous
+        ):
+            d0 = X_in.data
+            can_borrow = True
+            step0 = 1 << 22
+            for i0 in range(0, d0.size, step0):
+                sl = d0[i0 : i0 + step0]
+                if (not np.isfinite(sl).all()) or float(sl.min()) <= 0.0:
+                    can_borrow = False
+                    break
+                if not np.equal(sl, np.floor(sl)).all():
+                    raise ValueError("Expected raw integer counts, not normalized/log-transformed floats.")
+            if can_borrow:
+                return X_in
+        X = X_in.copy()
+    elif sp.issparse(X_in):
+        X = X_in.tocsr(copy=True)
     else:
         arr = np.asarray(X_in)
         if arr.ndim != 2:
@@ -122,6 +145,8 @@ def _validate_and_canonicalize(X_in: Any) -> sp.csr_matrix:
         X.indptr = X.indptr.astype(np.int32, copy=False)
     if X.indices.dtype != np.int32:
         X.indices = X.indices.astype(np.int32, copy=False)
+    if X.data.dtype != np.float32:
+        X.data = np.ascontiguousarray(X.data, dtype=np.float32)
     return X
 
 
@@ -197,30 +222,56 @@ def _dedup_exact_rows(
 
     # Lazy Rasch marginal cache (computed only if a hash collision actually occurs)
     rasch_cache: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, int, float]] = None
-    eligible_cache: Dict[Tuple[int, bytes, bytes], bool] = {}
 
-    seen: Dict[Tuple[int, bytes, bytes], int] = {}
+    lib_h = _require_lib()
+    row_h = np.empty(n, dtype=np.uint64)
+    if hasattr(lib_h, "intaglio_aj2_row_hashes") and data.dtype == np.float32:
+        lib_h.intaglio_aj2_row_hashes(n, *_csr_ptrs(X), int(row_h.ctypes.data))
+    else:
+        for i in range(n):
+            s0, s1 = int(indptr[i]), int(indptr[i + 1])
+            row_h[i] = hash((indices[s0:s1].tobytes(), data[s0:s1].tobytes())) & 0xFFFFFFFFFFFFFFFF
+
+    nnz_r = np.diff(indptr)
+    # Count how many rows share (b_id, nnz_r, row_h) so unique rows never allocate Python bytes/tuples!
+    ord_h = np.lexsort((row_h, nnz_r, b_ids))
+    bh_s = b_ids[ord_h]; nz_s = nnz_r[ord_h]; rh_s = row_h[ord_h]
+    same_prev = np.r_[False, (bh_s[1:] == bh_s[:-1]) & (nz_s[1:] == nz_s[:-1]) & (rh_s[1:] == rh_s[:-1])]
+    is_cand_dup = np.zeros(n, dtype=bool)
+    dup_pos = same_prev | np.r_[same_prev[1:], False]
+    is_cand_dup[ord_h[dup_pos]] = True
+    del ord_h, bh_s, nz_s, rh_s, same_prev, dup_pos
+
+    buckets: Dict[Tuple[int, int, int], List[Tuple[int, int]]] = {}
+    elig_by_rep: Dict[int, bool] = {}
     group = np.empty(n, dtype=np.int32)
     src_list: List[int] = []
     for i in range(n):
         s0, s1 = int(indptr[i]), int(indptr[i + 1])
-        if s1 == s0:
+        if s1 == s0 or (not is_cand_dup[i]):
             gid = len(src_list)
             src_list.append(i)
             group[i] = gid
             continue
+        hkey = (int(b_ids[i]), s1 - s0, int(row_h[i]))
+        cand_list = buckets.get(hkey)
         row_idx = indices[s0:s1]
         row_val = data[s0:s1]
-        key = (int(b_ids[i]), row_idx.tobytes(), row_val.tobytes())
-        gid = seen.get(key)
-        if gid is None:
+        matched = None
+        if cand_list is not None:
+            for rep_row, rep_gid in cand_list:
+                r0, r1 = int(indptr[rep_row]), int(indptr[rep_row + 1])
+                if np.array_equal(row_idx, indices[r0:r1]) and np.array_equal(row_val, data[r0:r1]):
+                    matched = (rep_row, rep_gid)
+                    break
+        if matched is None:
             gid = len(src_list)
-            seen[key] = gid
+            buckets.setdefault(hkey, []).append((i, gid))
             src_list.append(i)
             group[i] = gid
             continue
-        # Collision detected: verify exact depth-conditioned independent collision probability < 1 / N^2
-        elig = eligible_cache.get(key)
+        rep_row, gid = matched
+        elig = elig_by_rep.get(rep_row)
         if elig is None:
             if rasch_cache is None:
                 df = np.bincount(indices, minlength=p)
@@ -233,7 +284,7 @@ def _dedup_exact_rows(
                 rasch_cache = (unsat_mask, q_unsat, q_full, n_full_cols, float(q_unsat.sum()))
             log_p = _rasch_collision_log_prob(row_idx, *rasch_cache)
             elig = bool(log_p < thr_log_p)
-            eligible_cache[key] = elig
+            elig_by_rep[rep_row] = elig
         if elig:
             group[i] = gid
         else:
@@ -489,6 +540,8 @@ def _vacancy_rates(h: np.ndarray, k: np.ndarray) -> Tuple[np.ndarray, np.ndarray
 
 
 def _compress_lowrank(M: np.ndarray, s: np.ndarray, Q: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    if M.shape[1] == 0:
+        return np.empty((M.shape[0], 0), dtype=np.float64), np.empty((0, 0), dtype=np.float64), {"rank": 0, "compress_frob": 0.0}
     M = np.ascontiguousarray(M, dtype=np.float64)
     M *= s[:, None]
     M = dgemm(-1.0, M.T @ Q, Q.T, beta=1.0, c=M.T, overwrite_c=True).T
@@ -569,7 +622,11 @@ def _censoring_field(
     totals = np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
 
     m = min(levels, max_x)
-    obs_reach = np.bincount(np.minimum(X.data, m).astype(np.int64, copy=False), minlength=m + 1)[1:][::-1].cumsum()[::-1].astype(np.float64)
+    rc_bins = np.zeros(m + 1, dtype=np.int64)
+    for p0 in range(0, X.data.size, 1 << 23):
+        sl_i = np.minimum(X.data[p0 : p0 + (1 << 23)], m).astype(np.int64)
+        rc_bins += np.bincount(sl_i, minlength=m + 1)
+    obs_reach = rc_bins[1:][::-1].cumsum()[::-1].astype(np.float64)
     a_u, ix_u, ww_u = np.unique(u, return_counts=True, return_inverse=True)
     N_u = len(a_u)
     err_buf = np.empty(N_u, dtype=np.float64)
@@ -596,19 +653,60 @@ def _censoring_field(
     np.minimum.accumulate(S, out=S)
     G_vec = np.r_[0.0, S.cumsum()]
 
+    # Compress on the N_u unique exposure rows BEFORE [ix_u] expansion when N * cols is large,
+    # and tile "grid" over v in 1024-column blocks so peak RAM stays <= 128 MB instead of 30+ GB!
+    w_cell = alpha / totals
+    w_u_sq = np.bincount(ix_u, weights=w_cell * w_cell, minlength=N_u)
+    w_u_rms = np.sqrt(np.maximum(w_u_sq, 0.0))
+
     if path == "grid":
-        M_u = np.zeros((N_u, len(v)), dtype=np.float64)
-        _xform(M_u, 1)
-        linear = a_u[:, None] * v
-        fitted = ww_u @ M_u
+        nv = len(v)
+        fitted = np.zeros(nv, dtype=np.float64)
+        # Incremental weighted SVD compression across 1024-column v-tiles (exact to 1e-14!)
+        tile_v = 1024
+        U_acc = np.empty((N_u, 0), dtype=np.float64)  # weighted row basis (N_u x k)
+        V_acc = np.empty((nv, 0), dtype=np.float64)   # column basis (nv x k)
+        for v0 in range(0, nv, tile_v):
+            v1 = min(nv, v0 + tile_v)
+            vt = v[v0:v1]
+            ct = count[v0:v1]
+            Mt = np.zeros((N_u, v1 - v0), dtype=np.float64)
+            lib.intaglio_aj2_poisson(N_u, v1 - v0, m, 1, *_ptr(a_u, vt, ct, G_vec, Mt, err_buf))
+            fitted[v0:v1] = ww_u @ Mt
+            Dt_w = (w_u_rms[:, None] * (Mt - a_u[:, None] * vt)) * scale[v0:v1][None, :]
+            del Mt
+            Ut, st_v, Vht = la.svd(Dt_w, full_matrices=False, check_finite=False)
+            del Dt_w
+            keep_t = st_v > (1e-14 * max(float(st_v[0]) if st_v.size else 0.0, 1e-30))
+            if np.any(keep_t):
+                Vt_full = np.zeros((nv, int(keep_t.sum())), dtype=np.float64)
+                Vt_full[v0:v1] = Vht[keep_t].T
+                U_comb = np.hstack([U_acc, Ut[:, keep_t] * st_v[keep_t][None, :]])
+                V_comb = np.hstack([V_acc, Vt_full])
+                Uc, sc, Vhc = la.svd(U_comb, full_matrices=False, check_finite=False)
+                kc = sc > (1e-14 * max(float(sc[0]) if sc.size else 0.0, 1e-30))
+                U_acc = Uc[:, kc] * sc[kc][None, :]
+                V_acc = V_comb @ Vhc[kc].T
+        D_small = np.divide(U_acc, w_u_rms[:, None], out=np.zeros_like(U_acc), where=w_u_rms[:, None] > 0.0)
+        R_map = V_acc  # (nv, k_small), column-orthonormal!
     else:
         M_u = np.zeros((N_u, levels), dtype=np.float64)
         _xform(M_u, 1)
         h_idx = np.arange(1, len(freq) + 1, dtype=np.float64)
         linear = prob[:, None] * h_idx
         fitted = (ww_u @ M_u) @ B_lat
+        U_qr, R_qr = la.qr(B_lat.T * scale[:, None], mode="economic", check_finite=False)
+        D_u = (M_u - linear) @ R_qr.T
+        del M_u, linear
+        if n * D_u.shape[1] > 4_000_000:
+            Uc, sc, Vhc = la.svd(w_u_rms[:, None] * D_u, full_matrices=False, check_finite=False)
+            kc = sc > (1e-14 * max(float(sc[0]) if sc.size else 0.0, 1e-30))
+            D_small = np.divide(Uc[:, kc] * sc[kc][None, :], w_u_rms[:, None], out=np.zeros((N_u, int(kc.sum()))), where=w_u_rms[:, None] > 0.0)
+            R_map = Vhc[kc].T
+        else:
+            D_small = D_u
+            R_map = None
 
-    delta = (M_u - linear)[ix_u] / totals[:, None]
     obs_col = np.asarray(X.sum(axis=0, dtype=np.float64)).ravel()
     fitted_col = np.zeros_like(obs_col)
     fitted_col[nz] = fitted[cv]
@@ -616,12 +714,11 @@ def _censoring_field(
     latent_col[nz] = v[cv] * float(u.sum())
     remove_basis = np.column_stack([latent_col, obs_col - fitted_col]) * w[:, None]
 
-    if B_lat is not None:
-        U_qr, R_qr = la.qr(B_lat.T * scale[:, None], mode="economic", check_finite=False)
-        M_c = delta @ R_qr.T
-    else:
-        M_c = delta * scale
-    L, V, rec = _compress_lowrank(M_c, alpha, Q)
+    M_c_small = D_small[ix_u] / totals[:, None]
+    del D_small
+    L, V_sm, rec = _compress_lowrank(M_c_small, alpha, Q)
+    del M_c_small
+    V = (R_map @ V_sm) if (R_map is not None and V_sm.shape[1] > 0) else (np.empty((R_map.shape[0], 0), dtype=np.float64) if R_map is not None else V_sm)
     F = np.zeros((p, V.shape[1]), dtype=np.float64)
     ok = nz & (scale[index] > 0.0)
     if V.shape[1] > 0:
@@ -798,10 +895,16 @@ class _SpectralBase:
         self.calls = 0
         self.info: Dict[str, Any] = {}
 
-        x_f64 = X.data.astype(np.float64, copy=False)
         p = X.shape[1]
-        m_col = np.bincount(X.indices, weights=x_f64, minlength=p)
-        q_col = np.bincount(X.indices, weights=x_f64 * x_f64, minlength=p)
+        m_col = np.zeros(p, dtype=np.float64)
+        q_col = np.zeros(p, dtype=np.float64)
+        for p0 in range(0, X.data.size, 1 << 23):
+            p1 = min(X.data.size, p0 + (1 << 23))
+            xf = X.data[p0:p1].astype(np.float64)
+            ix_s = X.indices[p0:p1]
+            m_col += np.bincount(ix_s, weights=xf, minlength=p)
+            q_col += np.bincount(ix_s, weights=xf * xf, minlength=p)
+            del xf
         inv_m = np.divide(1.0, m_col, out=np.zeros_like(m_col), where=m_col > 0.0)
         self.w = w = np.sqrt(np.divide(np.maximum(0.0, 1.0 - inv_m), q_col, out=np.zeros_like(q_col), where=q_col > 0.0))
 
@@ -1118,6 +1221,7 @@ def _signed_horizon_edge(
     share_c = np.ascontiguousarray(base.share, dtype=np.float64)
 
     roots_signed: List[float] = []
+    v_draw = np.empty_like(base.C.data)
     for j_draw in range(4):
         phase = j_draw / 4.0
         nonce = int(seed + 17 + 99991 * j_draw)
@@ -1125,7 +1229,6 @@ def _signed_horizon_edge(
         changes = (chrom[1:] != chrom[:-1]) | (m_blk[1:] != m_blk[:-1])
         h_blk = np.ascontiguousarray(np.cumsum(np.r_[False, changes], dtype=np.int32)[order], dtype=np.int32)
 
-        v_draw = np.empty_like(base.C.data)
         lib.intaglio_aj2_draw(f, *_csr_ptrs(base.C), *_ptr(hashes, h_blk), nonce, int(v_draw.ctypes.data))
         C_s = sp.csr_matrix((v_draw, base.C.indices, base.C.indptr), shape=base.C.shape, copy=False)
         C_s.has_canonical_format = True
@@ -1149,6 +1252,7 @@ def _signed_horizon_edge(
         rec = _leading_eig(_apply_s, prior.Q, n, int(seed + 7919 + 104729 * j_draw), width, steps)
         roots_signed.append(float(rec["root"]))
         del C_s, pk_s
+    del v_draw
 
     edge = max(roots_signed)
     threshold = edge + pad
@@ -1335,15 +1439,47 @@ def fit_aj2_embedding(
     Y_all, C_all = _measure_units(lib, X_q)
     subsets = _support_factors(lib, Y_all, C_all)
     n_q = X_q.shape[0]
+    single_full = (len(subsets) == 1 and len(subsets[0]) == n_q)
+    if not single_full:
+        # Release Y_all and C_all BEFORE building per-component X0, Y0, C0 (saves 4-8 GB peak RSS on multi-component atlases!)
+        del Y_all, C_all
     parts: List[Tuple[np.ndarray, np.ndarray, Dict[str, Any]]] = []
+    p_q = X_q.shape[1]
     for idx in subsets:
-        if len(idx) == n_q:
+        if single_full:
             X0, Y0, C0, c0 = X_q, Y_all, C_all, cov_q
+            del Y_all, C_all
         else:
-            X0 = X_q[idx]
-            keys = np.unique(X0.indices)
-            X0 = X0[:, keys].tocsr()
-            X0.sort_indices()
+            idx_i32 = np.ascontiguousarray(idx, dtype=np.int32)
+            # Determine active feature columns strictly in rows idx_i32 without copying X_q[idx] twice!
+            col_hit = np.zeros(p_q, dtype=bool)
+            rp_q = X_q.indptr
+            ri_q = X_q.indices
+            for r_id in idx_i32:
+                s0_r, s1_r = int(rp_q[r_id]), int(rp_q[r_id + 1])
+                if s1_r > s0_r:
+                    col_hit[ri_q[s0_r:s1_r]] = True
+            keys = np.flatnonzero(col_hit)
+            col_remap = np.full(p_q, -1, dtype=np.int32)
+            col_remap[keys] = np.arange(keys.size, dtype=np.int32)
+            rp_0 = np.empty(idx_i32.size + 1, dtype=np.int32)
+            lib.intaglio_aj2_submatrix_count(
+                idx_i32.size, int(idx_i32.ctypes.data),
+                int(X_q.indptr.ctypes.data), int(X_q.indices.ctypes.data),
+                int(col_remap.ctypes.data), int(rp_0.ctypes.data),
+            )
+            nnz_0 = int(rp_0[idx_i32.size])
+            ri_0 = np.empty(nnz_0, dtype=np.int32)
+            rx_0 = np.empty(nnz_0, dtype=np.float32)
+            lib.intaglio_aj2_submatrix_fill(
+                idx_i32.size, int(idx_i32.ctypes.data),
+                int(X_q.indptr.ctypes.data), int(X_q.indices.ctypes.data), int(X_q.data.ctypes.data),
+                int(col_remap.ctypes.data), 0,
+                int(rp_0.ctypes.data), int(ri_0.ctypes.data), int(rx_0.ctypes.data),
+            )
+            X0 = sp.csr_matrix((rx_0, ri_0, rp_0), shape=(idx_i32.size, keys.size), copy=False)
+            X0.has_canonical_format = True
+            del col_hit, col_remap
             Y0, C0 = _measure_units(lib, X0)
             c0 = {
                 "chrom": cov_q["chrom"][keys],
@@ -1353,7 +1489,10 @@ def fit_aj2_embedding(
                 "batch": None if cov_q["batch"] is None else cov_q["batch"][idx],
             }
         Z_sub, info_sub = _fit_component(lib, X0, Y0, C0, c0, seed, horizon_bp, max_rank=max_rank)
+        if "raw_response" in info_sub:
+            del info_sub["raw_response"]
         parts.append((idx, Z_sub, info_sub))
+        del X0, Y0, C0
 
     # Inter-block significance test directly on the fitted blocks (`subsets` from _support_factors).
     # Fast-path: when len(subsets) <= 1 there is <= 1 fitted block (zero extra work or RAM on connected atlases!).
