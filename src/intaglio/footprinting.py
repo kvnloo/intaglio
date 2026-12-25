@@ -457,11 +457,11 @@ def footprint_tfs(
     mu_l_short = float(np.sum(h_short * lens_grid))
     sd_l_short = float(np.sqrt(max(float(np.sum(h_short * ((lens_grid - mu_l_short) ** 2))), 1.0)))
     max_mot_hw = max((m.prob.shape[0] // 2 for m in motifs_use), default=10)
-    # Zero-constant semicircle chord bound 2*sqrt(mu*(L-mu)) matches mu+sd on centered ATAC NFR peaks
-    # while smoothly pulling R_nfr back when a long-fragment histogram rises into the nfr_max wall.
-    r_chord = int(round(2.0 * np.sqrt(max(mu_l_short * max(float(nfr_max) - mu_l_short, 0.0), 0.0))))
+    # Exact harmonic-mean boundary span 4*mu*(L-mu)/L (= L at centered p=0.5 -> ENCODE untouched;
+    # contracts quadratically when a non-nucleosomal single-hump library rises into the nfr_max wall).
+    r_harm = int(round(4.0 * max(mu_l_short * max(float(nfr_max) - mu_l_short, 0.0), 0.0) / max(float(nfr_max), 1.0)))
     min_r_phys = max_mot_hw + int(np.ceil(3.5 * 4.5)) + 1
-    R_nfr = int(max(min_r_phys, min(nfr_max, int(round(mu_l_short + sd_l_short)), r_chord)))
+    R_nfr = int(max(min_r_phys, min(nfr_max, int(round(mu_l_short + sd_l_short)), r_harm)))
     win_len = 2 * R_nfr + 1
 
     def geom_span_prob(hw: int) -> float:

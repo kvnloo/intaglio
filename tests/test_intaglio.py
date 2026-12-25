@@ -5644,3 +5644,133 @@ def test_v0142_tiled_giant_span_cpp_matches_python_reference_and_bounds_ram():
             ob2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), om2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
         )
         assert (_vm() - vm0) < 64.0, f"Tiled 24-Mb giant span exceeded 64 MB RAM delta: {_vm() - vm0:.1f} MB"
+def test_v0143_nucleosome_periodicity_pava_qbic_rejects_long_single_humps_and_detects_weak_atac():
+    """Verify 10-bp PAVA Quasi-BIC nucleosome periodicity detector rejects 165/210-bp single-hump
+    unimodal libraries, detects shallow 800-frag weak-nucleosome ATAC, and handles degenerate inputs."""
+    from intaglio.fragments import infer_fragment_physics
+
+    rng = np.random.default_rng(1431)
+    def _hist(arr):
+        a = np.asarray(np.round(arr), dtype=np.int64)
+        a = a[(a >= 1) & (a < 1000)]
+        return np.bincount(a, minlength=1000).astype(np.float64)
+
+    # Long single-hump unimodal libraries must NOT be called nucleosome-periodic (v0.14.2 falsely returned True!)
+    for mu in (165.0, 210.0):
+        ph = infer_fragment_physics(_hist(rng.normal(mu, 30.0, size=50_000)))
+        assert ph.has_nucleosome_periodicity is False, f"Single-hump {mu} bp falsely called periodic"
+
+    # Shallow 800-frag weak-nucleosome (15%) ATAC library must be detected (v0.14.2 missed!)
+    weak_atac = np.concatenate([rng.normal(65.0, 18.0, size=680), rng.normal(195.0, 22.0, size=120)])
+    ph_weak = infer_fragment_physics(_hist(weak_atac))
+    assert ph_weak.has_nucleosome_periodicity is True
+
+    # Degenerate and extreme-scale unimodal inputs must stay False with finite outputs
+    assert infer_fragment_physics(np.zeros(1000, dtype=np.float64)).has_nucleosome_periodicity is False
+    for c_len in (80, 100, 165, 210):
+        h_c = np.zeros(1000, dtype=np.float64)
+        h_c[c_len] = 50_000.0
+        assert infer_fragment_physics(h_c).has_nucleosome_periodicity is False
+    h_long = np.zeros(1000, dtype=np.float64)
+    h_long[400] = 10_000.0
+    assert infer_fragment_physics(h_long).has_nucleosome_periodicity is False
+    h_huge = _hist(rng.normal(165.0, 30.0, size=50_000)) * 2000.0  # 1e8 total fragments
+    assert infer_fragment_physics(h_huge).has_nucleosome_periodicity is False
+
+
+def test_v0143_bg_element_eb_alpha_scales_hard_masked_fasta(tmp_path):
+    """Verify _fit_bg_element_tn5_bias scales background exposure on scattered N-masked unbiased FASTAs
+    so EB shrinkage approaches the flat upper bound instead of collapsing."""
+    import gzip
+    from intaglio.differential import _FastFastaReader, _fit_bg_element_tn5_bias
+
+    rng = np.random.default_rng(1432)
+    fa_p = tmp_path / "hardmasked.fa"
+    seqs = {}
+    with open(fa_p, "w") as fh:
+        for ch in ("chr1", "chr2"):
+            a = rng.choice(list("ACGT"), size=240_000)
+            # Place 1-bp N masks every 9 bp (coprime to stride 4! 8 valid single bases vs 2 valid 7-mers ->
+            # ratio 0.25 so v0.14.2's unscaled bg_k_tot collapses eb_prior_pseudo << 50 while v0.14.3 stays >= 300!)
+            for p0 in range(0, 240_000, 9):
+                a[p0] = "N"
+            s = "".join(a)
+            seqs[ch] = s
+            fh.write(f">{ch}\n" + "\n".join(s[i : i + 80] for i in range(0, len(s), 80)) + "\n")
+    fp_p = tmp_path / "unbiased_hm.tsv.gz"
+    with gzip.open(fp_p, "wt") as gz:
+        for ch in ("chr1", "chr2"):
+            s = seqs[ch]
+            # With N every 9 bp (at 9m), center position 9m+4 has clean 7-mer [9m+1..9m+7]; length 126 = 14*9!
+            valid_starts = [p for p in range(202, 239_500, 9)]
+            chosen = np.sort(rng.choice(valid_starts, size=6000, replace=False))
+            for s0 in chosen:
+                gz.write(f"{ch}\t{int(s0)}\t{int(s0) + 126}\tBULK\t1\n")
+    ds = intaglio.ingest_fragments(
+        str(fp_p), ["BULK"], {"chr1": 240_000, "chr2": 240_000}, fasta_path=str(fa_p), shard_dir=str(tmp_path / "sh")
+    )
+    fr = _FastFastaReader(str(fa_p))
+    try:
+        m = _fit_bg_element_tn5_bias(ds, fr, {}, None)
+    finally:
+        fr.close()
+    assert m is not None
+    # Unscaled v0.14.2 collapses eb_prior_pseudo below ~50 on scattered N-masked FASTA;
+    # scaled + stride-1 v0.14.3 hits canonical alpha ~1000 -> eb_prior_pseudo = 0.5 * alpha >= 300!
+    assert m.eb_prior_pseudo >= 300.0, f"Expected high EB alpha on unbiased N-masked FASTA, got {m.eb_prior_pseudo}"
+
+
+def test_v0143_bg_element_eb_alpha_canonical_pairs_unbiased_on_shallow_bias(tmp_path):
+    """Verify merging reverse-complement k-mer pairs before _fit_gamma_poisson_eb_alpha avoids
+    half-count upward alpha bias on shallow Tn5-biased libraries."""
+    import gzip
+    from intaglio.differential import _FastFastaReader, _fit_bg_element_tn5_bias
+
+    rng = np.random.default_rng(1433)
+    n_k = 1 << 14
+    rc_idx = np.empty(n_k, dtype=np.int32)
+    for c in range(n_k):
+        rc = 0; t = c
+        for _ in range(7):
+            rc = (rc << 2) | (3 - (t & 3)); t >>= 2
+        rc_idx[c] = rc
+    w_k = np.empty(n_k, dtype=np.float64)
+    lt = np.arange(n_k) < rc_idx
+    g_draw = rng.gamma(shape=3.0, scale=1.0 / 3.0, size=int(lt.sum()))
+    w_k[lt] = g_draw
+    w_k[rc_idx[lt]] = g_draw
+
+    b2i = np.full(256, -1, dtype=np.int8)
+    b2i[ord("A")] = 0; b2i[ord("C")] = 1; b2i[ord("G")] = 2; b2i[ord("T")] = 3
+
+    fa_p = tmp_path / "shallow_bias.fa"
+    fp_p = tmp_path / "shallow_bias.tsv.gz"
+    with open(fa_p, "w") as fh, gzip.open(fp_p, "wt") as gz:
+        for ch in ("chr1", "chr2"):
+            s = "".join(rng.choice(list("ACGT"), size=300_000))
+            fh.write(f">{ch}\n" + "\n".join(s[i : i + 80] for i in range(0, len(s), 80)) + "\n")
+            arr = b2i[np.frombuffer(s.encode("ascii"), dtype=np.uint8)]
+            codes = np.zeros(len(arr) - 6, dtype=np.int32)
+            for j in range(7):
+                codes = (codes << 2) | arr[j : j + len(codes)]
+            # Sample shallow pre-shifted fragments (shift_L=0, shift_R=0 -> exact biased cuts at s and s+120!)
+            # Weight by w_k[s] * w_k[s+120] so BOTH ends exhibit exact Gamma(3) sequence preference!
+            pos_grid = np.arange(20, 299_500, dtype=np.int64)
+            probs = w_k[codes[pos_grid - 3]] * w_k[codes[pos_grid + 120 - 3]]
+            probs /= probs.sum()
+            chosen = np.sort(rng.choice(pos_grid, size=4_500, replace=False, p=probs))
+            for s0 in chosen:
+                gz.write(f"{ch}\t{int(s0)}\t{int(s0) + 120}\tBULK\t1\n")
+
+    ds = intaglio.ingest_fragments(
+        str(fp_p), ["BULK"], {"chr1": 300_000, "chr2": 300_000}, fasta_path=str(fa_p), shard_dir=str(tmp_path / "sh")
+    )
+    fr = _FastFastaReader(str(fa_p))
+    try:
+        m = _fit_bg_element_tn5_bias(ds, fr, {}, None)
+    finally:
+        fr.close()
+    assert m is not None
+    # On ~2.2 cuts/canonical-7mer with Gamma(3), v0.14.2's unmerged half-counts inflate eb_prior_pseudo > 15;
+    # canonical-pair v0.14.3 recovers alpha_canon ~ 3.0 -> eb_prior_pseudo = 0.5 * alpha_canon < 5.0!
+    assert m.eb_prior_pseudo < 5.0, f"Expected canonical-pair eb_prior_pseudo < 5.0 on shallow Gamma(3), got {m.eb_prior_pseudo}"

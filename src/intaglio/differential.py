@@ -1855,7 +1855,31 @@ def _fit_bg_element_tn5_bias(
         return None
     obs_k_tot = sum(obs_k_chr.values())
     bg_k_tot = sum(bg_k_chr.values())
-    eb_alpha = float(_fit_gamma_poisson_eb_alpha(obs_k_tot, bg_k_tot))
+    # Merge reverse-complement k-mer pairs into total canonical cut weights (fractional when
+    # block-downsampled by min(1, median/block_count)) and scale expected background counts to
+    # match total observed cut weights even on hard-masked FASTAs.
+    # Because get_loco_log_tables evaluates strand-symmetrized half-counts (0.5 * N_p, 0.5 * E_p),
+    # the exact Bayes-consistent per-strand pseudo-count is 0.5 * alpha_canon.
+    n_k = int(obs_k_tot.size)
+    rc_idx = np.empty(n_k, dtype=np.int32)
+    for _c in range(n_k):
+        _rc = 0
+        _t = _c
+        for _ in range(k_core):
+            _rc = (_rc << 2) | (3 - (_t & 3))
+            _t >>= 2
+        rc_idx[_c] = _rc
+    c_arr = np.arange(n_k, dtype=np.int32)
+    lt_m = c_arr < rc_idx
+    eq_m = c_arr == rc_idx
+    ok_canon = obs_k_tot[lt_m] + obs_k_tot[rc_idx[lt_m]]
+    bk_canon = bg_k_tot[lt_m] + bg_k_tot[rc_idx[lt_m]]
+    if np.any(eq_m):
+        ok_canon = np.concatenate([ok_canon, obs_k_tot[eq_m]])
+        bk_canon = np.concatenate([bk_canon, bg_k_tot[eq_m]])
+    rate_canon = (float(ok_canon.sum()) + 1e-12) / (float(bk_canon.sum()) + 1e-12)
+    alpha_canon = float(_fit_gamma_poisson_eb_alpha(ok_canon, bk_canon * rate_canon))
+    eb_alpha = 0.5 * alpha_canon
     return Tn5BiasModel(
         k_core=k_core,
         block_bp=block_bp,

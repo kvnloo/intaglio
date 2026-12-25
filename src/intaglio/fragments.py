@@ -110,6 +110,140 @@ def read_chrom_shard(shard_dir: str | Path, cid: int, n_chroms: int, memmap: boo
     return np.ascontiguousarray(arr[m, :3], dtype=np.int32) if np.any(m) else np.zeros((0, 3), dtype=np.int32)
 
 
+def _pava_inc_1d(y: np.ndarray) -> Tuple[np.ndarray, int]:
+    """Exact O(M) unweighted Pool-Adjacent-Violators non-decreasing Poisson/L2 MLE."""
+    vals: List[float] = []
+    wts: List[int] = []
+    for v in y:
+        vals.append(float(v))
+        wts.append(1)
+        while len(vals) >= 2 and vals[-2] > vals[-1]:
+            w = wts[-2] + wts[-1]
+            vals[-2] = (vals[-2] * wts[-2] + vals[-1] * wts[-1]) / w
+            wts[-2] = w
+            vals.pop()
+            wts.pop()
+    out = np.empty(len(y), dtype=np.float64)
+    pos = 0
+    for v, w in zip(vals, wts):
+        out[pos : pos + w] = v
+        pos += w
+    return out, len(vals)
+
+
+def _pava_dec_1d(y: np.ndarray) -> Tuple[np.ndarray, int]:
+    """Exact O(M) unweighted Pool-Adjacent-Violators non-increasing Poisson/L2 MLE."""
+    f, k = _pava_inc_1d(y[::-1])
+    return f[::-1].copy(), k
+
+
+def _poisson_deviance_1d(y: np.ndarray, mu: np.ndarray) -> float:
+    """Exact Poisson deviance 2 * sum(y * log(y / mu) - (y - mu))."""
+    mc = np.maximum(mu, 1e-12)
+    pos = y > 0.0
+    safe_y = np.where(pos, y, 1.0)
+    d = np.where(pos, y * np.log(safe_y / mc) - (y - mc), mc)
+    return float(2.0 * np.sum(d))
+
+
+def _fit_unimodal_poisson_pava(
+    y: np.ndarray, m_lo: int = 0, m_hi: Optional[int] = None
+) -> Tuple[float, np.ndarray, int, int]:
+    """Exact unimodal Poisson MLE on y[0..M-1] via mode-indexed increasing/decreasing PAVA."""
+    m_len = int(y.size)
+    if m_hi is None:
+        m_hi = m_len - 1
+    best_d = float("inf")
+    best_mu = np.full(m_len, float(np.mean(y)) if m_len else 0.0, dtype=np.float64)
+    best_p = 1
+    best_m = m_lo
+    for m in range(m_lo, m_hi + 1):
+        fl, pl = _pava_inc_1d(y[: m + 1])
+        fr, pr = _pava_dec_1d(y[m:])
+        mu = np.empty(m_len, dtype=np.float64)
+        mu[:m] = fl[:-1]
+        mu[m] = max(fl[-1], fr[0])
+        mu[m + 1 :] = fr[1:]
+        if m + 1 < m_len:
+            fr2, pr2 = _pava_dec_1d(y[m + 1 :])
+            if fl[-1] >= fr2[0]:
+                mu1 = np.concatenate([fl, fr2])
+                d1 = _poisson_deviance_1d(y, mu1)
+                p1 = pl + pr2
+            else:
+                mu1, d1, p1 = mu, _poisson_deviance_1d(y, mu), pl + pr - 1
+        else:
+            mu1, d1, p1 = fl, _poisson_deviance_1d(y, fl), pl
+        if m > 0:
+            fl2, pl2 = _pava_inc_1d(y[:m])
+            if fr[0] >= fl2[-1]:
+                mu2 = np.concatenate([fl2, fr])
+                d2 = _poisson_deviance_1d(y, mu2)
+                p2 = pl2 + pr
+            else:
+                mu2, d2, p2 = mu1, d1, p1
+        else:
+            mu2, d2, p2 = fr, _poisson_deviance_1d(y, fr), pr
+        if d2 < d1:
+            d1, mu1, p1 = d2, mu2, p2
+        if d1 < best_d:
+            best_d, best_mu, best_p, best_m = d1, mu1, p1, m
+    return best_d, best_mu, best_p, best_m
+
+
+def _detect_nucleosome_periodicity_pava(len_hist: np.ndarray, bin_bp: int = 10) -> bool:
+    """Zero-threshold unimodal-vs-bimodal Poisson PAVA Quasi-BIC nucleosome periodicity test.
+
+    Aggregates fragment lengths on [20, 290) bp at one B-DNA helical turn (10 bp, M=27 bins, below dinucleosome rise)
+    to average out the 10.5-bp rotational groove ripple, then compares the exact unimodal
+    Poisson MLE (p0 pieces + 1 mode) against a tight upper-bound split-point bimodal NFR+mononucleosome fit
+    (p1 pieces + 2 modes + 1 valley) with residual-deviance quasi-Poisson dispersion phi1:
+        Quasi-BIC = (D0 - D1) / max(1, D1 / max(1, M - p1)) - max(3, (p1 - p0) + 2) * log(M) > 0.
+    """
+    h = np.asarray(len_hist, dtype=np.float64)
+    if bin_bp <= 0 or h.size < 20 + bin_bp * 5:
+        return False
+    hi_end = min(290, int(h.size))
+    n_bins = (hi_end - 20) // bin_bp
+    if n_bins < 5:
+        return False
+    y = h[20 : 20 + n_bins * bin_bp].reshape(n_bins, bin_bp).sum(axis=1)
+    if not np.all(np.isfinite(y)) or float(y.sum()) <= 0.0:
+        return False
+    nfr_hi = max(1, min(n_bins - 3, (120 - 20) // bin_bp))
+    nuc_lo = max(nfr_hi + 1, min(n_bins - 2, (140 - 20) // bin_bp))
+    nuc_hi = max(nuc_lo, min(n_bins - 1, (240 - 20) // bin_bp))
+    if nuc_lo >= n_bins - 1:
+        return False
+
+    d0, _, p0, _ = _fit_unimodal_poisson_pava(y)
+    d1 = float("inf")
+    p1 = 2
+    for v in range(1, min(nuc_hi, n_bins - 1)):
+        _, mul, pl, ml = _fit_unimodal_poisson_pava(y[: v + 1], m_lo=0, m_hi=min(nfr_hi, v))
+        _, mur, pr, mr_rel = _fit_unimodal_poisson_pava(
+            y[v:], m_lo=max(0, nuc_lo - v), m_hi=min(nuc_hi - v, n_bins - 1 - v)
+        )
+        mr = v + mr_rel
+        if not (ml < v < mr):
+            continue
+        mu = np.empty(n_bins, dtype=np.float64)
+        mu[:v] = mul[:-1]
+        mu[v] = min(mul[-1], mur[0])
+        mu[v + 1 :] = mur[1:]
+        d_tot = _poisson_deviance_1d(y, mu)
+        if d_tot < d1:
+            d1 = d_tot
+            p1 = pl + pr - 1
+    if not np.isfinite(d1):
+        return False
+    dd = max(0.0, d0 - d1)
+    dk = max(3, (p1 - p0) + 2)
+    df_res = max(1, n_bins - p1)
+    phi1 = max(1.0, d1 / float(df_res))
+    return bool((dd / phi1) - float(dk) * float(np.log(float(n_bins))) > 0.0)
+
+
 def infer_fragment_physics(len_hist: np.ndarray) -> FragmentPhysics:
     """Derive empirical NFR scale, nucleosome repeat L_nuc, and leaf resolution directly from p(l)."""
     h = np.asarray(len_hist, dtype=np.float64)
@@ -129,14 +263,7 @@ def infer_fragment_physics(len_hist: np.ndarray) -> FragmentPhysics:
     valley_hi = max(valley_lo + 5, nuc_peak - 5)
     valley = int(valley_lo + np.argmin(hs[valley_lo:valley_hi + 1]))
 
-    r_lo = min(nuc_peak + 15, hs.size - 1)
-    r_hi = min(330, hs.size - 1)
-    valley_r = int(r_lo + np.argmin(hs[r_lo : r_hi + 1])) if r_hi > r_lo else valley
-    v_ref = max(float(hs[valley]), float(hs[valley_r]))
-    n_eff_ker = 1.0 / float(np.sum(ker * ker))
-    pk_val = float(hs[nuc_peak])
-    z_nuc = (pk_val - v_ref) / np.sqrt(max((pk_val + v_ref) / n_eff_ker, 1e-12))
-    has_nuc = bool(pk_val > 1.15 * v_ref and z_nuc >= 5.0 and pk_val > 0.05 * float(hs[nfr_mode]))
+    has_nuc = _detect_nucleosome_periodicity_pava(h, bin_bp=10)
     if has_nuc:
         nfr_upper = int(np.clip(valley, 80, 155))
         nuc_repeat = int(np.clip(nuc_peak, 150, 220))

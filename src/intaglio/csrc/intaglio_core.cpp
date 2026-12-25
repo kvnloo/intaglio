@@ -1143,6 +1143,53 @@ int64_t intaglio_count_tn5_bias_chrom(
             int64_t s0 = std::max<int64_t>(12, static_cast<int64_t>(b) * block_bp);
             int64_t e0 = std::min<int64_t>(chrom_len - 12, static_cast<int64_t>(b + 1) * block_bp);
             if (e0 <= s0) continue;
+            if (!do_dinuc) {
+                // Exact stride-1 rolling k-mer background over valid k-mers (zero stride-4 sampling noise
+                // on small/masked genomes and exact valid-kmer normalization!).
+                const int64_t x_lo = std::max<int64_t>(half_k, s0);
+                const int64_t x_hi = std::min<int64_t>(chrom_len - (k_core - half_k), e0);
+                if (x_hi <= x_lo) continue;
+                const uint32_t kmask = static_cast<uint32_t>((1u << (2 * k_core)) - 1u);
+                const int64_t p_start = x_lo - half_k;
+                const int64_t p_end = x_hi + (k_core - half_k) - 1;
+                uint32_t code = 0;
+                int run = 0;
+                uint32_t cbuf[512];
+                int32_t n_valid_k = 0;
+                const bool use_buf = ((x_hi - x_lo) <= 512);
+                for (int64_t p = p_start; p < p_end; ++p) {
+                    int bb = base_to_2bit(chrom_seq[p]);
+                    if (bb < 0) { code = 0; run = 0; continue; }
+                    code = ((code << 2) | static_cast<uint32_t>(bb)) & kmask;
+                    if (++run >= k_core) {
+                        if (use_buf) cbuf[n_valid_k] = code;
+                        ++n_valid_k;
+                    }
+                }
+                if (n_valid_k <= 0) continue;
+                const double wp = ow / static_cast<double>(n_valid_k);
+                const double hwp = 0.5 * wp;
+                if (use_buf) {
+                    for (int32_t j = 0; j < n_valid_k; ++j) {
+                        uint32_t c = cbuf[j];
+                        bk[c] += hwp;
+                        bk[revcomp_kmer(c, k_core)] += hwp;
+                    }
+                } else {
+                    code = 0;
+                    run = 0;
+                    for (int64_t p = p_start; p < p_end; ++p) {
+                        int bb = base_to_2bit(chrom_seq[p]);
+                        if (bb < 0) { code = 0; run = 0; continue; }
+                        code = ((code << 2) | static_cast<uint32_t>(bb)) & kmask;
+                        if (++run >= k_core) {
+                            bk[code] += hwp;
+                            bk[revcomp_kmer(code, k_core)] += hwp;
+                        }
+                    }
+                }
+                continue;
+            }
             // Stride 4 bp inside each ~168 bp block (42 samples/block -> unbiased exact local bg, 4x faster)
             int32_t n_valid = 0;
             for (int64_t x = s0; x < e0; x += 4) {
