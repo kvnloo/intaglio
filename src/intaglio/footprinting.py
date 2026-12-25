@@ -329,8 +329,8 @@ def _compute_sbb_binding_posterior(
     """Compute calibrated per-site TF binding posterior ``p_bind`` in ``[0, 1]`` and ``occ_score``
     via one unified continuous Noisy-OR (Law of Total Probability) decomposition:
 
-    1. Pure-chromatin local openness ``P(open_i) = expit(2 * (z_open_i - c_open))`` where ``c_open`` solves
-       ``mean_{ctrl u {0}} expit(2 * (z_open - c_open)) = alpha`` strictly on chromatin cleavage z-scores
+    1. Pure-chromatin local openness ``P(open_i) = expit((pi / sqrt(3)) * (z_open_i - c_open))`` where ``c_open`` solves
+       ``mean_{ctrl u {0}} expit((pi / sqrt(3)) * (z_open - c_open)) = alpha`` strictly on chromatin cleavage z-scores
        (zero sequence input; immune to closed-chromatin sequence repeats).
     2. Thermodynamic mass-action occupancy ``P(occ_i) = expit((s_chrom_i - c_chrom) + seq_term_i)`` where
        ``c_chrom`` solves ``mean_{ctrl u {s_chrom_bg}} expit(s_chrom - c_chrom) = alpha`` strictly on
@@ -339,7 +339,7 @@ def _compute_sbb_binding_posterior(
        local and absolute openness enrichment across all control counts.
     3. Direct steric footprint detection ``p_A = P(open_i) * [pi_i * (1 - B(q_i))] / [pi_i + (1 - pi_i) * B(q_i)]``
        with Sellke-Bayarri-Berger ``B(q) = min(1, -e * q * ln(q))`` for ``q < 1/e`` (``1`` for ``q >= 1/e``)
-       and mass-action prior ``pi_i = alpha * (0.5 + P(occ_i))``, combined via the Law of Total Probability
+       and mass-action prior ``pi_i = alpha * ((1 - alpha) + P(occ_i))``, combined via the Law of Total Probability
        with residual dynamic occupancy ``alpha * P(occ_i)``:
            ``p_bind = 1_{M >= min_cuts} * [p_A + (1 - p_A) * alpha * P(occ_i)]``.
        Whenever ``q >= 1/e`` (no steric footprint), ``p_A = 0`` continuously and ``p_bind <= alpha``.
@@ -375,10 +375,11 @@ def _compute_sbb_binding_posterior(
 
     _rtol = 4.0 * float(np.finfo(np.float64).eps)
     z_ctrl = np.sort(np.concatenate(([0.0], z_open[cl])))
-    lo_op = float(z_ctrl[0]) - 0.5 * logit_1ma - 4.0
-    hi_op = float(z_ctrl[-1]) + 0.5 * logit_1ma + 4.0
-    c_open = float(_brentq_sbb(lambda c: float(np.mean(_expit_sbb(2.0 * (z_ctrl - c)))) - a_prior, lo_op, hi_op, xtol=1e-15, rtol=_rtol))
-    p_open = _expit_sbb(2.0 * (z_open - c_open))
+    _open_slope = float(np.pi / np.sqrt(3.0))
+    lo_op = float(z_ctrl[0]) - (1.0 / _open_slope) * logit_1ma - 4.0
+    hi_op = float(z_ctrl[-1]) + (1.0 / _open_slope) * logit_1ma + 4.0
+    c_open = float(_brentq_sbb(lambda c: float(np.mean(_expit_sbb(_open_slope * (z_ctrl - c)))) - a_prior, lo_op, hi_op, xtol=1e-15, rtol=_rtol))
+    p_open = _expit_sbb(_open_slope * (z_open - c_open))
 
     sch = z_rel if s_chrom is None else np.where(np.isfinite(s_chrom), np.asarray(s_chrom, dtype=np.float64), float(s_chrom_bg))
     seq_t = np.zeros(n, dtype=np.float64) if seq_term is None else np.where(np.isfinite(seq_term), np.asarray(seq_term, dtype=np.float64), 0.0)
@@ -389,7 +390,7 @@ def _compute_sbb_binding_posterior(
     p_occ = _expit_sbb((sch - c_chrom) + seq_t)
 
     sbb_b = np.where(q_clip < (1.0 / np.e), np.minimum(1.0, -np.e * q_clip * np.log(q_clip)), 1.0)
-    pi_i = np.clip(a_prior * (0.5 + p_occ), 1e-15, 1.0 - 1e-15)
+    pi_i = np.clip(a_prior * ((1.0 - a_prior) + p_occ), 1e-15, 1.0 - 1e-15)
     p_a = p_open * ((pi_i * (1.0 - sbb_b)) / (pi_i + (1.0 - pi_i) * sbb_b))
     p_bind = np.where(valid_site, p_a + (1.0 - p_a) * (a_prior * p_occ), 0.0)
     occ_score = np.where(valid_site, z_f_clean, 0.0)
@@ -447,15 +448,17 @@ def footprint_tfs(
     emp_gc = _dataset_empirical_gc(dataset)
     motifs_use = recalibrate_motifs_for_gc(motifs, emp_gc) if (calibrate_to_genome_gc and abs(emp_gc - 0.5) > 0.01) else list(motifs)
 
-    R_nfr = int(max(40, min(100, round(dataset.physics.nfr_upper_bp * 0.65))))
     nfr_max = int(dataset.physics.nfr_upper_bp)
-    win_len = 2 * R_nfr + 1
-
     h_short = dataset.physics.len_hist[: nfr_max + 1].astype(np.float64)
     if h_short.sum() <= 0:
         h_short = np.ones(nfr_max + 1, dtype=np.float64)
     h_short /= h_short.sum()
     lens_grid = np.arange(nfr_max + 1, dtype=np.float64)
+    mu_l_short = float(np.sum(h_short * lens_grid))
+    sd_l_short = float(np.sqrt(max(float(np.sum(h_short * ((lens_grid - mu_l_short) ** 2))), 1.0)))
+    max_mot_hw = max((m.prob.shape[0] // 2 for m in motifs_use), default=10)
+    R_nfr = int(max(max_mot_hw + 1, min(nfr_max, int(round(mu_l_short + sd_l_short)))))
+    win_len = 2 * R_nfr + 1
 
     def geom_span_prob(hw: int) -> float:
         p = float(np.sum(h_short * np.maximum(0.0, lens_grid - 2.0 * hw)) / max(2.0 * R_nfr, 1.0))
@@ -495,7 +498,7 @@ def footprint_tfs(
     mean_c = float(np.mean(pos_c)) if pos_c.size > 0 else 1.0
     open_thr = max(3.0, mean_c + 3.0 * np.sqrt(max(mean_c, 1.0)))
     is_open_leaf = col_tot >= open_thr
-    is_closed_leaf = (col_tot >= 1.0) & (col_tot <= max(2.0, med_c))
+    is_closed_leaf = (col_tot > 0.0) & (col_tot <= med_c + np.sqrt(max(med_c, 1.0)))
 
     if cell_mask is not None:
         m_sub = np.asarray(cell_mask, dtype=bool).ravel()

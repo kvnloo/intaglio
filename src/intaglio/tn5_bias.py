@@ -224,6 +224,90 @@ class Tn5BiasModel:
         return out
 
 
+def _is_start_sorted(frags_mm: np.ndarray, check_chunk: int = 4_000_000) -> bool:
+    """Check whether shard start coordinates are non-decreasing in bounded-memory chunks."""
+    n_raw = int(frags_mm.shape[0])
+    if n_raw <= 1:
+        return True
+    prev_last = int(frags_mm[0, 0])
+    for pos in range(0, n_raw, check_chunk):
+        s_ch = np.asarray(frags_mm[pos : min(n_raw, pos + check_chunk), 0], dtype=np.int32)
+        if int(s_ch[0]) < prev_last:
+            return False
+        if s_ch.size > 1 and not bool(np.all(s_ch[:-1] <= s_ch[1:])):
+            return False
+        prev_last = int(s_ch[-1])
+    return True
+
+
+def _iter_dedup_shard_chunks(frags_mm: np.ndarray, lib, chunk_rows: int = 4_000_000):
+    """Yield copied unique 96-bit (start, end, cell_id) chunks (~137 MB NumPy peak on 40M sorted rows)."""
+    from .footprinting import _dedup_frags_96bit
+    n_raw = int(frags_mm.shape[0])
+    if n_raw == 0:
+        return
+    if n_raw > chunk_rows and not _is_start_sorted(frags_mm, check_chunk=chunk_rows):
+        buf = np.array(frags_mm, dtype=np.int32, order="C", copy=True)
+        u_view = _dedup_frags_96bit(buf, lib)
+        u_copy = u_view.copy()
+        del u_view, buf
+        yield u_copy
+        return
+    pos = 0
+    while pos < n_raw:
+        end = min(n_raw, pos + chunk_rows)
+        if end < n_raw:
+            s_edge = int(frags_mm[end - 1, 0])
+            while end < n_raw and int(frags_mm[end, 0]) == s_edge:
+                end += 1
+        buf = np.array(frags_mm[pos:end], dtype=np.int32, order="C", copy=True)
+        u_view = _dedup_frags_96bit(buf, lib)
+        u_copy = u_view.copy()
+        del u_view, buf
+        yield u_copy
+        pos = end
+
+
+def _dedup_shard_subsample_streaming(
+    frags_mm: np.ndarray,
+    lib,
+    max_keep: int,
+    chunk_rows: int = 4_000_000,
+) -> Tuple[np.ndarray, int]:
+    """Deduplicate and deterministically stride-subsample a shard (~235-251 MB NumPy peak on 10M-40M sorted unique rows, ~126 MB at 8x dup)."""
+    n_raw = int(frags_mm.shape[0])
+    if n_raw == 0:
+        return np.zeros((0, 3), dtype=np.int32), 0
+    # Single-pass path for chromosomes <= chunk_rows or unsorted (e.g. name-sorted BAM) shards
+    if n_raw <= chunk_rows or not _is_start_sorted(frags_mm, check_chunk=chunk_rows):
+        from .footprinting import _dedup_frags_96bit
+        buf = np.array(frags_mm, dtype=np.int32, order="C", copy=True)
+        u_view = _dedup_frags_96bit(buf, lib)
+        n_uniq = int(u_view.shape[0])
+        step = max(1, n_uniq // max_keep)
+        out = np.ascontiguousarray(u_view[::step], dtype=np.int32).copy()
+        del u_view, buf
+        return out, n_uniq
+    # Pass 1: count total unique rows with zero chunk retention
+    n_uniq = 0
+    for u_ch in _iter_dedup_shard_chunks(frags_mm, lib, chunk_rows=chunk_rows):
+        n_uniq += int(u_ch.shape[0])
+    if n_uniq == 0:
+        return np.zeros((0, 3), dtype=np.int32), 0
+    # Pass 2: exact running-offset striding across start-aligned chunks (identical to full-chrom u[::step])
+    step = max(1, n_uniq // max_keep)
+    kept = []
+    u_off = 0
+    for u_ch in _iter_dedup_shard_chunks(frags_mm, lib, chunk_rows=chunk_rows):
+        m = int(u_ch.shape[0])
+        rem = (step - (u_off % step)) % step
+        if rem < m:
+            kept.append(np.ascontiguousarray(u_ch[rem::step], dtype=np.int32).copy())
+        u_off += m
+    out = np.vstack(kept) if len(kept) > 1 else (kept[0] if kept else np.zeros((0, 3), dtype=np.int32))
+    return np.ascontiguousarray(out, dtype=np.int32), n_uniq
+
+
 def _detect_tn5_cut_shifts(
     dataset: ChromatinDataset,
     fa,
@@ -249,10 +333,12 @@ def _detect_tn5_cut_shifts(
         frags = read_chrom_shard(dataset.shard_dir, cid, n_chroms, memmap=True)
         if frags.shape[0] < 200:
             continue
+        f_sub_i32, n_uniq_chr = _dedup_shard_subsample_streaming(frags, get_native_lib(), max_keep=50_000)
+        if n_uniq_chr < 200:
+            continue
         clen = int(dataset.chrom_lengths[cname])
         seq_b = _BASE_LUT[np.frombuffer(str(fa[cname][:clen]).encode("ascii"), dtype=np.uint8)]
-        step = max(1, frags.shape[0] // 50000)
-        f_sub = np.asarray(frags[::step], dtype=np.int64)
+        f_sub = np.asarray(f_sub_i32, dtype=np.int64)
         offs = np.arange(-half_ext, half_ext + 1, dtype=np.int64)
 
         for col_i, acc in ((0, cnt_L), (1, cnt_R)):
@@ -332,8 +418,19 @@ def fit_tn5_bias_model(
         raise ValueError("fit_tn5_bias_model requires fragment shards, FASTA path, and native core.")
 
     import pyfaidx
+    from .fragments import infer_fragment_physics as _infer_phys_tn5
     fa = pyfaidx.Fasta(str(fa_path))
-    block_bp = int(dataset.physics.nuc_repeat_bp)
+    n_chroms_all = len(dataset.chroms)
+    dedup_len_hist = np.zeros(1024, dtype=np.int64)
+    for cid_h, cname_h in enumerate(dataset.chroms):
+        if cname_h not in fa:
+            continue
+        fm_h = read_chrom_shard(dataset.shard_dir, cid_h, n_chroms_all, memmap=True)
+        if fm_h.shape[0] == 0:
+            continue
+        for fu_h in _iter_dedup_shard_chunks(fm_h, lib):
+            dedup_len_hist += np.bincount(np.clip(fu_h[:, 1] - fu_h[:, 0], 0, 1023), minlength=1024)[:1024]
+    block_bp = int(_infer_phys_tn5(dedup_len_hist).nuc_repeat_bp) if int(dedup_len_hist.sum()) > 0 else int(dataset.physics.nuc_repeat_bp)
     shift_L, shift_R = _detect_tn5_cut_shifts(dataset, fa)
 
     k_max = max(k_candidates)
@@ -350,10 +447,7 @@ def fit_tn5_bias_model(
         frags_mm = read_chrom_shard(dataset.shard_dir, cid, n_chroms, memmap=True)
         if frags_mm.shape[0] == 0:
             continue
-        # Deterministic strided cap at 5M frags/chrom keeps peak RAM <200 MB even on 1M-cell chr1 (850M frags!)
-        step = max(1, frags_mm.shape[0] // max_frags_per_chrom)
-        from .footprinting import _dedup_frags_96bit
-        frags = _dedup_frags_96bit(np.ascontiguousarray(frags_mm[::step], dtype=np.int32), lib)
+        frags, _ = _dedup_shard_subsample_streaming(frags_mm, lib, max_keep=max_frags_per_chrom)
         clen = int(dataset.chrom_lengths[cname])
         seq_bytes = str(fa[cname][:clen]).encode("ascii")
         seq_arr = np.frombuffer(seq_bytes, dtype=np.uint8)

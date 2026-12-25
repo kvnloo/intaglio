@@ -10,28 +10,50 @@ import threading
 # non-determinism across thread counts even when threadpoolctl is not installed.
 _BLAS_LOCK = threading.RLock()
 _BLAS_SINGLE_THREAD_DEPTH = 0
+_BLAS_SAVED_THREADS = None
 try:
-    from threadpoolctl import threadpool_limits as _threadpool_limits  # type: ignore
+    from threadpoolctl import ThreadpoolController as _ThreadpoolController  # type: ignore
+    _BLAS_CONTROLLER = _ThreadpoolController()
     _HAVE_THREADPOOLCTL = True
 except Exception:
-    _threadpool_limits = None
+    _BLAS_CONTROLLER = None
     _HAVE_THREADPOOLCTL = False
 
 
 @contextlib.contextmanager
 def _single_thread_blas():
-    global _BLAS_SINGLE_THREAD_DEPTH
-    if not _HAVE_THREADPOOLCTL or _threadpool_limits is None:
+    global _BLAS_SINGLE_THREAD_DEPTH, _BLAS_SAVED_THREADS
+    if not _HAVE_THREADPOOLCTL or _BLAS_CONTROLLER is None:
         yield
         return
-    with _threadpool_limits(limits=1, user_api="blas"):
+    with _BLAS_LOCK:
+        if _BLAS_SINGLE_THREAD_DEPTH == 0:
+            saved = []
+            for lib_c in _BLAS_CONTROLLER.lib_controllers:
+                if getattr(lib_c, "user_api", None) == "blas":
+                    saved.append((lib_c, lib_c.get_num_threads()))
+                    if hasattr(lib_c, "clear_controlling_thread"):
+                        lib_c.clear_controlling_thread(force=True)
+                    lib_c.set_num_threads(1)
+            _BLAS_SAVED_THREADS = saved
+        _BLAS_SINGLE_THREAD_DEPTH += 1
+    try:
+        yield
+    finally:
         with _BLAS_LOCK:
-            _BLAS_SINGLE_THREAD_DEPTH += 1
-        try:
-            yield
-        finally:
-            with _BLAS_LOCK:
-                _BLAS_SINGLE_THREAD_DEPTH -= 1
+            _BLAS_SINGLE_THREAD_DEPTH -= 1
+            if _BLAS_SINGLE_THREAD_DEPTH == 0 and _BLAS_SAVED_THREADS is not None:
+                saved = _BLAS_SAVED_THREADS
+                _BLAS_SAVED_THREADS = None
+                for lib_c, orig_n in saved:
+                    try:
+                        if hasattr(lib_c, "clear_controlling_thread"):
+                            lib_c.clear_controlling_thread(force=True)
+                        lib_c.set_num_threads(orig_n)
+                        if hasattr(lib_c, "clear_controlling_thread"):
+                            lib_c.clear_controlling_thread(force=True)
+                    except Exception:
+                        pass
 
 
 @contextlib.contextmanager

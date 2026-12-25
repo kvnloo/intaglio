@@ -1477,6 +1477,7 @@ def call_accessible_elements(
         n_ind_el = max(1.0, float(tot_bins_el))
         H_by_el = float(np.log(max(n_ind_el, 2.0)) + 0.5772156649)
 
+        hw_el = w_bins // 2
         cands_el = []
         summit_p_el = []
         for cname_e, clen_e, nb_e, cs_e in per_chr_el:
@@ -1486,20 +1487,28 @@ def call_accessible_elements(
                 lo = np.maximum(0, idx_ar - hw)
                 hi = np.minimum(nb_e, idx_ar + (w - hw))
                 return (cs_e[hi] - cs_e[lo]) / np.maximum(hi - lo, 1)
+            c64_e = np.diff(cs_e)
             sw_e = _wm_el(w_bins) * float(w_bins)
-            mu_bg_e = np.maximum(np.maximum(_wm_el(156) * float(w_bins), _wm_el(1562) * float(w_bins)), lam_glob_el * float(w_bins))
+            mu_rate_e = np.maximum(np.maximum(_wm_el(156), _wm_el(1562)), lam_glob_el)
+            mu_bg_e = mu_rate_e * float(w_bins)
             sel_e = np.flatnonzero((sw_e >= 3.0) & (sw_e > mu_bg_e + 2.5 * np.sqrt(np.maximum(f_pair * mu_bg_e, 0.5))))
             if sel_e.size == 0:
                 continue
+            pos_exc_e = c64_e > mu_rate_e
             pv_e = np.clip(_gammainc_el(sw_e[sel_e] / f_pair, mu_bg_e[sel_e] / f_pair), 1e-300, 1.0)
             br_e = np.flatnonzero(np.diff(sel_e) > 2) + 1
             st_g = np.concatenate([[0], br_e])
             en_g = np.concatenate([br_e, [sel_e.size]])
             for a_i, b_i in zip(st_g, en_g):
+                b_grp = sel_e[a_i:b_i]
                 p_sub = pv_e[a_i:b_i]
                 p_min = float(np.min(p_sub))
                 summit_p_el.append(p_min)
-                cands_el.append((cname_e, clen_e, sel_e[a_i:b_i], p_sub, sw_e[sel_e[a_i:b_i]], mu_bg_e[sel_e[a_i:b_i]], cs_e))
+                # Copy only the tiny local shoulder boolean slice so full-chrom c64_e/mu_rate_e free immediately!
+                w_lo_s = max(0, int(b_grp[0]) - hw_el)
+                w_hi_s = min(nb_e, int(b_grp[-1]) + hw_el + 1)
+                cands_el.append((cname_e, clen_e, nb_e, w_lo_s, pos_exc_e[w_lo_s:w_hi_s].copy(), b_grp, p_sub, sw_e[b_grp], mu_bg_e[b_grp], cs_e))
+            del c64_e, sw_e, mu_rate_e, mu_bg_e, pos_exc_e
 
         if not summit_p_el:
             return pd.DataFrame(columns=cols_out)
@@ -1514,15 +1523,37 @@ def call_accessible_elements(
 
         min_w_bp_eff = int(min_width_bp) if min_width_bp is not None else 0
         max_w_bp_eff = int(max_width_bp) if max_width_bp is not None else 10**9
-        recs_el = []
-        for idx_c, (cname_e, clen_e, b_idx, b_pv, b_sw, b_mu, cs_e) in enumerate(cands_el):
+        # Resolve active bin cores per candidate first so adjacent groups on the same chromosome
+        # share a symmetric midpoint barrier and kernel-support shoulder expansion never overlaps.
+        active_el = []
+        for idx_c, item in enumerate(cands_el):
             qv_c = float(q_all[idx_c])
             is_sig_c = bool(qv_c <= alpha)
+            b_idx, b_pv = item[5], item[6]
             k_sub = b_idx[b_pv <= p_cut_el] if (is_sig_c and p_cut_el > 0.0) else b_idx
             if k_sub.size == 0:
                 continue
-            st_bp = max(0, int(k_sub[0] * sub_bp) - sub_bp)
-            en_bp = min(clen_e, int((k_sub[-1] + 1) * sub_bp) + sub_bp)
+            active_el.append((idx_c, item, qv_c, is_sig_c, k_sub))
+
+        recs_el = []
+        n_act_el = len(active_el)
+        for pos_a, (idx_c, (cname_e, clen_e, nb_e, w_lo_s, pos_exc_loc, b_idx, b_pv, b_sw, b_mu, cs_e), qv_c, is_sig_c, k_sub) in enumerate(active_el):
+            b_lo = int(k_sub[0])
+            b_hi = int(k_sub[-1])
+            lo_lim = max(w_lo_s, b_lo - hw_el)
+            hi_lim = min(w_lo_s + pos_exc_loc.size - 1, b_hi + hw_el)
+            if pos_a > 0 and active_el[pos_a - 1][1][0] == cname_e:
+                prev_hi = int(active_el[pos_a - 1][4][-1])
+                lo_lim = max(lo_lim, ((prev_hi + b_lo) // 2) + 1)
+            if pos_a + 1 < n_act_el and active_el[pos_a + 1][1][0] == cname_e:
+                next_lo = int(active_el[pos_a + 1][4][0])
+                hi_lim = min(hi_lim, (b_hi + next_lo) // 2)
+            while b_lo > lo_lim and pos_exc_loc[(b_lo - 1) - w_lo_s]:
+                b_lo -= 1
+            while b_hi < hi_lim and pos_exc_loc[(b_hi + 1) - w_lo_s]:
+                b_hi += 1
+            st_bp = max(0, b_lo * sub_bp)
+            en_bp = min(clen_e, (b_hi + 1) * sub_bp)
             w_call = max(sub_bp, en_bp - st_bp)
             if w_call < min_w_bp_eff or w_call > max_w_bp_eff:
                 continue

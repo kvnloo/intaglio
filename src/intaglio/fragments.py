@@ -1139,9 +1139,13 @@ def compute_gene_activity(
 ) -> Tuple[sp.csr_matrix, List[str]]:
     """Compute sparse peak-free gene-activity score matrix via one sparse multiply X_leaf @ M_gene.
 
-    Supports both pure promoter windows [tss - upstream_bp, tss + downstream_bp] and ArchR-style
-    exponentially distance-weighted gene-body + promoter accumulation (when gene_start/gene_end exist).
+    Aggregates chromatin counts uniformly across the full gene body [gene_start, gene_end]
+    plus promoter window [tss - upstream_bp, tss + downstream_bp] (with no exponential decay
+    inside the gene body, eliminating sub-1e-6 exponential-decay tails on long genes), weighted by
+    unsupervised tile specificity ``log2(1 + sqrt(n_cells / max(df_j, 1))) >= 1.0`` computed
+    strictly from ``dataset.X_leaf``. ``decay_bp`` is retained for API compatibility.
     """
+    _ = decay_bp
     n_cells, n_leaves = dataset.X_leaf.shape
     chr_to_cid = {c: i for i, c in enumerate(dataset.chroms)}
     chr_l = {}
@@ -1153,8 +1157,16 @@ def compute_gene_activity(
             lidx = lidx[ord_c]
             st_c = st_c[ord_c]
             en_c = st_c + dataset.leaf_width_bp[lidx].astype(np.int64)
-            mid_c = st_c + ((en_c - st_c) >> 1)
-            chr_l[cid] = (lidx, st_c, en_c, np.maximum.accumulate(en_c), mid_c)
+            chr_l[cid] = (lidx, st_c, en_c, np.maximum.accumulate(en_c))
+
+    # Unsupervised tile document frequency (100% from X_leaf, exact parity for disk-backed stores)
+    if isinstance(dataset.X_leaf, CompactChromatinStore):
+        df_tile = np.zeros(n_leaves, dtype=np.float64)
+        for _, _, Xc in dataset.X_leaf.iter_row_chunks(32768, dtype=np.float32):
+            df_tile += np.asarray((Xc > 0).sum(axis=0)).ravel().astype(np.float64)
+    else:
+        df_tile = np.asarray((dataset.X_leaf > 0).sum(axis=0)).ravel().astype(np.float64)
+    w_tile = np.log2(1.0 + np.sqrt(max(float(n_cells), 1.0) / np.maximum(df_tile, 1.0))).astype(np.float32)
 
     has_body = include_gene_body and {"gene_start", "gene_end"}.issubset(tss_df.columns)
     has_strand = "strand" in tss_df.columns
@@ -1166,7 +1178,7 @@ def compute_gene_activity(
         if ch not in chr_to_cid or chr_to_cid[ch] not in chr_l:
             continue
         cid = chr_to_cid[ch]
-        lidx, st_c, en_c, pmax_e, mid_c = chr_l[cid]
+        lidx, st_c, en_c, pmax_e = chr_l[cid]
         tpos = int(row.tss)
         strand = str(getattr(row, "strand", "+")) if has_strand else "+"
         if has_body:
@@ -1187,11 +1199,10 @@ def compute_gene_activity(
             continue
         gid = len(gene_names)
         gene_names.append(str(row.gene_name))
-        dists = np.abs(mid_c[sel] - tpos).astype(np.float64)
-        w = np.exp(-dists / max(float(decay_bp), 1.0)) if has_body else np.ones(sel.size, dtype=np.float64)
-        rows_m.append(lidx[sel].astype(np.int32))
+        li = lidx[sel]
+        rows_m.append(li.astype(np.int32))
         cols_m.append(np.full(sel.size, gid, dtype=np.int32))
-        vals_m.append(w.astype(np.float32))
+        vals_m.append(w_tile[li])
 
     if not gene_names:
         return sp.csr_matrix((n_cells, 0), dtype=np.float32), []
@@ -1207,7 +1218,6 @@ def compute_gene_activity(
     else:
         G = (dataset.X_leaf @ M_gene).tocsr().astype(np.float32)
     return G, gene_names
-
 
 def from_fragments_fast(
     fragments_path: str | Path,

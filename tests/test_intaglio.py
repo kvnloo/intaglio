@@ -2101,7 +2101,7 @@ def test_gene_activity_excludes_disjoint_nested_regions():
                     ds, tss, upstream_bp=50, downstream_bp=50,
                     include_gene_body=body, decay_bp=100.0,
                 )
-                weight = np.exp(-20.0 / 100.0) if body else 1.0
+                weight = 1.0
                 assert names == ["g"]
                 np.testing.assert_allclose(
                     result.toarray(), [[2.0 + 3.0 * weight], [4.0 + 5.0 * weight]], rtol=1e-6,
@@ -4710,3 +4710,375 @@ def test_v0120_bgzf_large_xlen_and_pcr_dedup_numpy_fallback(tmp_path):
     u_cpp = _dedup_frags_96bit(dup_f.copy(), get_native_lib())
     u_py = _dedup_frags_96bit(dup_f.copy(), None)
     assert np.array_equal(u_cpp, u_py)
+
+
+def test_v0130_gene_activity_no_body_decay_no_denormals_and_store_parity(tmp_path):
+    """compute_gene_activity keeps full gene-body signal (>= 1.0, 0 denormals), matches store_dir, and is permutation-invariant."""
+    rng = np.random.default_rng(1301)
+    n_cells = 80
+    n_tiles = 200
+    X = sp.random(n_cells, n_tiles, density=0.15, format="csr", random_state=rng, dtype=np.float32)
+    X.data[:] = 1.0
+    X_d = X.toarray()
+    X_d[:, :20] = 0.0
+    X_d[:40, 140] = 5.0
+    X_d[:, 199] = 1.0
+    X = sp.csr_matrix(X_d, dtype=np.float32)
+    ch = np.full(n_tiles, "chr1", dtype=object)
+    st = np.arange(n_tiles, dtype=np.int64) * 1000
+    wi = np.full(n_tiles, 1000, dtype=np.int32)
+
+    tss = pd.DataFrame({
+        "chrom": ["chr1", "chr1"],
+        "tss": [10_000, 180_000],
+        "gene_start": [10_000, 175_000],
+        "gene_end": [160_000, 199_500],
+        "strand": ["+", "-"],
+        "gene_name": ["LONG_GENE", "SHORT_GENE"],
+    })
+    ds_mem = intaglio.from_tile_matrix(X, ch, st, wi, min_leaf_count=1)
+    ds_disk = intaglio.from_tile_matrix(X, ch, st, wi, min_leaf_count=1, store_dir=tmp_path / "ga_store")
+
+    G_mem, names = intaglio.compute_gene_activity(ds_mem, tss)
+    G_disk, names_d = intaglio.compute_gene_activity(ds_disk, tss)
+    assert names == ["LONG_GENE", "SHORT_GENE"] and names_d == names
+    assert float(np.max(np.abs((G_mem - G_disk).toarray()))) == 0.0
+
+    assert G_mem.nnz > 0 and float(G_mem.data.min()) >= 1.0 - 1e-6
+    long_vals = G_mem[:40, 0].toarray().ravel()
+    assert float(np.median(long_vals)) >= 5.0, f"Distal 140 kb gene-body signal decayed: median={np.median(long_vals)}"
+
+    # Explicit specificity-weight check (fails if w_tile is replaced by uniform 1.0!):
+    df_all = np.asarray((X > 0).sum(axis=0)).ravel().astype(np.float64)
+    w_exp = np.log2(1.0 + np.sqrt(float(n_cells) / np.maximum(df_all, 1.0)))
+    mids = st + wi // 2
+    g0_mask = (mids >= 8_000) & (mids <= 160_000)
+    expected_g0 = np.asarray(X[:, g0_mask].multiply(w_exp[None, g0_mask]).sum(axis=1)).ravel()
+    assert np.allclose(G_mem[:, 0].toarray().ravel(), expected_g0, rtol=1e-5, atol=1e-5)
+    assert np.any(w_exp[g0_mask] > 1.05)
+    assert not np.allclose(G_mem[:, 0].toarray().ravel(), np.asarray(X[:, g0_mask].sum(axis=1)).ravel(), rtol=1e-2)
+
+    p_c = rng.permutation(n_cells)
+    p_t = rng.permutation(n_tiles)
+    ds_perm = intaglio.from_tile_matrix(X[p_c][:, p_t], ch[p_t], st[p_t], wi[p_t], min_leaf_count=1)
+    G_perm, _ = intaglio.compute_gene_activity(ds_perm, tss)
+    assert float(np.max(np.abs(G_perm.toarray() - G_mem[p_c].toarray()))) < 1e-5
+
+
+def test_v0130_compact_save_load_size_and_backward_compat(tmp_path):
+    """Default int16 save() shrinks .npz vs float32 with exact 0.0 round-trip parity; int8 shrinks further; legacy float32 loads cleanly."""
+    ds, _, _, _, _ = _make_synthetic_tile_dataset(n_cells=320, n_bins=15000, n_types=8, seed=1302)
+    emb = intaglio.fit_embedding(ds, compute_knn=False, seed=0)
+    assert emb.opk_W is not None and emb.opk_W.size > 0
+    Z_ref = emb.transform(ds.X_leaf)
+
+    p16 = emb.save(tmp_path / "m_i16.npz")
+    p32 = emb.save(tmp_path / "m_f32.npz", opk_precision="float32")
+    p8 = emb.save(tmp_path / "m_i8.npz", opk_precision="int8")
+
+    assert p16.stat().st_size < 0.70 * p32.stat().st_size
+    assert p8.stat().st_size < 0.40 * p32.stat().st_size
+
+    e16 = intaglio.IntaglioEmbedding.load(p16)
+    e32 = intaglio.IntaglioEmbedding.load(p32)
+    e8 = intaglio.IntaglioEmbedding.load(p8)
+    assert float(np.max(np.abs(e16.transform(ds.X_leaf) - Z_ref))) == 0.0
+    assert float(np.max(np.abs(e32.transform(ds.X_leaf) - Z_ref))) == 0.0
+    assert float(np.corrcoef(e8.transform(ds.X_leaf).ravel(), Z_ref.ravel())[0, 1]) > 0.999
+
+
+def test_v0130_counted_single_thread_blas_overlapping_threads():
+    """Reference-counted _single_thread_blas limits to 1 thread and restores cleanly across all threadpoolctl 3.6/3.8 multi-thread orders."""
+    import os
+    import subprocess
+    import sys
+    import intaglio._native as _nat
+
+    if not _nat._HAVE_THREADPOOLCTL:
+        pytest.skip("threadpoolctl not installed")
+
+    probe = """
+import threading
+import numpy as np
+from threadpoolctl import threadpool_info, threadpool_limits
+import intaglio._native as _nat
+
+def blas_threads():
+    return [int(x["num_threads"]) for x in threadpool_info() if x.get("user_api") == "blas"]
+
+_ = np.eye(8) @ np.eye(8)
+orig = blas_threads()
+assert orig and all(t >= 2 for t in orig), f"Expected >=2 BLAS threads, got {orig}"
+
+# Case 1: Overlapping threads where Thread A exits first while staying ALIVE and Thread B exits last
+a_in, b_in, a_out, b_out = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+inside_a, inside_b = [], []
+def wa():
+    with _nat._single_thread_blas():
+        inside_a.extend(blas_threads())
+        a_in.set()
+        b_in.wait(timeout=5.0)
+    a_out.set()
+    b_out.wait(timeout=5.0)
+def wb():
+    a_in.wait(timeout=5.0)
+    with _nat._single_thread_blas():
+        inside_b.extend(blas_threads())
+        b_in.set()
+        a_out.wait(timeout=5.0)
+    b_out.set()
+ta, tb = threading.Thread(target=wa), threading.Thread(target=wb)
+ta.start(); tb.start(); ta.join(10.0); tb.join(10.0)
+assert all(t == 1 for t in inside_a) and all(t == 1 for t in inside_b), (inside_a, inside_b)
+assert blas_threads() == orig, f"Case 1 restore failed: {blas_threads()} vs {orig}"
+
+# Case 2: Main-thread scope followed by worker-thread scope
+with _nat._single_thread_blas():
+    assert all(t == 1 for t in blas_threads())
+assert blas_threads() == orig
+c2_in = []
+def w2():
+    with _nat._single_thread_blas():
+        c2_in.extend(blas_threads())
+t2 = threading.Thread(target=w2); t2.start(); t2.join(10.0)
+assert all(t == 1 for t in c2_in), f"Case 2 worker limit failed: {c2_in}"
+assert blas_threads() == orig, f"Case 2 restore failed: {blas_threads()} vs {orig}"
+
+# Case 3: Two live worker threads run sequentially (first thread stays alive while second runs!)
+d1, d2 = threading.Event(), threading.Event()
+c3_in = []
+def w3a():
+    with _nat._single_thread_blas():
+        assert all(t == 1 for t in blas_threads())
+    d1.set()
+    d2.wait(timeout=5.0)
+def w3b():
+    d1.wait(timeout=5.0)
+    with _nat._single_thread_blas():
+        c3_in.extend(blas_threads())
+    d2.set()
+t3a, t3b = threading.Thread(target=w3a), threading.Thread(target=w3b)
+t3a.start(); t3b.start(); t3a.join(10.0); t3b.join(10.0)
+assert all(t == 1 for t in c3_in), f"Case 3 second worker limit failed: {c3_in}"
+assert blas_threads() == orig, f"Case 3 restore failed: {blas_threads()} vs {orig}"
+
+# Case 4: External caller uses threadpool_limits(1) in a worker after a main-thread scope
+c4_in = []
+def w4():
+    with threadpool_limits(limits=1, user_api="blas"):
+        c4_in.extend(blas_threads())
+t4 = threading.Thread(target=w4); t4.start(); t4.join(10.0)
+assert all(t == 1 for t in c4_in), f"Case 4 external threadpool_limits failed: {c4_in}"
+assert blas_threads() == orig, f"Case 4 external restore failed: {blas_threads()} vs {orig}"
+"""
+    env = dict(os.environ, OPENBLAS_NUM_THREADS="2", MKL_NUM_THREADS="2", OMP_NUM_THREADS="2")
+    p = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True)
+    assert p.returncode == 0, f"Subprocess BLAS test failed:\nSTDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}"
+
+def test_v0130_tn5_bias_dedup_before_subsample_and_continuous_block_bp(tmp_path):
+    """fit_tn5_bias_model deduplicates PCR stacks before subsampling AND computes block_bp from deduplicated lengths."""
+    import gzip
+    rng = np.random.default_rng(1304)
+    clen = 200_000
+    seq = "".join(rng.choice(list("ACGT"), size=clen))
+    fa_p = tmp_path / "tn5_dd.fa"
+    fa_p.write_text(f">chr1\n{seq}\n")
+    n_u = 8_000
+    s_u = rng.integers(500, clen - 600, size=n_u, dtype=np.int32)
+    is_nuc = rng.random(n_u) < 0.45
+    lens_u = np.where(is_nuc, rng.normal(195.0, 22.0, n_u), rng.normal(82.0, 18.0, n_u))
+    lens_u = np.clip(np.rint(lens_u), 40, 400).astype(np.int32)
+    e_u = s_u + lens_u
+    ord_u = np.lexsort((e_u, s_u))
+
+    copies = 1 + rng.negative_binomial(2, 2.0 / 9.0, size=n_u)
+    copies[:15] += 250
+    s_dup = np.repeat(s_u, copies)
+    e_dup = np.repeat(e_u, copies)
+    ord_d = np.lexsort((e_dup, s_dup))
+
+    f_u = tmp_path / "u.tsv.gz"; f_d = tmp_path / "d.tsv.gz"
+    for fp_out, sa, ea, od in ((f_u, s_u, e_u, ord_u), (f_d, s_dup, e_dup, ord_d)):
+        with gzip.open(fp_out, "wt") as gz:
+            for s0, e0 in zip(sa[od], ea[od]):
+                gz.write(f"chr1\t{int(s0)}\t{int(e0)}\tBULK\t1\n")
+
+    ds_u = intaglio.ingest_fragments(f_u, ["BULK"], {"chr1": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh_u")
+    ds_d = intaglio.ingest_fragments(f_d, ["BULK"], {"chr1": clen}, fasta_path=fa_p, shard_dir=tmp_path / "sh_d")
+    m_u = intaglio.fit_tn5_bias_model(ds_u, fasta_path=fa_p, k_candidates=(7, 9), max_frags_per_chrom=3000)
+    m_d = intaglio.fit_tn5_bias_model(ds_d, fasta_path=fa_p, k_candidates=(7, 9), max_frags_per_chrom=3000)
+    assert m_u.block_bp == m_d.block_bp and m_u.k_core == m_d.k_core
+    assert np.array_equal(m_u.obs_kmer_tot, m_d.obs_kmer_tot)
+    assert float(np.max(np.abs(m_u.get_loco_log_tables()[0] - m_d.get_loco_log_tables()[0]))) == 0.0
+
+
+def test_v0130_elements_shoulder_strictly_non_overlapping(tmp_path):
+    """call_accessible_elements kernel-support shoulder expansion never produces overlapping intervals on closely spaced peaks."""
+    import gzip
+    rng = np.random.default_rng(1306)
+    clen = 250_000
+    # Background (~2.5 cuts per 64-bp bin = ~4,900 fragments) + mononucleosome fraction so hw_el >= 2
+    s_bg = rng.integers(500, clen - 500, size=4_000, dtype=np.int32)
+    e_bg = s_bg + np.clip(np.rint(rng.normal(85.0, 22.0, size=4_000)), 30, 145).astype(np.int32)
+    s_nuc = rng.integers(500, clen - 500, size=3_000, dtype=np.int32)
+    e_nuc = s_nuc + np.clip(np.rint(rng.normal(200.0, 15.0, size=3_000)), 165, 240).astype(np.int32)
+    s_pk, e_pk = [s_bg, s_nuc], [e_bg, e_nuc]
+    # 20 paired peaks 7 bins apart (448 bp) with short 25-42 bp fragments (zero spillover into valley)
+    # and weak positive-excess valley cuts (+4 cuts/bin > bg ~2.6, below peak significance ->
+    # unclamped hw_el>=2 shoulders cross and overlap 14 pairs; clamped emits 0 overlaps!)
+    for k in range(20):
+        b0 = 100 + k * 160
+        for b_c in (b0, b0 + 7):
+            s0 = np.full(30, b_c * 64 + 8, dtype=np.int32) + rng.integers(0, 10, size=30, dtype=np.int32)
+            s_pk.append(s0); e_pk.append(s0 + rng.integers(25, 42, size=30, dtype=np.int32))
+        for bv in (b0 + 2, b0 + 3, b0 + 4, b0 + 5):
+            sv = np.full(2, bv * 64 + 10, dtype=np.int32) + np.arange(2, dtype=np.int32) * 4
+            s_pk.append(sv); e_pk.append(sv + 20)
+    sa = np.concatenate(s_pk)
+    ea = np.concatenate(e_pk)
+    od = np.lexsort((ea, sa))
+    fp_gz = tmp_path / "paired_peaks.tsv.gz"
+    with gzip.open(fp_gz, "wt") as gz:
+        for s0, e0 in zip(sa[od], ea[od]):
+            gz.write(f"chr1\t{int(s0)}\t{int(e0)}\tBULK\t1\n")
+
+    ds = intaglio.ingest_fragments(fp_gz, ["BULK"], {"chr1": clen}, shard_dir=tmp_path / "sh_el")
+    df_el = intaglio.call_accessible_elements(ds)
+    assert len(df_el) >= 30 and int(df_el["significant"].sum()) >= 30
+    for _, sub in df_el.groupby("chrom", sort=False):
+        sub_s = sub.sort_values(["start", "end"], kind="stable")
+        st_a = sub_s["start"].to_numpy(dtype=np.int64)
+        en_a = sub_s["end"].to_numpy(dtype=np.int64)
+        assert np.all(st_a[1:] >= en_a[:-1]), f"Overlapping elements detected: min_gap={int(np.min(st_a[1:] - en_a[:-1]))}"
+
+
+def test_v0130_tn5_cut_shifts_small_dup_contigs_and_streaming_dedup_parity(tmp_path):
+    """_detect_tn5_cut_shifts filters contigs by deduplicated count (>= 200) and streaming chunk dedup matches one-shot exactly."""
+    import gzip
+    from intaglio.tn5_bias import _dedup_shard_subsample_streaming
+    from intaglio._native import get_native_lib
+
+    rng = np.random.default_rng(1309)
+    # Four 6 kb contigs with 150 unique fragments each (1,200 raw at 8x!) before chr1 (16,000 unique) with planted +4/-5 Tn5 motif!
+    cs = {"ctg1": 6_000, "ctg2": 6_000, "ctg3": 6_000, "ctg4": 6_000, "chr1": 240_000}
+    seqs = {c: list(rng.choice(list("ACGT"), size=L)) for c, L in cs.items()}
+    motif9 = list("GTCTATAGA")
+    rc_map = {"A": "T", "C": "G", "G": "C", "T": "A"}
+    motif9_rc = [rc_map[b] for b in reversed(motif9)]
+    frags_1x = []
+    for c in ("ctg1", "ctg2", "ctg3", "ctg4"):
+        ss = rng.integers(100, 5_700, size=150, dtype=np.int32)
+        ee = ss + rng.integers(60, 140, size=150, dtype=np.int32)
+        for s0, e0 in zip(ss, ee):
+            frags_1x.append((c, int(s0), int(e0)))
+    # Plant +4 left-cut (forward motif centered at s0+4) and -5 right-cut (RC motif centered at e0-5)
+    s1 = rng.integers(200, 239_500, size=16_000, dtype=np.int32)
+    e1 = s1 + rng.integers(60, 140, size=16_000, dtype=np.int32)
+    c1_seq = seqs["chr1"]
+    for s0, e0 in zip(s1, e1):
+        if 0 <= s0 and s0 + 9 <= 240_000:
+            c1_seq[s0 : s0 + 9] = motif9
+        if 0 <= e0 - 9 and e0 <= 240_000:
+            c1_seq[e0 - 9 : e0] = motif9_rc
+        frags_1x.append(("chr1", int(s0), int(e0)))
+
+    fa_p = tmp_path / "small_ctg.fa"
+    with open(fa_p, "w") as fh:
+        for c in cs:
+            fh.write(f">{c}\n{''.join(seqs[c])}\n")
+
+    f1 = tmp_path / "f1.tsv.gz"; f8 = tmp_path / "f8.tsv.gz"
+    frags_1x.sort()
+    with gzip.open(f1, "wt") as g1, gzip.open(f8, "wt") as g8:
+        for c, s0, e0 in frags_1x:
+            ln = f"{c}\t{s0}\t{e0}\tBULK\t1\n"
+            g1.write(ln)
+            for _ in range(8):
+                g8.write(ln)
+
+    ds1 = intaglio.ingest_fragments(f1, ["BULK"], cs, fasta_path=fa_p, shard_dir=tmp_path / "sh1")
+    ds8 = intaglio.ingest_fragments(f8, ["BULK"], cs, fasta_path=fa_p, shard_dir=tmp_path / "sh8")
+    m1 = intaglio.fit_tn5_bias_model(ds1, fasta_path=fa_p, k_candidates=(7, 9))
+    m8 = intaglio.fit_tn5_bias_model(ds8, fasta_path=fa_p, k_candidates=(7, 9))
+    assert (m1.shift_L, m1.shift_R) == (4, -5), f"1x shift wrong: {(m1.shift_L, m1.shift_R)}"
+    assert (m8.shift_L, m8.shift_R) == (4, -5), f"8x shift collapsed on small contigs: {(m8.shift_L, m8.shift_R)}"
+    assert m1.k_core == m8.k_core and np.array_equal(m1.obs_kmer_tot, m8.obs_kmer_tot)
+
+    # Also verify multi-chunk streaming strided dedup (chunk_rows=1000) matches one-shot (chunk_rows=100000) bit-for-bit!
+    lib = get_native_lib()
+    arr_u = np.column_stack([s1, e1, np.zeros_like(s1)]).astype(np.int32)
+    arr_d = np.repeat(arr_u, 3, axis=0)
+    arr_d = np.ascontiguousarray(arr_d[np.lexsort((arr_d[:, 1], arr_d[:, 0]))], dtype=np.int32)
+    o_one, n_one = _dedup_shard_subsample_streaming(arr_d, lib, max_keep=3_000, chunk_rows=100_000)
+    o_chk, n_chk = _dedup_shard_subsample_streaming(arr_d, lib, max_keep=3_000, chunk_rows=1_000)
+    assert n_one == n_chk and np.array_equal(o_one, o_chk)
+    # S1: Unsorted / name-sorted shard (> chunk_rows) must also yield exact 0 cross-chunk duplicates!
+    perm_uns = rng.permutation(arr_d.shape[0])
+    arr_uns = np.ascontiguousarray(arr_d[perm_uns], dtype=np.int32)
+    o_uns, n_uns = _dedup_shard_subsample_streaming(arr_uns, lib, max_keep=3_000, chunk_rows=1_000)
+    assert n_uns == n_one and np.array_equal(o_uns, o_one)
+
+def test_v0130_censoring_field_tiled_svd_grid_parity():
+    """Force _censoring_field grid path across multiple 1024-column tiles (nv > 1024) and verify < 1e-12 parity vs untiled dense reference."""
+    import math
+    import scipy.linalg as la
+    from intaglio import _aj2_core as aj2
+    from intaglio._native import get_native_lib
+
+    lib = get_native_lib()
+    n_cells, n_cols = 1300, 2600
+    rows_l, cols_l = [], []
+    cur = 0
+    for j in range(1100):
+        deg = j + 1
+        r_idx = 1 + ((cur + np.arange(deg, dtype=np.int32)) % (n_cells - 1))
+        cur = (cur + deg) % (n_cells - 1)
+        rows_l.append(r_idx)
+        cols_l.append(np.full(deg, j, dtype=np.int32))
+    for j in range(1100, n_cols):
+        r_idx = 1 + ((cur + np.arange(10, dtype=np.int32)) % (n_cells - 1))
+        cur = (cur + 10) % (n_cells - 1)
+        rows_l.append(r_idx)
+        cols_l.append(np.full(10, j, dtype=np.int32))
+    rows_l.append(np.zeros(2550, dtype=np.int32))
+    cols_l.append(np.arange(2550, dtype=np.int32))
+    X = sp.csr_matrix((np.ones(sum(len(x) for x in rows_l), dtype=np.float32),
+                       (np.concatenate(rows_l), np.concatenate(cols_l))), shape=(n_cells, n_cols))
+    X.sum_duplicates(); X.data[:] = 1.0
+    Y = X.astype(np.float64)
+    C = X.tocsc()
+    totals = np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
+    Q, _ = la.qr(np.column_stack([np.ones(n_cells), np.log1p(totals)]), mode="economic")
+    alpha = np.ones(n_cells, dtype=np.float64)
+    col_scale = np.ones(n_cols, dtype=np.float64)
+
+    df_c = np.asarray(Y.sum(axis=0)).ravel()
+    h_c = np.asarray(Y.sum(axis=1)).ravel()
+    u_c, v_c, idx_c, cnt_c, _ = aj2._vacancy_rates(h_c, df_c)
+    z_c = float(u_c.max() * v_c.max())
+    lv_c, _ = aj2._poisson_terms(z_c, np.finfo(float).eps ** 2)
+    is_grid = not (z_c < -math.log(np.finfo(float).tiny) and lv_c < min(len(v_c), n_cells))
+    assert len(v_c) > 1024 and is_grid, f"Did not trigger multi-tile grid path: len(v)={len(v_c)}, lv={lv_c}, z={z_c}"
+
+    L_t, F_t, _, _ = aj2._censoring_field(lib, X, Y, C, col_scale, alpha, Q)
+    assert L_t.shape[1] >= 1 and float(np.max(np.abs(Q.T @ L_t))) < 1e-11
+
+    # Exact untiled dense Poisson reference over all nv columns at once (< 1e-12 parity!)
+    a_u, ix_u = np.unique(u_c, return_inverse=True)
+    m_c = min(lv_c, 1)
+    G_vec = np.zeros(m_c + 1, dtype=np.float64)
+    G_vec[1] = 1.0
+    M_full = np.zeros((len(a_u), len(v_c)), dtype=np.float64)
+    err_b = np.empty(len(a_u), dtype=np.float64)
+    lib.intaglio_aj2_poisson(len(a_u), len(v_c), m_c, 1,
+                             int(a_u.ctypes.data), int(v_c.ctypes.data), int(cnt_c.ctypes.data),
+                             int(G_vec.ctypes.data), int(M_full.ctypes.data), int(err_b.ctypes.data))
+    nz = idx_c >= 0
+    sc_v = np.sqrt(np.bincount(idx_c[nz], weights=col_scale[nz] ** 2))
+    D_full = ((M_full[ix_u] - u_c[:, None] * v_c[None, :]) / totals[:, None]) * sc_v[None, :]
+    L_ref, V_ref, _ = aj2._compress_lowrank(D_full, alpha, Q)
+    F_ref = np.zeros((n_cols, V_ref.shape[1]), dtype=np.float64)
+    ok = nz & (sc_v[idx_c] > 0.0)
+    F_ref[ok] = V_ref[idx_c[ok]] * (col_scale[ok] / sc_v[idx_c[ok]])[:, None]
+    max_err = float(np.max(np.abs(L_t @ F_t.T - L_ref @ F_ref.T)))
+    assert max_err < 1e-12, f"Multi-tile grid SVD drifted from untiled dense reference: {max_err:.3e}"
