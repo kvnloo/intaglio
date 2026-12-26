@@ -98,6 +98,15 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_i64_p, c_i64_p, c_i64_p, ctypes.c_char_p,
     ]
     lib.intaglio_stream_fragments_to_bins.restype = ctypes.c_int64
+    lib.intaglio_stream_bam_to_bins.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_char_p, ctypes.c_int32,
+        ctypes.c_char_p, c_i64_p, ctypes.c_int32, c_i64_p, c_i64_p, c_i64_p, ctypes.c_char_p,
+    ]
+    lib.intaglio_stream_bam_to_bins.restype = ctypes.c_int64
+    lib.intaglio_bam_barcodes.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_char_p, c_i64_p, ctypes.c_int32, ctypes.c_char_p,
+    ]
+    lib.intaglio_bam_barcodes.restype = ctypes.c_int64
 
     lib.intaglio_shard_gc_and_bin_counts.argtypes = [
         c_i32_p, ctypes.c_int64, c_u8_p, ctypes.c_int64,

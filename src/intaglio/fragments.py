@@ -412,7 +412,7 @@ def _ingest_fragments_python_fallback(
         leaf_starts.append((keep.astype(np.int64) * lb).astype(np.int64))
         leaf_widths.append(np.full(keep.size, lb, dtype=np.int32))
         if fa is not None and cname in fa:
-            seq_b = str(fa[cname][: chr_lens[cid]]).encode("ascii")
+            seq_b = read_chrom_sequence(fa, cname, chr_lens[cid])
             leaf_gcs.append(_compute_leaf_gc_from_seq(seq_b, keep, lb))
         else:
             leaf_gcs.append(np.full(keep.size, 0.5, dtype=np.float32))
@@ -499,6 +499,15 @@ def _build_chrom_csr_streaming(
     return acc, active_bins
 
 
+_INGEST_ERRORS = {
+    -1: "cannot open the file",
+    -2: "cannot write the fragment shards",
+    -3: "the file is damaged or truncated",
+    -4: "cannot write or read back the fragment shards",
+    -5: "unordered input needs a shard directory",
+}
+
+
 def ingest_fragments(
     frag_path: str | Path,
     barcodes: Sequence[str],
@@ -508,6 +517,7 @@ def ingest_fragments(
     store_dir: Optional[str | Path] = None,
     leaf_bp: Optional[int] = None,
     min_leaf_count: int = 2,
+    _bam: Optional[Tuple[Optional[str], int]] = None,
 ) -> ChromatinDataset:
     """Stream raw fragments.tsv.gz into INTAGLIO's peak-free ChromatinDataset (C++20/OpenMP with Python fallback).
 
@@ -564,24 +574,28 @@ def ingest_fragments(
     cell_nfrag = np.zeros(n_cells, dtype=np.int64)
     cell_collisions = np.zeros(n_cells, dtype=np.int64)
 
-    n_kept = lib.intaglio_stream_fragments_to_bins(
-        str(frag_path).encode("utf-8"),
-        bc_flat,
-        ctypes.c_int32(n_cells),
-        chr_flat,
-        chrom_lens.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-        chrom_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-        ctypes.c_int32(n_chroms),
-        ctypes.c_int32(provisional_leaf),
-        len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-        cell_nfrag.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-        cell_collisions.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-        shard_dir_str.encode("utf-8"),
+    i64p = ctypes.POINTER(ctypes.c_int64)
+    sizes_p = chrom_lens.ctypes.data_as(i64p)
+    outputs = (
+        len_hist.ctypes.data_as(i64p),
+        cell_nfrag.ctypes.data_as(i64p),
+        cell_collisions.ctypes.data_as(i64p),
+        os.fsencode(shard_dir_str),
     )
+    if _bam is None:
+        n_kept = lib.intaglio_stream_fragments_to_bins(
+            os.fsencode(frag_path), bc_flat, n_cells, chr_flat, sizes_p,
+            chrom_offsets.ctypes.data_as(i64p), n_chroms, provisional_leaf, *outputs,
+        )
+    else:
+        n_kept = lib.intaglio_stream_bam_to_bins(
+            os.fsencode(frag_path), (_bam[0] or "").encode("utf-8"), int(_bam[1]),
+            bc_flat, n_cells, chr_flat, sizes_p, n_chroms, *outputs,
+        )
     if n_kept < 0:
         if temp_shard_owned:
             shutil.rmtree(shard_dir_str, ignore_errors=True)
-        raise RuntimeError(f"intaglio_stream_fragments_to_bins failed with code {n_kept}")
+        raise RuntimeError(f"Reading {frag_path} failed: {_INGEST_ERRORS.get(int(n_kept), n_kept)}.")
 
     physics = infer_fragment_physics(len_hist)
     actual_leaf_bp = int(leaf_bp if leaf_bp is not None else physics.leaf_bp)
@@ -607,8 +621,7 @@ def ingest_fragments(
         seq_bytes = None
         seq_ptr = ctypes.POINTER(ctypes.c_uint8)()
         if fa is not None and cname in fa:
-            seq_str = str(fa[cname][:clen])
-            seq_bytes = seq_str.encode("ascii")
+            seq_bytes = read_chrom_sequence(fa, cname, clen)
             seq_arr = np.frombuffer(seq_bytes, dtype=np.uint8)
             seq_ptr = seq_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
@@ -1200,6 +1213,81 @@ def from_anndata(
     )
 
 
+def read_chrom_sequence(fa, chrom: str, length: int) -> bytes:
+    """ASCII bases ``[0, length)`` of a chromosome from an open ``pyfaidx.Fasta``.
+
+    Reads uncompressed FASTAs directly from the ``.fai`` line layout (~4x faster than pyfaidx slicing),
+    honoring ``sequence_always_upper`` and falling back safely to pyfaidx on bgzipped, irregular-wrap,
+    or mismatched ``.fai`` inputs.
+    """
+    n_req = int(length)
+    if n_req <= 0:
+        return b""
+    if getattr(fa.faidx, "_bgzf", False):
+        return str(fa[chrom][:n_req]).encode("ascii")
+    try:
+        rec = fa.faidx.index[chrom]
+        n = min(n_req, int(rec.rlen))
+        if n <= 0:
+            return b""
+        bases, width = int(rec.lenc), int(rec.lenb)
+        if bases <= 0 or width < bases:
+            return str(fa[chrom][:n_req]).encode("ascii")
+        full, rest = divmod(n, bases)
+        if rest == 0:
+            need_bytes = (full - 1) * width + bases
+            raw = np.fromfile(fa.faidx.filename, dtype=np.uint8, count=need_bytes, offset=int(rec.offset))
+            if raw.size != need_bytes:
+                return str(fa[chrom][:n_req]).encode("ascii")
+            out = np.empty(n, dtype=np.uint8)
+            if full > 1:
+                out[: (full - 1) * bases].reshape(full - 1, bases)[...] = (
+                    raw[: (full - 1) * width].reshape(full - 1, width)[:, :bases]
+                )
+            out[(full - 1) * bases :] = raw[(full - 1) * width :]
+        else:
+            need_bytes = full * width + rest
+            raw = np.fromfile(fa.faidx.filename, dtype=np.uint8, count=need_bytes, offset=int(rec.offset))
+            if raw.size != need_bytes:
+                return str(fa[chrom][:n_req]).encode("ascii")
+            out = np.empty(n, dtype=np.uint8)
+            if full > 0:
+                out[: full * bases].reshape(full, bases)[...] = raw[: full * width].reshape(full, width)[:, :bases]
+            out[full * bases :] = raw[full * width :]
+        if np.any((out == 10) | (out == 13)):
+            return str(fa[chrom][:n_req]).encode("ascii")
+        if getattr(fa.faidx, "sequence_always_upper", False):
+            low = (out >= 97) & (out <= 122)
+            if np.any(low):
+                out[low] -= 32
+        return out.tobytes()
+    except (OSError, KeyError, ValueError):
+        return str(fa[chrom][:n_req]).encode("ascii")
+
+
+def _is_bam(path: str | Path) -> bool:
+    try:
+        with gzip.open(path, "rb") as fh:
+            return fh.read(4) == b"BAM\x01"
+    except (OSError, EOFError):
+        return False
+
+
+def _bam_barcodes(lib, bam_path: str | Path, tag: str, min_mapq: int, chrom_sizes: Dict[str, int]) -> List[str]:
+    """Sorted barcodes carried by the BAM's usable fragments."""
+    sizes = np.array(list(chrom_sizes.values()), dtype=np.int64)
+    with tempfile.TemporaryDirectory(prefix="intaglio_bam_") as td:
+        out = os.path.join(td, "barcodes.txt")
+        n = lib.intaglio_bam_barcodes(
+            os.fsencode(bam_path), tag.encode("utf-8"), int(min_mapq),
+            ("\0".join(chrom_sizes) + "\0").encode("utf-8"),
+            sizes.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), len(chrom_sizes), os.fsencode(out),
+        )
+        if n < 0:
+            raise RuntimeError(f"Reading {bam_path} failed: {_INGEST_ERRORS.get(int(n), n)}.")
+        return Path(out).read_text(encoding="utf-8").splitlines()
+
+
 def from_bam(
     bam_path: str | Path,
     chrom_sizes: Dict[str, int],
@@ -1212,6 +1300,17 @@ def from_bam(
     min_leaf_count: int = 2,
 ) -> ChromatinDataset:
     """Convert a paired-end ATAC-seq BAM (single-cell via CB tag, or bulk with barcode_tag=None) to ChromatinDataset."""
+    if barcode_tag is not None and len(barcode_tag) != 2:
+        raise ValueError(f"SAM/BAM barcode_tag must be a 2-character tag or None, got {barcode_tag!r}.")
+    cs = dict(chrom_sizes)
+    lib = get_native_lib()
+    if lib is not None and max(cs.values(), default=0) < (1 << 31) and _is_bam(bam_path):
+        if barcodes is None:
+            barcodes = ["BULK"] if barcode_tag is None else _bam_barcodes(lib, bam_path, barcode_tag, min_mapq, cs)
+        return ingest_fragments(
+            bam_path, list(barcodes), cs, fasta_path=fasta_path, shard_dir=shard_dir, store_dir=store_dir,
+            min_leaf_count=min_leaf_count, _bam=(barcode_tag, min_mapq),
+        )
     try:
         import pysam
     except ImportError as exc:
@@ -1224,7 +1323,7 @@ def from_bam(
     try:
         with pysam.AlignmentFile(str(bam_path), "rb") as bam, gzip.open(frag_tmp, "wt", compresslevel=1) as out:
             for r in bam.fetch(until_eof=True):
-                if r.is_unmapped or r.mate_is_unmapped or not r.is_proper_pair or not r.is_read1:
+                if not r.is_paired or r.is_unmapped or r.mate_is_unmapped or not r.is_proper_pair or not r.is_read1 or r.next_reference_id != r.reference_id:
                     continue
                 if r.is_secondary or r.is_supplementary or r.is_duplicate or r.mapping_quality < min_mapq:
                     continue

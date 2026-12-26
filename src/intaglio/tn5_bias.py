@@ -11,7 +11,7 @@ from scipy.optimize import minimize_scalar
 from scipy.special import gammaln
 
 from ._native import get_native_lib
-from .fragments import ChromatinDataset, read_chrom_shard
+from .fragments import ChromatinDataset, read_chrom_sequence, read_chrom_shard
 
 
 _BASE_LUT = np.full(256, -1, dtype=np.int8)
@@ -469,7 +469,7 @@ def fit_tn5_bias_model(
             continue
         frags, _ = _dedup_shard_subsample_streaming(frags_mm, lib, max_keep=max_frags_per_chrom)
         clen = int(dataset.chrom_lengths[cname])
-        seq_bytes = str(fa[cname][:clen]).encode("ascii")
+        seq_bytes = read_chrom_sequence(fa, cname, clen)
         seq_arr = np.frombuffer(seq_bytes, dtype=np.uint8)
 
         ok = np.zeros(n_kmax, dtype=np.float64)

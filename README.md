@@ -1,4 +1,4 @@
-# INTAGLIO v0.14.5
+# INTAGLIO v0.14.6
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -17,11 +17,29 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
 
+## What's new in v0.14.6
+
+- **Parallel C++20/OpenMP BGZF, BAM, and fragment text ingest (`src/intaglio/csrc/intaglio_core.cpp`, `src/intaglio/fragments.py`):** Inflates BGZF blocks and parses paired-end BAM records and fragment TSV files in parallel while preserving exact file order and bit-identical coordinate and length-histogram parity against `pysam`. Hardened against malformed BAM headers and records, discordant inter-chromosomal mate coordinates, non-2-character barcode tags, negative or overflowing text coordinates, empty 28-byte BGZF files, block-truncated BAMs, and RFC-1952 concatenated BGZF+gzip streams.
+- **Faster PWM scanning, direct `.fai` FASTA reading, and vectorized element scoring (`src/intaglio/csrc/intaglio_core.cpp`, `src/intaglio/differential.py`):** Adds an 8-bp prefix reachability lookup table with a Higham float32 rounding bound inside `intaglio_scan_pwm_one`, reads uncompressed FASTAs straight from their `.fai` line layout (honoring `sequence_always_upper`, UTF-8 contigs, and exact-multiple EOF lines without trailing newlines), and vectorizes `norm.isf` in `call_accessible_elements`.
+- **Zero call differences & zero new open constants:** Cuts end-to-end bulk wall time 1.64x on K562 (117.1 -> 71.6 s; BAM ingest 2.67x faster) and 1.98x on GM12878 (184.7 -> 93.1 s; BAM ingest 3.90x faster), and cuts PBMC 10k ingest 2.43x (115.6 -> 47.6 s), with exact 0.0 difference on all element calls, TF footprints, scATAC embeddings, and gene activity matrices (16 open audited constants unchanged).
+
+| Paired benchmark (3-run mean, 8 threads) | v0.14.5 | v0.14.6 | Change |
+|---|---:|---:|---|
+| GM12878 BAM ingest wall (s) | 107.93 | 27.70 | 3.90x faster |
+| GM12878 end-to-end bulk wall (s) | 184.65 | 93.11 | 1.98x faster (0.0 call diff) |
+| K562 BAM ingest wall (s) | 47.79 | 17.93 | 2.67x faster |
+| K562 end-to-end bulk wall (s) | 117.08 | 71.55 | 1.64x faster (0.0 call diff) |
+| PBMC 3k ingest + elements wall (s) | 58.07 | 38.59 | 1.50x faster (-209 MB peak RSS) |
+| PBMC 10k fragment ingest wall (s) | 115.62 | 47.59 | 2.43x faster (+34 MB peak RSS) |
+| PBMC 10k ingest + elements wall (s) | 162.23 | 85.69 | 1.89x faster (0.0 call diff) |
+| SRR5123141 879-motif pipeline wall (s) | 32.65 | 26.14 | 1.25x faster (0.0 call diff) |
+| Bulk elements, footprinting, & scATAC parity | 0.0 | 0.0 | exact 0.0 diff vs v0.14.5 |
+
 ## What's new in v0.14.5
 
 - **Neighborhood-pooled single-cell gene activity (`src/intaglio/gene_activity.py`, new):** After `fit_embedding()`, `Intaglio.gene_activity()` (and `compute_gene_activity(..., embedding=emb)`) pools each cell's gene counts and depth four steps along the 15-nearest-neighbour graph of the fitted embedding, then scales each gene's pattern by the share of its variance that is not counting noise (measured algebraically from each cell's residual against its reversible-walk neighbourhood, with no Poisson count assumption).
-- **Large accuracy & null-calibration wins:** Across 12 untouched multiome BMMC samples, macro label transfer from paired RNA rises 0.416 -> 0.597 (+18.1 pp, +17.1 pp over MAGIC 3.0.0 exact 0.426), marker AUROC rises 0.599 -> 0.853 (+25.4 pp, +6.6 pp over MAGIC 0.788), depth-free FOSCTTM drops 0.215 -> 0.081, and null-gene false strength drops 31.9x (0.333 -> 0.0105, 18.3x lower than MAGIC 0.192). On the two paired datasets scored against ArchR 1.0.3 (same cells, genes, and null genes), pooled activity beats ArchR's own route by +5.7 pp macro on PBMC 3k (0.692 vs 0.636; 23.6x lower false strength) and +15.5 pp on BMMC s3d6 (0.686 vs 0.531; marker AUROC 0.853 vs 0.861; 11.3x lower false strength).
-- **Lazy `GeneActivityMatrix`, exact parity & tradeoffs:** Returns a lazy `GeneActivityMatrix` (`A[:, j]`, `A[cells]`, `toarray()`, `tocsr()`, `sum()`, `mean()`, `@`, plus `genes=[...]`) without holding a dense matrix in RAM, while keeping raw sparse sums unchanged without an embedding and exact 0.0 parity on bulk elements, TF footprinting, and scATAC embeddings. Adds 1 new open audited constant (`N_STEPS = 4`, 15 -> 16 open entries); differential tests and gene-gene correlations belong on raw sums (`compute_gene_activity(ds, tss_df)`).
+- **Large accuracy & null-calibration wins:** Across 12 held-out multiome BMMC samples, macro label transfer from paired RNA rises 0.416 -> 0.597 (+18.1 pp, +17.1 pp over MAGIC 3.0.0 exact 0.426), marker AUROC rises 0.599 -> 0.853 (+25.4 pp, +6.6 pp over MAGIC 0.788), depth-free FOSCTTM drops 0.215 -> 0.081, and null-gene false strength drops 31.9x (0.333 -> 0.0105, 18.3x lower than MAGIC 0.192). On the two paired datasets scored against ArchR 1.0.3 (same cells, genes, and null genes), pooled activity beats ArchR's own route by +5.7 pp macro on PBMC 3k (0.692 vs 0.636; 23.6x lower false strength) and +15.5 pp on BMMC s3d6 (0.686 vs 0.531; marker AUROC 0.853 vs 0.861; 11.3x lower false strength).
+- **Lazy `GeneActivityMatrix`, exact parity & tradeoffs:** Returns a lazy `GeneActivityMatrix` (`A[:, j]`, `A[cells]`, `toarray()`, `tocsr()`, `sum()`, `mean()`, `@`, plus `genes=[...]`) without holding a dense matrix in RAM, while keeping raw sparse sums unchanged without an embedding and exact 0.0 parity on bulk elements, TF footprinting, and scATAC embeddings. Pooling adds modest setup cost on small libraries (PBMC 3k 500-gene query 0.146 -> 0.384 s), retains sharp separation on rare 10-cell populations (marker AUROC 0.9985), and adds 1 new open audited constant (`N_STEPS = 4`, 15 -> 16 open entries); differential tests and gene-gene correlations belong on raw sums (`compute_gene_activity(ds, tss_df)`).
 
 | Paired benchmark (12 untouched BMMC + PBMC 3k/10k) | v0.14.3 | v0.14.5 | Change |
 |---|---:|---:|---|
@@ -610,7 +628,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.14.5},
+  version = {0.14.6},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

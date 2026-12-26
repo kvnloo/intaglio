@@ -2264,13 +2264,15 @@ def call_accessible_elements(
             mu_rate_per_bin = float(b_mu[best_i]) / float(w_bins)
             exp_c = max(mu_rate_per_bin * float(max(b1_c - b0_c, 1)), 1e-6)
             fe_c = float(b_sw[best_i]) / max(float(b_mu[best_i]), 1e-6)
-            p_best = max(float(b_pv[best_i]), 1e-300)
-            z_best = float(norm.isf(p_best)) if p_best > 1e-16 else float(np.sqrt(-2.0 * np.log(p_best)))
-            recs_el.append((cname_e, st_bp, en_bp, w_call, cnt_c, exp_c, fe_c, z_best, z_best, qv_c, is_sig_c))
+            recs_el.append((cname_e, st_bp, en_bp, w_call, cnt_c, exp_c, fe_c, float(b_pv[best_i]), 0.0, qv_c, is_sig_c))
 
         if not recs_el:
             return pd.DataFrame(columns=cols_out)
         df_el = pd.DataFrame(recs_el, columns=cols_out)
+        p_best = np.maximum(df_el["score"].to_numpy(dtype=np.float64), 1e-300)
+        z_best = np.where(p_best > 1e-16, norm.isf(p_best), np.sqrt(-2.0 * np.log(p_best)))
+        df_el["score"] = z_best
+        df_el["z_glr"] = z_best
         return df_el.sort_values(by=["significant", "qvalue", "score"], ascending=[False, True, False]).reset_index(drop=True)
 
     X_in = dataset.X_leaf

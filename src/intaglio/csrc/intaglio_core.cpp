@@ -10,8 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <queue>
+#include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include <array>
@@ -20,8 +22,10 @@
 #include <climits>
 #include <memory>
 #include <stdexcept>
+#ifndef INTAGLIO_NO_ZLIB
 #include <zlib.h>
-#if !defined(_WIN32)
+#endif
+#if !defined(_WIN32) && !defined(INTAGLIO_NO_ZLIB)
 #define INTAGLIO_HAVE_BGZF_ZLIB 1
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -35,15 +39,13 @@
 
 namespace {
 
-inline int64_t fast_atoi(const char* s, const char* end) {
+inline bool parse_nonneg_i64(const char* s, const char* end, int64_t& out) {
+    if (s >= end) return false;
     int64_t val = 0;
-    while (s < end) {
-        unsigned d = static_cast<unsigned>(*s - '0');
-        if (d > 9) break;
-        val = val * 10 + d;
-        ++s;
-    }
-    return val;
+    const auto res = std::from_chars(s, end, val);
+    if (res.ec != std::errc{} || res.ptr != end || val < 0) return false;
+    out = val;
+    return true;
 }
 
 // Fast splitmix64 PRNG for deterministic Rademacher signs
@@ -473,453 +475,614 @@ bool recompute_shard_collisions(
 extern "C" {
 
 // ---------------------------------------------------------------------------
-// 1. Streaming C++20/zlib fragment file parser -> leaf CSR + length histogram
-//    + diploid allelic collision counts + optional binary fragment dumps
+// 1. Fragment ingest: text or BAM, inflated and parsed in parallel, kept in file order
 // ---------------------------------------------------------------------------
-// Reads fragments.tsv.gz (chrom, start, end, barcode, [dup_count]).
-// Filters to known barcodes (passed as NUL-separated flat buffer) and known
-// chromosomes (passed as chrom_names + chrom_offsets in leaf bins).
-// Outputs:
-//   - len_hist[1024]: fragment length histogram (0..1023)
-//   - cell_nfrag[n_cells]: total kept fragments per cell
-//   - cell_collisions[n_cells]: excess >2-overlap allelic collisions per cell
-//   - out_cell, out_leaf, out_len, out_mid (or aggregated CSR triplets via callback/file)
-// Returns number of kept fragments, or <0 on error.
-int64_t intaglio_stream_fragments_to_bins(
-    const char* frag_path,
-    const char* barcodes_flat,        // NUL-separated barcodes
-    int32_t n_cells,
-    const char* chroms_flat,          // NUL-separated allowed chromosomes
-    const int64_t* chrom_lengths,     // bp length per chrom
-    const int64_t* chrom_leaf_offset, // starting global leaf bin id per chrom
-    int32_t n_chroms,
-    int32_t leaf_bp,
-    int64_t* len_hist_1024,           // [1024]
-    int64_t* cell_nfrag,              // [n_cells]
-    int64_t* cell_collisions,         // [n_cells]
-    const char* out_bin_dir           // if non-empty, writes per-chrom binary shards (int32 start, int32 end, int32 cell_id)
-) {
-    // Build barcode map
-    std::unordered_map<std::string_view, int32_t> bc_map;
-    bc_map.reserve(static_cast<size_t>(n_cells) * 2);
-    const char* p = barcodes_flat;
-    for (int32_t i = 0; i < n_cells; ++i) {
-        size_t len = std::strlen(p);
-        bc_map.emplace(std::string_view(p, len), i);
-        p += len + 1;
+} // extern "C" (the readers below are templates and classes)
+
+namespace ingest {
+
+struct Frag { int32_t cid, s, e, cell; };
+using NameMap = std::unordered_map<std::string_view, int32_t>;
+
+static NameMap name_map(const char* flat, int32_t n) {
+    NameMap m;
+    m.reserve(static_cast<size_t>(std::max(n, 0)) * 2);
+    for (int32_t i = 0; i < n; ++i) {
+        const size_t len = std::strlen(flat);
+        m.emplace(std::string_view(flat, len), i);
+        flat += len + 1;
+    }
+    return m;
+}
+
+static inline size_t cstr_len_bounded(const char* p, size_t max_len) {
+    const void* z = std::memchr(p, '\0', max_len);
+    return z ? static_cast<size_t>(static_cast<const char*>(z) - p) : max_len;
+}
+
+class FragmentSink {
+public:
+    FragmentSink(int32_t n_cells, int32_t n_chroms, int64_t* hist, int64_t* nfrag, int64_t* coll, const char* dir)
+        : hist_(hist), nfrag_(nfrag), coll_(coll), dir_(dir ? dir : ""), n_chroms_(n_chroms),
+          n_direct_(n_chroms <= 256 ? n_chroms : 255), state_(static_cast<size_t>(std::max(n_cells, 0))),
+          left_(static_cast<size_t>(std::max(n_chroms, 0)), 0), files_(static_cast<size_t>(n_shards())),
+          bufs_(static_cast<size_t>(n_shards())), counts_(static_cast<size_t>(n_shards()), 0) {}
+
+    bool open() {
+        for (int32_t k = 0; !dir_.empty() && k < n_shards(); ++k) {
+            files_[k] = FileHandle(std::fopen(shard_path(k).c_str(), "wb"));
+            if (!files_[k].fp) return false;
+        }
+        return true;
     }
 
-    // Build chrom map
-    std::unordered_map<std::string_view, int32_t> chr_map;
-    chr_map.reserve(static_cast<size_t>(n_chroms) * 2);
-    p = chroms_flat;
-    for (int32_t i = 0; i < n_chroms; ++i) {
-        size_t len = std::strlen(p);
-        chr_map.emplace(std::string_view(p, len), i);
-        p += len + 1;
-    }
-
-    bool write_shards = (out_bin_dir != nullptr && out_bin_dir[0] != '\0');
-    const int32_t n_direct = (n_chroms <= 256) ? n_chroms : 255;
-    const bool has_pooled = (n_chroms > 256);
-    std::vector<FILE*> shard_files(n_direct, nullptr);
-    std::vector<std::vector<int32_t>> shard_bufs(n_direct);
-    FILE* pooled_file = nullptr;
-    std::vector<int32_t> pooled_buf;
-    if (write_shards) {
-        for (int32_t c = 0; c < n_direct; ++c) {
-            std::string fpath = std::string(out_bin_dir) + "/chr_" + std::to_string(c) + ".bin";
-            shard_files[c] = std::fopen(fpath.c_str(), "wb");
-            if (!shard_files[c]) {
-                for (int32_t j = 0; j < c; ++j) { if (shard_files[j]) std::fclose(shard_files[j]); }
-                return -2;
-            }
-            shard_bufs[c].reserve(3 * 16384);
+    void add(const Frag& f) {
+        const int64_t flen = static_cast<int64_t>(f.e) - static_cast<int64_t>(f.s);
+        if (flen <= 0) return;
+        hist_[std::min<int64_t>(flen, 1023)] += 1;
+        nfrag_[f.cell] += 1;
+        ++seq_;
+        if (f.cid != prev_cid_) {
+            if (prev_cid_ >= 0) left_[prev_cid_] = seq_;
+            prev_cid_ = f.cid;
         }
-        if (has_pooled) {
-            std::string ppath = std::string(out_bin_dir) + "/chr_pooled.bin";
-            pooled_file = std::fopen(ppath.c_str(), "wb");
-            if (!pooled_file) {
-                for (int32_t j = 0; j < n_direct; ++j) { if (shard_files[j]) std::fclose(shard_files[j]); }
-                return -2;
-            }
-            pooled_buf.reserve(4 * 16384);
-        }
-    }
-
-    // Streaming collision detector with timestamp-based per-cell disorder tracking.
-    // Exact in one pass for coordinate-sorted, barcode-sorted, and concatenated multi-sample
-    // (disjoint-barcode) inputs; only cells that see a start reversal or revisit a chromosome
-    // that was globally departed after that cell's first_seen timestamp are marked dirty.
-    uint64_t frag_seq = 0;
-    std::vector<uint64_t> chrom_last_leave(static_cast<size_t>(std::max<int32_t>(n_chroms, 0)), 0);
-    std::vector<CellStreamState> cell_state(static_cast<size_t>(std::max<int32_t>(n_cells, 0)));
-    std::vector<size_t> shard_counts(n_direct, 0);
-    size_t pooled_count = 0;
-    int32_t prev_cid = -1;
-    size_t n_dirty_cells = 0;
-
-    auto record_collision_and_order = [&](int32_t cid_v, int32_t s_v, int32_t e_v, int32_t cell_v) {
-        ++frag_seq;
-        if (cid_v < n_direct) {
-            shard_counts[cid_v] += 1;
-        } else {
-            pooled_count += 1;
-        }
-        if (cid_v != prev_cid) {
-            if (prev_cid >= 0) chrom_last_leave[prev_cid] = frag_seq;
-            prev_cid = cid_v;
-        }
-        CellStreamState& st = cell_state[cell_v];
+        CellStreamState& st = state_[f.cell];
         if (st.first_seen == 0) {
-            st.first_seen = frag_seq;
-            st.min_cid = cid_v;
-            st.max_cid = cid_v;
+            st.first_seen = seq_;
+            st.min_cid = st.max_cid = f.cid;
         } else {
-            if (cid_v < st.min_cid) st.min_cid = cid_v;
-            if (cid_v > st.max_cid) st.max_cid = cid_v;
+            st.min_cid = std::min(st.min_cid, f.cid);
+            st.max_cid = std::max(st.max_cid, f.cid);
         }
         if (!st.dirty) {
-            if (st.last_chr == cid_v) {
-                if (s_v < st.last_start) {
+            if (st.last_chr == f.cid) {
+                if (f.s < st.last_start) {
                     st.dirty = 1;
-                    ++n_dirty_cells;
+                    ++n_dirty_;
                 } else {
-                    if (s_v < st.end1 && s_v < st.end2) {
-                        cell_collisions[cell_v] += 1;
-                    }
-                    if (e_v > st.end1) {
-                        st.end2 = st.end1;
-                        st.end1 = e_v;
-                    } else if (e_v > st.end2) {
-                        st.end2 = e_v;
-                    }
+                    if (f.s < st.end1 && f.s < st.end2) coll_[f.cell] += 1;
+                    if (f.e > st.end1) { st.end2 = st.end1; st.end1 = f.e; }
+                    else if (f.e > st.end2) st.end2 = f.e;
                 }
             } else {
-                if (st.last_chr >= 0 && chrom_last_leave[cid_v] > st.first_seen) {
-                    st.dirty = 1;
-                    ++n_dirty_cells;
-                }
-                st.last_chr = cid_v;
-                st.end1 = e_v;
+                if (st.last_chr >= 0 && left_[f.cid] > st.first_seen) { st.dirty = 1; ++n_dirty_; }
+                st.last_chr = f.cid;
+                st.end1 = f.e;
                 st.end2 = -1;
             }
-            st.last_start = s_v;
+            st.last_start = f.s;
         }
-    };
-
-    gzFile gz = gzopen(frag_path, "rb");
-    if (!gz) {
-        for (FILE* f : shard_files) { if (f) std::fclose(f); }
-            if (pooled_file) std::fclose(pooled_file);
-        return -1;
+        const int32_t k = std::min(f.cid, n_direct_);
+        counts_[k] += 1;
+        if (dir_.empty()) return;
+        auto& b = bufs_[k];
+        b.insert(b.end(), {f.s, f.e, f.cell});
+        if (k == n_direct_) b.push_back(f.cid);
+        if (b.size() >= 4 * 16384) flush(k);
     }
-    gzbuffer(gz, 1 << 20); // 1 MB zlib internal buffer
 
-    constexpr size_t BUF_SZ = 8 * 1024 * 1024;
-    std::vector<char> buf(BUF_SZ + 1);
-    std::string leftover;
-    leftover.reserve(4096);
-
-    int64_t total_kept = 0;
-    bool write_ok = true;
-    std::string cached_chr_str;
-    int32_t cached_chr_id = -2;
-
-    while (true) {
-        int nread = gzread(gz, buf.data(), static_cast<unsigned>(BUF_SZ));
-        if (nread < 0) {
-            gzclose(gz);
-            for (FILE* f : shard_files) { if (f) std::fclose(f); }
-            if (pooled_file) std::fclose(pooled_file);
-            return -3;
+    int64_t finish() {
+        for (int32_t k = 0; !dir_.empty() && k < n_shards(); ++k) {
+            flush(k);
+            if (!files_[k].close()) ok_ = false;
         }
-        if (nread == 0) break;
+        if (n_dirty_ > 0 && dir_.empty()) return -5;
+        if (n_dirty_ > 0 && ok_) recount();
+        return ok_ ? static_cast<int64_t>(seq_) : -4;
+    }
 
-        const char* cur = buf.data();
-        const char* end = cur + nread;
-
-        // Handle leftover line from previous chunk
-        if (!leftover.empty()) {
-            const char* nl = static_cast<const char*>(std::memchr(cur, '\n', static_cast<size_t>(end - cur)));
-            if (!nl) {
-                leftover.append(cur, static_cast<size_t>(end - cur));
-                continue;
-            }
-            leftover.append(cur, static_cast<size_t>(nl - cur));
-            cur = nl + 1;
-
-            // Parse leftover line
-            const char* ls = leftover.data();
-            const char* le = ls + leftover.size();
-            if (ls < le && *ls != '#') {
-                const char* t1 = static_cast<const char*>(std::memchr(ls, '\t', static_cast<size_t>(le - ls)));
-                if (t1) {
-                    const char* t2 = static_cast<const char*>(std::memchr(t1 + 1, '\t', static_cast<size_t>(le - (t1 + 1))));
-                    if (t2) {
-                        const char* t3 = static_cast<const char*>(std::memchr(t2 + 1, '\t', static_cast<size_t>(le - (t2 + 1))));
-                        if (t3) {
-                            const char* t4 = static_cast<const char*>(std::memchr(t3 + 1, '\t', static_cast<size_t>(le - (t3 + 1))));
-                            const char* bc_end = t4 ? t4 : le;
-                            if (bc_end > t3 + 1 && *(bc_end - 1) == '\r') --bc_end;
-                            std::string_view chr_sv(ls, static_cast<size_t>(t1 - ls));
-                            int32_t cid = -1;
-                            if (chr_sv == cached_chr_str) {
-                                cid = cached_chr_id;
-                            } else {
-                                auto itc = chr_map.find(chr_sv);
-                                cid = (itc != chr_map.end()) ? itc->second : -1;
-                                cached_chr_str.assign(chr_sv);
-                                cached_chr_id = cid;
-                            }
-                            if (cid >= 0) {
-                                std::string_view bc_sv(t3 + 1, static_cast<size_t>(bc_end - (t3 + 1)));
-                                auto itb = bc_map.find(bc_sv);
-                                if (itb != bc_map.end()) {
-                                    int32_t cell = itb->second;
-                                    int64_t s = fast_atoi(t1 + 1, t2);
-                                    int64_t e = fast_atoi(t2 + 1, t3);
-                                    if (e > s && s >= 0 && e <= chrom_lengths[cid]) {
-                                        int64_t flen = e - s;
-                                        int32_t hbin = static_cast<int32_t>(std::min<int64_t>(flen, 1023));
-                                        len_hist_1024[hbin] += 1;
-                                        cell_nfrag[cell] += 1;
-                                        record_collision_and_order(
-                                            cid, static_cast<int32_t>(s), static_cast<int32_t>(e), cell
-                                        );
-                                        if (write_shards) {
-                                            if (cid < n_direct) {
-                                                auto& sb = shard_bufs[cid];
-                                                sb.push_back(static_cast<int32_t>(s));
-                                                sb.push_back(static_cast<int32_t>(e));
-                                                sb.push_back(cell);
-                                                if (sb.size() >= 3 * 16384) {
-                                                    if (std::fwrite(sb.data(), sizeof(int32_t), sb.size(), shard_files[cid]) != sb.size()) write_ok = false;
-                                                    sb.clear();
-                                                }
-                                            } else if (pooled_file) {
-                                                pooled_buf.push_back(static_cast<int32_t>(s));
-                                                pooled_buf.push_back(static_cast<int32_t>(e));
-                                                pooled_buf.push_back(cell);
-                                                pooled_buf.push_back(cid);
-                                                if (pooled_buf.size() >= 4 * 16384) {
-                                                    if (std::fwrite(pooled_buf.data(), sizeof(int32_t), pooled_buf.size(), pooled_file) != pooled_buf.size()) write_ok = false;
-                                                    pooled_buf.clear();
-                                                }
-                                            }
-                                        }
-                                        ++total_kept;
-                                    }
-                                }
-                            }
-                        }
-                    }
+private:
+    int32_t n_shards() const { return n_chroms_ > 256 ? 256 : std::max(n_chroms_, 0); }
+    std::string shard_path(int32_t k) const { return dir_ + (k == n_direct_ ? std::string("/chr_pooled.bin") : "/chr_" + std::to_string(k) + ".bin"); }
+    void flush(int32_t k) {
+        auto& b = bufs_[k];
+        if (!b.empty() && std::fwrite(b.data(), sizeof(int32_t), b.size(), files_[k].fp) != b.size()) ok_ = false;
+        b.clear();
+    }
+    void recount() {
+        int32_t lo = n_chroms_, hi = -1;
+        for (size_t i = 0; i < state_.size(); ++i) {
+            if (!state_[i].dirty) continue;
+            coll_[i] = 0;
+            lo = std::min(lo, state_[i].min_cid);
+            hi = std::max(hi, state_[i].max_cid);
+        }
+        const bool all = n_dirty_ == state_.size();
+        try {
+            for (int32_t k = 0; k < n_shards() && ok_; ++k) {
+                if (counts_[k] == 0 || hi < k || (k < n_direct_ && lo > k)) continue;
+                const std::string tmp = dir_ + "/.intaglio_coll_" + std::to_string(k);
+                if (k < n_direct_) {
+                    ok_ = recompute_shard_collisions<FragRec3>(shard_path(k), counts_[k], tmp, state_, all, coll_,
+                        [](const FragRec3& a, const FragRec3& b) { return std::tie(a.cell, a.s, a.e) < std::tie(b.cell, b.s, b.e); },
+                        [](const FragRec3& a, const FragRec3& b) { return a.cell == b.cell; });
+                } else {
+                    ok_ = recompute_shard_collisions<FragRec4>(shard_path(k), counts_[k], tmp, state_, all, coll_,
+                        [](const FragRec4& a, const FragRec4& b) { return std::tie(a.cid, a.cell, a.s, a.e) < std::tie(b.cid, b.cell, b.s, b.e); },
+                        [](const FragRec4& a, const FragRec4& b) { return a.cid == b.cid && a.cell == b.cell; });
                 }
             }
-            leftover.clear();
-        }
+        } catch (...) { ok_ = false; }
+    }
 
-        // Fast inner loop over full lines in chunk
-        while (cur < end) {
-            const char* nl = static_cast<const char*>(std::memchr(cur, '\n', static_cast<size_t>(end - cur)));
-            if (!nl) {
-                leftover.assign(cur, static_cast<size_t>(end - cur));
+    int64_t *hist_, *nfrag_, *coll_;
+    std::string dir_;
+    int32_t n_chroms_, n_direct_, prev_cid_ = -1;
+    std::vector<CellStreamState> state_;
+    std::vector<uint64_t> left_;
+    std::vector<FileHandle> files_;
+    std::vector<std::vector<int32_t>> bufs_;
+    std::vector<size_t> counts_;
+    uint64_t seq_ = 0;
+    size_t n_dirty_ = 0;
+    bool ok_ = true;
+};
+
+struct OpenError : std::runtime_error { using std::runtime_error::runtime_error; };
+
+static inline uint32_t le16(const char* p) { return uint8_t(p[0]) | (uint32_t(uint8_t(p[1])) << 8); }
+static inline uint32_t le32(const char* p) { return le16(p) | (le16(p + 2) << 16); }
+
+// Length of the BGZF block starting at p, 0 when more bytes are needed, -1 when this is no BGZF block.
+static int64_t bgzf_block_size(const char* p, size_t avail) {
+    if (avail < 12) return 0;
+    if (le16(p) != 0x8b1f || p[2] != 8 || !(p[3] & 4)) return -1;
+    const size_t h = 12 + le16(p + 10);
+    if (avail < h) return 0;
+    for (size_t t = 12; t + 4 <= h; t += 4 + le16(p + t + 2))
+        if (p[t] == 'B' && p[t + 1] == 'C' && le16(p + t + 2) == 2 && t + 6 <= h) {
+            const int64_t len = 1 + static_cast<int64_t>(le16(p + t + 4));
+            return len >= static_cast<int64_t>(h) + 8 ? len : -1;
+        }
+    return -1;
+}
+
+static inline bool is_bgzf_eof_block(const char* p, size_t len) {
+    static constexpr uint8_t EOF_BLK[28] = {
+        0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43,
+        0x02, 0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    return len == 28 && std::memcmp(p, EOF_BLK, 28) == 0;
+}
+
+// Hands the uncompressed stream to eat(data, size, last) piece by piece; eat returns how many bytes it used and
+// sees the rest again. BGZF blocks (bgzip text, BAM) inflate in parallel; other gzip or plain files stream.
+template <class Eat>
+static void stream(const char* path, Eat eat, bool require_bgzf_eof = false) {
+    constexpr size_t PIECE = size_t(1) << 25;
+    std::vector<char> raw;
+    size_t kept = 0;
+    const auto serve = [&](size_t n, bool last) {
+        if (n == 0 && !last) return;
+        const size_t used = eat(raw.data(), n, last);
+        if (used < n) std::memmove(raw.data(), raw.data() + used, n - used);
+        kept = n - used;
+        if (last && kept > 0) throw std::runtime_error("input ends inside a record");
+    };
+#ifdef INTAGLIO_NO_ZLIB
+    if (require_bgzf_eof) throw std::runtime_error("BAM requires zlib support");
+    FileHandle f(std::fopen(path, "rb"));
+    if (!f.fp) throw OpenError("cannot open input");
+    for (bool last = false; !last;) {
+        if (raw.size() < kept + PIECE) raw.resize(kept + PIECE);
+        const size_t got = std::fread(raw.data() + kept, 1, PIECE, f.fp);
+        if (std::ferror(f.fp)) throw std::runtime_error("I/O error reading input");
+        last = got == 0;
+        serve(kept + got, last);
+    }
+    return;
+#else
+    FileHandle f(std::fopen(path, "rb"));
+    if (!f.fp) throw OpenError("cannot open input");
+    std::vector<char> comp(PIECE);
+    size_t have = std::fread(comp.data(), 1, PIECE, f.fp);
+    if (std::ferror(f.fp)) throw std::runtime_error("I/O error reading input");
+    int64_t total_read = static_cast<int64_t>(have);
+    if (bgzf_block_size(comp.data(), have) > 0) {
+        struct Block { size_t at, len, out, total; };
+        std::vector<Block> blocks;
+        bool last_was_eof = false;
+        int64_t fallback_gz_offset = -1;
+        for (bool last = false; !last;) {
+            blocks.clear();
+            size_t at = 0, out = kept;
+            bool switch_to_gz = false;
+            while (at < have) {
+                const int64_t len = bgzf_block_size(comp.data() + at, have - at);
+                if (len < 0) {
+                    // RFC-1952 concatenated BGZF + non-BGZF gzip member (valid for .tsv.gz, not BAM)
+                    if (!require_bgzf_eof && have - at >= 3 && le16(comp.data() + at) == 0x8b1f && comp[at + 2] == 8) {
+                        switch_to_gz = true;
+                        break;
+                    }
+                    throw std::runtime_error("damaged BGZF block");
+                }
+                if (len == 0 || at + static_cast<size_t>(len) > have) break;
+                const size_t total = le32(comp.data() + at + static_cast<size_t>(len) - 4);
+                if (total > 65536) throw std::runtime_error("damaged BGZF block");
+                last_was_eof = is_bgzf_eof_block(comp.data() + at, static_cast<size_t>(len));
+                blocks.push_back({at, static_cast<size_t>(len), out, total});
+                at += static_cast<size_t>(len);
+                out += total;
+            }
+            if (raw.size() < std::max<size_t>(out, 1)) raw.resize(std::max<size_t>(out, 1));
+            bool bad = false;
+#ifdef _OPENMP
+            #pragma omp parallel
+#endif
+            {
+                z_stream z{};
+                bool mine = inflateInit2(&z, 16 + MAX_WBITS) != Z_OK;
+                const bool ready = !mine;
+                Bytef dummy_out = 0;
+#ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 8)
+#endif
+                for (size_t b = 0; b < blocks.size(); ++b) {
+                    if (mine) continue;
+                    z.next_in = reinterpret_cast<Bytef*>(comp.data() + blocks[b].at);
+                    z.avail_in = static_cast<uInt>(blocks[b].len);
+                    z.next_out = blocks[b].total > 0 ? reinterpret_cast<Bytef*>(raw.data() + blocks[b].out) : &dummy_out;
+                    z.avail_out = static_cast<uInt>(blocks[b].total);
+                    if (inflateReset2(&z, 16 + MAX_WBITS) != Z_OK || inflate(&z, Z_FINISH) != Z_STREAM_END || z.total_out != blocks[b].total) mine = true;
+                }
+                if (ready) inflateEnd(&z);
+#ifdef _OPENMP
+                #pragma omp critical
+#endif
+                bad = bad || mine;
+            }
+            if (bad) throw std::runtime_error("damaged BGZF block");
+            if (switch_to_gz) {
+                serve(out, false);
+                fallback_gz_offset = total_read - static_cast<int64_t>(have - at);
                 break;
             }
-            const char* ls = cur;
-            const char* le = nl;
-            cur = nl + 1;
-            if (ls == le || *ls == '#') continue;
+            if (have > at) std::memmove(comp.data(), comp.data() + at, have - at);
+            have -= at;
+            const size_t got = std::fread(comp.data() + have, 1, PIECE - have, f.fp);
+            if (std::ferror(f.fp)) throw std::runtime_error("I/O error reading input");
+            total_read += static_cast<int64_t>(got);
+            have += got;
+            last = got == 0;
+            if (last && have > 0) throw std::runtime_error("input ends inside a BGZF block");
+            if (last && require_bgzf_eof && !last_was_eof) throw std::runtime_error("BAM missing BGZF EOF marker (truncated)");
+            serve(out, last);
+        }
+        if (fallback_gz_offset < 0) return;
+        (void)f.close();
+#if INTAGLIO_HAVE_BGZF_ZLIB
+        const int fd = ::open(path, O_RDONLY);
+        if (fd < 0) throw OpenError("cannot open input");
+        if (::lseek(fd, static_cast<off_t>(fallback_gz_offset), SEEK_SET) < 0) {
+            ::close(fd);
+            throw std::runtime_error("cannot seek concatenated gzip input");
+        }
+        gzFile gz = gzdopen(fd, "rb");
+        if (!gz) { ::close(fd); throw OpenError("cannot open input"); }
+#else
+        (void)fallback_gz_offset;
+        throw std::runtime_error("concatenated BGZF+gzip stream requires POSIX fd seek");
+#endif
+        struct Guard { gzFile g; ~Guard() { if (g) gzclose(g); } } guard{gz};
+        gzbuffer(gz, 1 << 20);
+        for (bool last = false; !last;) {
+            if (raw.size() < kept + PIECE) raw.resize(kept + PIECE);
+            const int got = gzread(gz, raw.data() + kept, static_cast<unsigned>(PIECE));
+            if (got < 0) throw std::runtime_error("damaged gzip input");
+            if (got == 0) {
+                int errnum = 0;
+                (void)gzerror(gz, &errnum);
+                if ((errnum != Z_OK && errnum != Z_STREAM_END) || !gzeof(gz)) throw std::runtime_error("damaged or truncated gzip input");
+            }
+            last = got == 0;
+            serve(kept + static_cast<size_t>(got), last);
+        }
+        return;
+    }
+    if (require_bgzf_eof) throw std::runtime_error("BAM input is not BGZF compressed");
+    (void)f.close();
+    gzFile gz = gzopen(path, "rb");
+    if (!gz) throw OpenError("cannot open input");
+    struct Guard { gzFile g; ~Guard() { if (g) gzclose(g); } } guard{gz};
+    gzbuffer(gz, 1 << 20);
+    for (bool last = false; !last;) {
+        if (raw.size() < kept + PIECE) raw.resize(kept + PIECE);
+        const int got = gzread(gz, raw.data() + kept, static_cast<unsigned>(PIECE));
+        if (got < 0) throw std::runtime_error("damaged gzip input");
+        if (got == 0) {
+            int errnum = 0;
+            (void)gzerror(gz, &errnum);
+            if ((errnum != Z_OK && errnum != Z_STREAM_END) || !gzeof(gz)) throw std::runtime_error("damaged or truncated gzip input");
+        }
+        last = got == 0;
+        serve(kept + static_cast<size_t>(got), last);
+    }
+#endif
+}
 
-            const char* t1 = static_cast<const char*>(std::memchr(ls, '\t', static_cast<size_t>(le - ls)));
-            if (!t1) continue;
-            const char* t2 = static_cast<const char*>(std::memchr(t1 + 1, '\t', static_cast<size_t>(le - (t1 + 1))));
-            if (!t2) continue;
-            const char* t3 = static_cast<const char*>(std::memchr(t2 + 1, '\t', static_cast<size_t>(le - (t2 + 1))));
-            if (!t3) continue;
-            const char* t4 = static_cast<const char*>(std::memchr(t3 + 1, '\t', static_cast<size_t>(le - (t3 + 1))));
-            const char* bc_end = t4 ? t4 : le;
-            if (bc_end > t3 + 1 && *(bc_end - 1) == '\r') --bc_end;
+template <class Parse, class Take>
+static void parse_in_order(size_t n, Parse parse, Take take) {
+#ifdef _OPENMP
+    const size_t parts = std::min<size_t>(n, static_cast<size_t>(omp_get_max_threads()) * 4);
+#else
+    const size_t parts = std::min<size_t>(n, 1);
+#endif
+    std::vector<std::vector<Frag>> found(parts);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic)
+#endif
+    for (size_t p = 0; p < parts; ++p) {
+        parse((n * p) / parts, (n * (p + 1)) / parts, found[p]);
+    }
+    for (const auto& part : found) for (const Frag& f : part) take(f);
+}
 
-            std::string_view chr_sv(ls, static_cast<size_t>(t1 - ls));
+struct TextReader {
+    const NameMap &cells, &chroms;
+    const int64_t* len;
+
+    void line(const char* s, const char* e, std::string_view& chrom, int32_t& cid, std::vector<Frag>& out) const {
+        if (s == e || *s == '#') return;
+        const auto tab = [e](const char* p) { return static_cast<const char*>(std::memchr(p, '\t', static_cast<size_t>(e - p))); };
+        const char* t1 = tab(s);
+        const char* t2 = t1 ? tab(t1 + 1) : nullptr;
+        const char* t3 = t2 ? tab(t2 + 1) : nullptr;
+        if (!t3) return;
+        const char* t4 = tab(t3 + 1);
+        const char* b = t4 ? t4 : e;
+        if (b > t3 + 1 && b[-1] == '\r') --b;
+        const std::string_view name(s, static_cast<size_t>(t1 - s));
+        if (name != chrom) {
+            const auto it = chroms.find(name);
+            cid = it == chroms.end() ? -1 : it->second;
+            chrom = name;
+        }
+        if (cid < 0) return;
+        const auto cell = cells.find(std::string_view(t3 + 1, static_cast<size_t>(b - t3 - 1)));
+        if (cell == cells.end()) return;
+        int64_t x = 0, y = 0;
+        if (!parse_nonneg_i64(t1 + 1, t2, x) || !parse_nonneg_i64(t2 + 1, t3, y)) return;
+        const int64_t lim = std::min<int64_t>(len[cid], static_cast<int64_t>(INT32_MAX));
+        if (y > x && y <= lim) out.push_back({cid, static_cast<int32_t>(x), static_cast<int32_t>(y), cell->second});
+    }
+
+    template <class Take>
+    size_t operator()(const char* d, size_t n, bool last, Take take) const {
+        const auto next = [d, n](size_t i) {
+            if (i == 0) return i;
+            const void* nl = std::memchr(d + i - 1, '\n', n - i + 1);
+            return nl ? static_cast<size_t>(static_cast<const char*>(nl) - d) + 1 : n;
+        };
+        size_t end = n;
+        if (!last) while (end > 0 && d[end - 1] != '\n') --end;
+        parse_in_order(end, [&](size_t a, size_t b, std::vector<Frag>& out) {
+            a = std::min(next(a), end);
+            b = std::min(next(b), end);
+            std::string_view chrom;
             int32_t cid = -1;
-            if (chr_sv == cached_chr_str) {
-                cid = cached_chr_id;
-            } else {
-                auto itc = chr_map.find(chr_sv);
-                cid = (itc != chr_map.end()) ? itc->second : -1;
-                cached_chr_str.assign(chr_sv);
-                cached_chr_id = cid;
+            while (a < b) {
+                const char* nl = static_cast<const char*>(std::memchr(d + a, '\n', b - a));
+                const size_t z = nl ? static_cast<size_t>(nl - d) : b;
+                line(d + a, d + z, chrom, cid, out);
+                a = z + 1;
             }
-            if (cid < 0) continue;
+        }, take);
+        return end;
+    }
+};
 
-            std::string_view bc_sv(t3 + 1, static_cast<size_t>(bc_end - (t3 + 1)));
-            auto itb = bc_map.find(bc_sv);
-            if (itb == bc_map.end()) continue;
+class BamReader {
+public:
+    BamReader(const NameMap& chroms, const int64_t* len, const char* tag, int32_t min_mapq)
+        : chroms_(chroms), len_(len), tag_(tag ? tag : ""), min_mapq_(min_mapq) {}
 
-            int32_t cell = itb->second;
-            int64_t s = fast_atoi(t1 + 1, t2);
-            int64_t e = fast_atoi(t2 + 1, t3);
-            if (e <= s || s < 0 || e > chrom_lengths[cid]) continue;
-
-            int64_t flen = e - s;
-            len_hist_1024[std::min<int64_t>(flen, 1023)] += 1;
-            cell_nfrag[cell] += 1;
-            record_collision_and_order(cid, static_cast<int32_t>(s), static_cast<int32_t>(e), cell);
-            if (write_shards) {
-                if (cid < n_direct) {
-                    auto& sb = shard_bufs[cid];
-                    sb.push_back(static_cast<int32_t>(s));
-                    sb.push_back(static_cast<int32_t>(e));
-                    sb.push_back(cell);
-                    if (sb.size() >= 3 * 16384) {
-                        if (std::fwrite(sb.data(), sizeof(int32_t), sb.size(), shard_files[cid]) != sb.size()) write_ok = false;
-                        sb.clear();
-                    }
-                } else if (pooled_file) {
-                    pooled_buf.push_back(static_cast<int32_t>(s));
-                    pooled_buf.push_back(static_cast<int32_t>(e));
-                    pooled_buf.push_back(cell);
-                    pooled_buf.push_back(cid);
-                    if (pooled_buf.size() >= 4 * 16384) {
-                        if (std::fwrite(pooled_buf.data(), sizeof(int32_t), pooled_buf.size(), pooled_file) != pooled_buf.size()) write_ok = false;
-                        pooled_buf.clear();
-                    }
-                }
+    template <class Cell, class Take>
+    size_t operator()(const char* d, size_t n, bool last, Cell cell, Take take) {
+        size_t at = 0;
+        if (!header_) {
+            at = read_header(d, n);
+            if (at == 0) {
+                if (last) throw std::runtime_error("BAM header is incomplete");
+                return 0;
             }
-            ++total_kept;
+            header_ = true;
         }
+        record_.clear();
+        while (n - at >= 4) {
+            const uint32_t size = le32(d + at);
+            if (size < 32) throw std::runtime_error("damaged BAM record");
+            if (n - at - 4 < size) break;
+            record_.push_back(at + 4);
+            at += 4 + static_cast<size_t>(size);
+        }
+        record_.push_back(at + 4);
+        parse_in_order(record_.size() - 1, [&](size_t a, size_t b, std::vector<Frag>& out) {
+            std::string scratch;
+            for (; a < b; ++a) {
+                Frag f;
+                std::string_view barcode;
+                if (record(d + record_[a], d + record_[a + 1] - 4, f, barcode, scratch) && (f.cell = cell(barcode)) >= 0) out.push_back(f);
+            }
+        }, take);
+        return at;
     }
 
-    gzclose(gz);
-    if (!leftover.empty()) {
-        const char* ls = leftover.data();
-        const char* le = ls + leftover.size();
-        if (le > ls && *(le - 1) == '\r') --le;
-        if (ls < le && *ls != '#') {
-            const char* t1 = static_cast<const char*>(std::memchr(ls, '\t', static_cast<size_t>(le - ls)));
-            if (t1) {
-                const char* t2 = static_cast<const char*>(std::memchr(t1 + 1, '\t', static_cast<size_t>(le - (t1 + 1))));
-                if (t2) {
-                    const char* t3 = static_cast<const char*>(std::memchr(t2 + 1, '\t', static_cast<size_t>(le - (t2 + 1))));
-                    if (t3) {
-                        const char* t4 = static_cast<const char*>(std::memchr(t3 + 1, '\t', static_cast<size_t>(le - (t3 + 1))));
-                        const char* bc_end = t4 ? t4 : le;
-                        auto cit = chr_map.find(std::string_view(ls, static_cast<size_t>(t1 - ls)));
-                        if (cit != chr_map.end()) {
-                            int32_t cid = cit->second;
-                            auto bit = bc_map.find(std::string_view(t3 + 1, static_cast<size_t>(bc_end - (t3 + 1))));
-                            if (bit != bc_map.end()) {
-                                int64_t s = fast_atoi(t1 + 1, t2);
-                                int64_t e = fast_atoi(t2 + 1, t3);
-                                if (e > s && s >= 0 && e <= chrom_lengths[cid]) {
-                                    int32_t cell = bit->second;
-                                    int64_t flen = e - s;
-                                    len_hist_1024[(flen < 1023) ? flen : 1023] += 1;
-                                    cell_nfrag[cell] += 1;
-                                    record_collision_and_order(
-                                        cid, static_cast<int32_t>(s), static_cast<int32_t>(e), cell
-                                    );
-                                    if (write_shards) {
-                                        if (cid < n_direct) {
-                                            auto& sb = shard_bufs[cid];
-                                            sb.push_back(static_cast<int32_t>(s));
-                                            sb.push_back(static_cast<int32_t>(e));
-                                            sb.push_back(cell);
-                                        } else if (pooled_file) {
-                                            pooled_buf.push_back(static_cast<int32_t>(s));
-                                            pooled_buf.push_back(static_cast<int32_t>(e));
-                                            pooled_buf.push_back(cell);
-                                            pooled_buf.push_back(cid);
-                                        }
-                                    }
-                                    ++total_kept;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+private:
+    size_t read_header(const char* d, size_t n) {
+        if (n < 12) return 0;
+        if (std::memcmp(d, "BAM\1", 4) != 0) throw std::runtime_error("not a BAM file");
+        const int32_t l_text = static_cast<int32_t>(le32(d + 4));
+        if (l_text < 0) throw std::runtime_error("damaged BAM header");
+        size_t at = 8 + static_cast<size_t>(l_text);
+        if (n < at + 4) return 0;
+        const int32_t n_ref_i = static_cast<int32_t>(le32(d + at));
+        if (n_ref_i < 0) throw std::runtime_error("damaged BAM header");
+        const uint32_t n_ref = static_cast<uint32_t>(n_ref_i);
+        at += 4;
+        std::vector<int32_t> cid;
+        cid.reserve(n_ref);
+        for (uint32_t r = 0; r < n_ref; ++r) {
+            if (n < at + 4) return 0;
+            const uint32_t name = le32(d + at);
+            if (name == 0 || name > 1048576u) throw std::runtime_error("damaged BAM header");
+            if (n < at + 8 + static_cast<size_t>(name)) return 0;
+            if (d[at + 4 + name - 1] != '\0') throw std::runtime_error("damaged BAM header");
+            const auto it = chroms_.find(std::string_view(d + at + 4, name - 1));
+            cid.push_back(it == chroms_.end() ? -1 : it->second);
+            at += 8 + static_cast<size_t>(name);
         }
+        cid_ = std::move(cid);
+        return at;
     }
-    if (write_shards) {
-        for (int32_t c = 0; c < n_direct; ++c) {
-            if (!shard_bufs[c].empty()) {
-                size_t nw = std::fwrite(shard_bufs[c].data(), sizeof(int32_t), shard_bufs[c].size(), shard_files[c]);
-                if (nw != shard_bufs[c].size()) write_ok = false;
-            }
-            if (shard_files[c]) std::fclose(shard_files[c]);
-        }
-        if (pooled_file) {
-            if (!pooled_buf.empty()) {
-                size_t nw = std::fwrite(pooled_buf.data(), sizeof(int32_t), pooled_buf.size(), pooled_file);
-                if (nw != pooled_buf.size()) write_ok = false;
-            }
-            std::fclose(pooled_file);
-        }
-        // If any cell saw out-of-order starts or revisited a chromosome, recompute exact
-        // diploid >2-overlap collisions for dirty cells only in bounded memory via external k-way merge.
-        if (n_dirty_cells > 0 && write_ok) {
-            try {
-                int32_t dirty_min_cid = n_chroms;
-                int32_t dirty_max_cid = -1;
-                for (int32_t i = 0; i < n_cells; ++i) {
-                    if (cell_state[i].dirty) {
-                        cell_collisions[i] = 0;
-                        if (cell_state[i].min_cid >= 0) {
-                            dirty_min_cid = std::min(dirty_min_cid, cell_state[i].min_cid);
-                            dirty_max_cid = std::max(dirty_max_cid, cell_state[i].max_cid);
-                        }
-                    }
+
+    bool record(const char* r, const char* end, Frag& f, std::string_view& barcode, std::string& scratch) const {
+        constexpr uint32_t PAIRED = 0x1, PROPER = 0x2, READ1 = 0x40, REJECT = 0x4 | 0x8 | 0x100 | 0x400 | 0x800;
+        if ((le16(r + 14) & (PAIRED | PROPER | READ1 | REJECT)) != (PAIRED | PROPER | READ1) || uint8_t(r[9]) < min_mapq_) return false;
+        const int32_t ref = static_cast<int32_t>(le32(r));
+        const int32_t next_ref = static_cast<int32_t>(le32(r + 20));
+        const int32_t tlen = static_cast<int32_t>(le32(r + 28));
+        if (ref < 0 || next_ref != ref || static_cast<size_t>(ref) >= cid_.size() || cid_[ref] < 0 || tlen == 0) return false;
+        const int64_t s = static_cast<int32_t>(le32(r + (tlen > 0 ? 4 : 24)));
+        const int64_t e = s + std::abs(static_cast<int64_t>(tlen));
+        const int64_t lim = std::min<int64_t>(len_[cid_[ref]], static_cast<int64_t>(INT32_MAX));
+        if (s < 0 || e <= s || e > lim) return false;
+        f = {cid_[ref], static_cast<int32_t>(s), static_cast<int32_t>(e), 0};
+        if (tag_.empty()) { barcode = "BULK"; return true; }
+        if (tag_.size() != 2) return false;
+        const uint32_t l_rname = static_cast<uint32_t>(uint8_t(r[8]));
+        const uint32_t n_cigar = le16(r + 12);
+        const int32_t seq = static_cast<int32_t>(le32(r + 16));
+        if (l_rname < 1 || seq < 0) return false;
+        const uint64_t body = 32ULL + static_cast<uint64_t>(l_rname) + 4ULL * static_cast<uint64_t>(n_cigar)
+                            + (static_cast<uint64_t>(seq) + 1ULL) / 2ULL + static_cast<uint64_t>(seq);
+        if (body > static_cast<uint64_t>(end - r)) return false;
+        const char* a = r + static_cast<size_t>(body);
+        while (end - a > 3) {
+            const char* v = a + 3;
+            const size_t room = static_cast<size_t>(end - v);
+            size_t size = 0;
+            switch (a[2]) {
+                case 'A': case 'c': case 'C': size = 1; break;
+                case 's': case 'S': size = 2; break;
+                case 'i': case 'I': case 'f': size = 4; break;
+                case 'Z': case 'H': {
+                    const size_t sl = cstr_len_bounded(v, room);
+                    size = sl < room ? sl + 1 : room + 1;
+                    break;
                 }
-                const bool all_dirty = (n_dirty_cells == static_cast<size_t>(n_cells));
-                auto direct_less = [](const FragRec3& a, const FragRec3& b) {
-                    if (a.cell != b.cell) return a.cell < b.cell;
-                    if (a.s != b.s) return a.s < b.s;
-                    return a.e < b.e;
-                };
-                auto direct_same_group = [](const FragRec3& a, const FragRec3& b) {
-                    return a.cell == b.cell;
-                };
-                int32_t c_lo = std::max<int32_t>(0, dirty_min_cid);
-                int32_t c_hi = std::min<int32_t>(n_direct - 1, dirty_max_cid);
-                for (int32_t c = c_lo; c <= c_hi && write_ok; ++c) {
-                    size_t n_rec = shard_counts[c];
-                    if (n_rec == 0) continue;
-                    std::string fpath = std::string(out_bin_dir) + "/chr_" + std::to_string(c) + ".bin";
-                    std::string tpref = std::string(out_bin_dir) + "/.intaglio_coll_c" + std::to_string(c);
-                    if (!recompute_shard_collisions<FragRec3>(
-                            fpath, n_rec, tpref, cell_state, all_dirty,
-                            cell_collisions, direct_less, direct_same_group)) {
-                        write_ok = false;
+                case 'B': {
+                    if (room < 5) return false;
+                    size_t elem = 0;
+                    switch (v[0]) {
+                        case 'c': case 'C': elem = 1; break;
+                        case 's': case 'S': elem = 2; break;
+                        case 'i': case 'I': case 'f': elem = 4; break;
+                        default: return false;
                     }
+                    const uint64_t cnt = static_cast<uint64_t>(le32(v + 1));
+                    const uint64_t need = 5ULL + cnt * static_cast<uint64_t>(elem);
+                    if (need > static_cast<uint64_t>(room)) return false;
+                    size = static_cast<size_t>(need);
+                    break;
                 }
-                if (has_pooled && pooled_count > 0 && dirty_max_cid >= n_direct && write_ok) {
-                    auto pooled_less = [](const FragRec4& a, const FragRec4& b) {
-                        if (a.cid != b.cid) return a.cid < b.cid;
-                        if (a.cell != b.cell) return a.cell < b.cell;
-                        if (a.s != b.s) return a.s < b.s;
-                        return a.e < b.e;
-                    };
-                    auto pooled_same_group = [](const FragRec4& a, const FragRec4& b) {
-                        return a.cid == b.cid && a.cell == b.cell;
-                    };
-                    std::string ppath = std::string(out_bin_dir) + "/chr_pooled.bin";
-                    std::string tpref = std::string(out_bin_dir) + "/.intaglio_coll_pooled";
-                    if (!recompute_shard_collisions<FragRec4>(
-                            ppath, pooled_count, tpref, cell_state, all_dirty,
-                            cell_collisions, pooled_less, pooled_same_group)) {
-                        write_ok = false;
-                    }
-                }
-            } catch (...) {
-                write_ok = false;
+                default: return false;
             }
+            if (size > room) return false;
+            if (a[0] == tag_[0] && a[1] == tag_[1]) {
+                switch (a[2]) {
+                    case 'Z': case 'H': barcode = std::string_view(v, size - 1); return true;
+                    case 'A': barcode = std::string_view(v, 1); return true;
+                    case 'c': scratch = std::to_string(static_cast<int>(static_cast<int8_t>(v[0]))); break;
+                    case 'C': scratch = std::to_string(static_cast<int>(static_cast<uint8_t>(v[0]))); break;
+                    case 's': scratch = std::to_string(static_cast<int>(static_cast<int16_t>(le16(v)))); break;
+                    case 'S': scratch = std::to_string(le16(v)); break;
+                    case 'i': scratch = std::to_string(static_cast<int32_t>(le32(v))); break;
+                    case 'I': scratch = std::to_string(le32(v)); break;
+                    default: return false;
+                }
+                barcode = scratch;
+                return true;
+            }
+            a = v + size;
         }
-    } else if (n_dirty_cells > 0) {
-        return -5;
+        return false;
     }
-    return write_ok ? total_kept : -4;
+
+    const NameMap& chroms_;
+    const int64_t* len_;
+    std::string tag_;
+    int32_t min_mapq_;
+    bool header_ = false;
+    std::vector<int32_t> cid_;
+    std::vector<size_t> record_;
+};
+
+} // namespace ingest
+
+extern "C" {
+
+int64_t intaglio_stream_fragments_to_bins(
+    const char* frag_path, const char* barcodes_flat, int32_t n_cells, const char* chroms_flat,
+    const int64_t* chrom_lengths, const int64_t*, int32_t n_chroms, int32_t,
+    int64_t* len_hist_1024, int64_t* cell_nfrag, int64_t* cell_collisions, const char* out_bin_dir
+) {
+    using namespace ingest;
+    try {
+        const NameMap cells = name_map(barcodes_flat, n_cells), chroms = name_map(chroms_flat, n_chroms);
+        FragmentSink sink(n_cells, n_chroms, len_hist_1024, cell_nfrag, cell_collisions, out_bin_dir);
+        if (!sink.open()) return -2;
+        const TextReader reader{cells, chroms, chrom_lengths};
+        stream(frag_path, [&](const char* d, size_t n, bool last) { return reader(d, n, last, [&](const Frag& f) { sink.add(f); }); }, false);
+        return sink.finish();
+    } catch (const ingest::OpenError&) { return -1; } catch (const std::exception&) { return -3; }
+}
+
+int64_t intaglio_stream_bam_to_bins(
+    const char* bam_path, const char* tag, int32_t min_mapq, const char* barcodes_flat, int32_t n_cells,
+    const char* chroms_flat, const int64_t* chrom_lengths, int32_t n_chroms,
+    int64_t* len_hist_1024, int64_t* cell_nfrag, int64_t* cell_collisions, const char* out_bin_dir
+) {
+    using namespace ingest;
+    try {
+        const NameMap cells = name_map(barcodes_flat, n_cells), chroms = name_map(chroms_flat, n_chroms);
+        FragmentSink sink(n_cells, n_chroms, len_hist_1024, cell_nfrag, cell_collisions, out_bin_dir);
+        if (!sink.open()) return -2;
+        BamReader reader(chroms, chrom_lengths, tag, min_mapq);
+        const auto cell = [&](std::string_view b) { const auto it = cells.find(b); return it == cells.end() ? -1 : it->second; };
+        stream(bam_path, [&](const char* d, size_t n, bool last) { return reader(d, n, last, cell, [&](const Frag& f) { sink.add(f); }); }, true);
+        return sink.finish();
+    } catch (const ingest::OpenError&) { return -1; } catch (const std::exception&) { return -3; }
+}
+
+int64_t intaglio_bam_barcodes(
+    const char* bam_path, const char* tag, int32_t min_mapq, const char* chroms_flat, const int64_t* chrom_lengths,
+    int32_t n_chroms, const char* out_path
+) {
+    using namespace ingest;
+    try {
+        const NameMap chroms = name_map(chroms_flat, n_chroms);
+        BamReader reader(chroms, chrom_lengths, tag, min_mapq);
+#ifdef _OPENMP
+        std::vector<std::set<std::string, std::less<>>> found(static_cast<size_t>(omp_get_max_threads()));
+        const auto mine = [&]() -> auto& { return found[static_cast<size_t>(omp_get_thread_num())]; };
+#else
+        std::vector<std::set<std::string, std::less<>>> found(1);
+        const auto mine = [&]() -> auto& { return found[0]; };
+#endif
+        const auto note = [&](std::string_view b) {
+            auto& s = mine();
+            if (s.find(b) == s.end()) s.emplace(b);
+            return -1;
+        };
+        stream(bam_path, [&](const char* d, size_t n, bool last) { return reader(d, n, last, note, [](const Frag&) {}); }, true);
+        auto& seen = found[0];
+        for (auto& s : found) if (&s != &seen) seen.merge(s);
+        FileHandle out(std::fopen(out_path, "wb"));
+        if (!out.fp) return -2;
+        for (const auto& b : seen) if (std::fprintf(out.fp, "%s\n", b.c_str()) < 0) return -2;
+        return out.close() ? static_cast<int64_t>(seen.size()) : -2;
+    } catch (const ingest::OpenError&) { return -1; } catch (const std::exception&) { return -3; }
 }
 
 // ---------------------------------------------------------------------------
@@ -1582,31 +1745,70 @@ int32_t intaglio_scan_pwm_one(
 #endif
     std::vector<std::vector<Hit>> tl_hits(n_threads);
 
+    // 8-bp prefix reachability LUT with Higham float32 rounding margin (exact zero missed hits)
+    const int32_t K = std::min<int32_t>(W, 8);
+    const uint32_t mask = (1u << (2 * K)) - 1u;
+    std::vector<uint8_t> reachable(static_cast<size_t>(mask) + 1);
+    {
+        double size = 1.0;
+        std::vector<double> best_f(1, 0.0), best_r(1, 0.0), next_f, next_r;
+        for (int32_t j = 0; j < W; ++j) {
+            const float *f = lo_fwd + 4 * j, *r = lo_rev + 4 * j;
+            double big = 0.0;
+            for (int b = 0; b < 4; ++b) for (const float v : {f[b], r[b]}) if (std::isfinite(v)) big = std::max(big, std::abs(static_cast<double>(v)));
+            size += big;
+            if (j >= K) {
+                const double mf = *std::max_element(f, f + 4), mr = *std::max_element(r, r + 4);
+                for (double& v : best_f) v += mf;
+                for (double& v : best_r) v += mr;
+                continue;
+            }
+            next_f.resize(best_f.size() * 4);
+            next_r.resize(best_r.size() * 4);
+            for (size_t w = 0; w < best_f.size(); ++w) for (size_t b = 0; b < 4; ++b) {
+                next_f[4 * w + b] = best_f[w] + f[b];
+                next_r[4 * w + b] = best_r[w] + r[b];
+            }
+            best_f.swap(next_f);
+            best_r.swap(next_r);
+        }
+        const double need = static_cast<double>(thresh) - size * W * std::numeric_limits<float>::epsilon();
+        for (size_t w = 0; w < reachable.size(); ++w) reachable[w] = best_f[w] >= need || best_r[w] >= need;
+    }
+
 #ifdef _OPENMP
     #pragma omp parallel num_threads(n_threads)
 #endif
     {
-        int tid = 0;
+        int tid = 0, nt = 1;
 #ifdef _OPENMP
         tid = omp_get_thread_num();
+        nt = omp_get_num_threads();
 #endif
         auto& lh = tl_hits[tid];
         lh.reserve(4096);
-
-#ifdef _OPENMP
-        #pragma omp for schedule(static)
-#endif
-        for (int64_t i = 0; i < n_pos; ++i) {
+        const int64_t lo = n_pos * tid / nt, hi = n_pos * (tid + 1) / nt;
+        uint32_t word = 0;
+        int64_t clean = 0;
+        const auto push = [&](int64_t at) {
+            const int8_t b = cat_seq[at];
+            word = ((word << 2) | static_cast<uint32_t>(b & 3)) & mask;
+            clean = b < 0 ? 0 : clean + 1;
+        };
+        for (int64_t at = lo; at < std::min(lo + K - 1, seq_len); ++at) push(at);
+        for (int64_t i = lo; i < hi; ++i) {
+            push(i + K - 1);
+            if (clean < K || !reachable[word]) continue;
             float sf = 0.0f, sr = 0.0f;
             bool ok = true;
             for (int32_t j = 0; j < W; ++j) {
-                int8_t b = cat_seq[i + j];
+                const int8_t b = cat_seq[i + j];
                 if (b < 0) { ok = false; break; }
                 sf += lo_fwd[j * 4 + b];
                 sr += lo_rev[j * 4 + b];
             }
             if (!ok) continue;
-            float best = (sf >= sr) ? sf : sr;
+            const float best = (sf >= sr) ? sf : sr;
             if (best >= thresh) {
                 lh.push_back({static_cast<int32_t>(i), best, (sf > sr) ? static_cast<int8_t>(1) : ((sr > sf) ? static_cast<int8_t>(-1) : static_cast<int8_t>(0))});
             }

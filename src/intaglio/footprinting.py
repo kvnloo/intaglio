@@ -12,7 +12,7 @@ import scipy.sparse as sp
 from scipy.stats import norm, t as student_t
 
 from ._native import get_native_lib
-from .fragments import ChromatinDataset, read_chrom_shard
+from .fragments import ChromatinDataset, read_chrom_sequence, read_chrom_shard
 from .io import MotifPWM, compute_exact_pwm_threshold, recalibrate_motifs_for_gc
 from .store import CompactChromatinStore
 from .tn5_bias import Tn5BiasModel
@@ -545,7 +545,7 @@ def footprint_tfs(
         frags = _dedup_frags_96bit(frags, lib)
 
         clen = int(dataset.chrom_lengths[cname])
-        seq_bytes = str(fa[cname][:clen]).encode("ascii")
+        seq_bytes = read_chrom_sequence(fa, cname, clen)
 
         tL = frags[:, 0] + int(tn5_model.shift_L)
         tR = frags[:, 1] + int(tn5_model.shift_R)
@@ -1251,7 +1251,7 @@ def build_leaf_motif_matrices(
         if l_idx.size == 0:
             continue
         clen = int(dataset.chrom_lengths[cname])
-        seq_bytes = str(fa[cname][:clen]).encode("ascii")
+        seq_bytes = read_chrom_sequence(fa, cname, clen)
         st = dataset.leaf_start_bp[l_idx]
         en = st + dataset.leaf_width_bp[l_idx]
 
