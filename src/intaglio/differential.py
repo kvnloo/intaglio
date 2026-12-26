@@ -9,7 +9,7 @@ import os
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-from scipy.special import expit, gammainc, gammaincc
+from scipy.special import expit, gammainc, gammaincc, gammaln
 from scipy.stats import norm
 
 from ._native import _blas_lock_if_needed, _single_thread_blas, get_native_lib
@@ -631,10 +631,21 @@ def _censored_poisson_g_dg(mu: np.ndarray, C: int) -> Tuple[np.ndarray, np.ndarr
     Uses the exact incomplete-gamma identities (no series truncation, no overflow for any mu >= 0):
       - C == 1: g_1(mu) = -expm1(-mu),  g_1'(mu) = exp(-mu)
       - C >= 2: g_C(mu) = mu * gammaincc(C - 1, mu) + C * gammainc(C, mu),  g_C'(mu) = gammaincc(C, mu)
+      - C! < 1 / eps (C <= 17): the same values as a finite sum over P(N = k), k < C, without the incomplete-gamma calls
     """
     mu_p = np.maximum(np.asarray(mu, dtype=np.float64), 0.0)
     if C == 1:
         return -np.expm1(-mu_p), np.exp(-mu_p)
+    if gammaln(C + 1.0) < -np.log(np.finfo(np.float64).eps):
+        mu_p = np.minimum(mu_p, np.finfo(np.float64).max)  # inf * exp(-inf) is nan
+        pmf = np.exp(-mu_p)
+        g, dg = -float(C) * np.expm1(-mu_p), pmf.copy()
+        for k in range(1, C):
+            pmf *= mu_p
+            pmf /= k
+            dg += pmf
+            g -= (C - k) * pmf
+        return g, np.minimum(dg, 1.0)
     q_cm1 = np.clip(gammaincc(float(C), mu_p), 0.0, 1.0)
     q_cm2 = np.clip(gammaincc(float(C - 1), mu_p), 0.0, 1.0)
     p_ge_c = np.clip(gammainc(float(C), mu_p), 0.0, 1.0)
