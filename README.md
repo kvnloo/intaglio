@@ -1,4 +1,4 @@
-# INTAGLIO v0.14.3
+# INTAGLIO v0.14.5
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,25 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.14.5
+
+- **Neighborhood-pooled single-cell gene activity (`src/intaglio/gene_activity.py`, new):** After `fit_embedding()`, `Intaglio.gene_activity()` (and `compute_gene_activity(..., embedding=emb)`) pools each cell's gene counts and depth four steps along the 15-nearest-neighbour graph of the fitted embedding, then scales each gene's pattern by the share of its variance that is not counting noise (measured algebraically from each cell's residual against its reversible-walk neighbourhood, with no Poisson count assumption).
+- **Large accuracy & null-calibration wins:** Across 12 untouched multiome BMMC samples, macro label transfer from paired RNA rises 0.416 -> 0.597 (+18.1 pp, +17.1 pp over MAGIC 3.0.0 exact 0.426), marker AUROC rises 0.599 -> 0.853 (+25.4 pp, +6.6 pp over MAGIC 0.788), depth-free FOSCTTM drops 0.215 -> 0.081, and null-gene false strength drops 31.9x (0.333 -> 0.0105, 18.3x lower than MAGIC 0.192). On the two paired datasets scored against ArchR 1.0.3 (same cells, genes, and null genes), pooled activity beats ArchR's own route by +5.7 pp macro on PBMC 3k (0.692 vs 0.636; 23.6x lower false strength) and +15.5 pp on BMMC s3d6 (0.686 vs 0.531; marker AUROC 0.853 vs 0.861; 11.3x lower false strength).
+- **Lazy `GeneActivityMatrix`, exact parity & tradeoffs:** Returns a lazy `GeneActivityMatrix` (`A[:, j]`, `A[cells]`, `toarray()`, `tocsr()`, `sum()`, `mean()`, `@`, plus `genes=[...]`) without holding a dense matrix in RAM, while keeping raw sparse sums unchanged without an embedding and exact 0.0 parity on bulk elements, TF footprinting, and scATAC embeddings. Adds 1 new open audited constant (`N_STEPS = 4`, 15 -> 16 open entries); differential tests and gene-gene correlations belong on raw sums (`compute_gene_activity(ds, tss_df)`).
+
+| Paired benchmark (12 untouched BMMC + PBMC 3k/10k) | v0.14.3 | v0.14.5 | Change |
+|---|---:|---:|---|
+| BMMC 12-sample macro label transfer | 0.41649 | 0.59740 | +18.09 pp (+17.14 pp vs MAGIC 3.0.0) |
+| BMMC 12-sample cell-type accuracy | 0.64847 | 0.77732 | +12.89 pp (12 of 12 samples) |
+| BMMC 12-sample marker AUROC | 0.59923 | 0.85328 | +25.41 pp (+6.56 pp vs MAGIC 3.0.0) |
+| BMMC 12-sample depth-free FOSCTTM | 0.21522 | 0.08067 | 2.67x lower (vs MAGIC 0.13252) |
+| BMMC 12-sample paired RNA gene correlation | 0.04117 | 0.12506 | 3.04x higher (vs MAGIC 0.10557) |
+| BMMC 12-sample null false strength (abs log2) | 0.33332 | 0.01046 | 31.9x lower (18.3x below MAGIC) |
+| PBMC 3k macro label transfer | 0.6141 | 0.6939 | +7.98 pp (+5.65 pp vs ArchR 1.0.3 on 2040 genes) |
+| PBMC 3k marker AUROC | 0.6622 | 0.8823 | +22.01 pp (false strength 1.482 -> 0.0327) |
+| PBMC 10k macro label transfer | 0.5686 | 0.7472 | +17.86 pp (marker AUROC 0.6830 -> 0.8572) |
+| Bulk elements, footprinting, & scATAC parity | 0.0 | 0.0 | exact 0.0 diff vs v0.14.3 |
 
 ## What's new in v0.14.3
 
@@ -405,7 +424,9 @@ Z_new = emb.transform(X_unseen_leaves)  # zero-drift online projection
 emb.save("pbmc_intaglio_model")
 
 # 3. Gene activity, one-sample accessible elements, and multi-scale DA
-gene_act, gene_names = model.gene_activity(tss_df)
+gene_act, gene_names = model.gene_activity(tss_df)          # pooled over each cell's neighbourhood, computed on request
+ms4a1 = gene_act[:, gene_names.index("MS4A1")].toarray()    # one gene for every cell; gene_act.toarray() gives them all
+raw_act, _ = intaglio.compute_gene_activity(ds, tss_df)     # raw sparse sums: use these to test for differences
 elements_df = model.call_elements(alpha=0.05)
 da = model.differential_accessibility(
     group_a=(cell_types == "pDC"),
@@ -522,6 +543,7 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 | `CompactChromatinStore` C++20 CSR+CSC build | 500,000 cells × 50,000 leaves (100M nnz) | 3.02 s | 5.00 B/nnz (500 MB CSR) |
 | Chunked BLAS `compute_motif_deviations` | 500,000 cells × 800 motifs | 116.9 s | 9.89 GB RSS |
 | Sparse `compute_gene_activity` | 100,000 cells × 20,000 genes | 0.53 s | 7.35M sparse nnz |
+| Pooled `gene_activity` (v0.14.5) | 69,249 cells × 11,321 genes | 10.1 s to set up, then 0.04 s per gene or 13.5 s for all | Dense output 3.1 GB (11.9 GB peak); 1,038,735 cells × 1,000 genes: 59.2 s setup, 0.18 s per gene, 13.1 GB peak |
 | Shared-track `footprint_tfs` (PBMC 10k chr22) | 200 JASPAR motifs (733,166 sites) | 5.96 s | 1 bias track per chromosome |
 | 1M-cell streaming embedding (v0.2.0, synthetic, H100) | 1,000,000 cells × 200,000 tiles (566M nnz) | 199.1 s | 2.40 GB VRAM / 27.6 GB RSS |
 | Zero-drift `transform()` (v0.2.0–v0.6.0) | 1,000,000-cell frozen model | 31.8 µs/cell | 0.0 query-batch drift (v0.6.0 LOO differs on train rows) |
@@ -531,12 +553,14 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 1. **Tn5 and GC physics:** detects the cut-site convention, fits a leave-one-chromosome-out 9-bp k-mer and dinucleotide Tn5 bias model with Empirical-Bayes shrinkage, and fits per-cell fragment-GC tilts.
 2. **Conditional spectral embedding:** deduplicates exact copies via Rasch collision probability, removes censoring and GC nuisance structure, selects rank against a genomic-horizon signed hollow Wishart edge, and projects queries via streaming `O(P x D)` `transform()`.
 3. **Peak-free DA and element calling:** a continuous multi-scale Binomial likelihood-ratio scan with donor-aware dispersion, permutation FDR, and a 64-bp local-background fragment mode (falling back to a trimmed-background multiscale scan on tiles).
-4. **Footprints and regulatory links:** Tn5-deconvolved footprints, two-condition differential footprinting, peak-free motif deviations, and cis-links exported as TF × gene priors for [`nomos-grn`](https://pypi.org/project/nomos-grn/).
+4. **Gene activity:** raw sums over promoter and gene body or, after `fit_embedding()`, scores pooled four steps along the 15-nearest-neighbour graph, with each gene's pattern scaled by the share of its variance that is not counting noise. A gene without biological variation comes out flat, and so does every gene when the embedding finds no structure.
+5. **Footprints and regulatory links:** Tn5-deconvolved footprints, two-condition differential footprinting, peak-free motif deviations, and cis-links exported as TF × gene priors for [`nomos-grn`](https://pypi.org/project/nomos-grn/).
 
 ## Limitations
 
 - Element calls are broader than MACS3 or 10x narrow peaks (12.21% vs 3.94% of hg38), and narrowest-first claiming can fragment uniform broad domains.
 - Legacy v0.4.0 standalone `p_bind` was weak on the sparse scATAC chr19–22 all-site setup (0.5383; accessibility + PWM 0.6473 vs. adding `p_bind` 0.6354; on the separate v0.10.0+ in-peak GM12878 IDR ChIP setup, standalone `p_bind` scores 0.7921 on PBMC 3k and 0.8080 on PBMC 10k).
+- After `fit_embedding()`, `gene_activity()` returns scores in which neighbouring cells share counts. Use them to view markers and to name cells, not to test for differences or to correlate genes; `compute_gene_activity(ds, tss_df)` returns the raw sums for that. In a cell type sequenced ten times shallower than the rest, strong contrasts come out 7% to 15% smaller.
 - `batch_labels` removes additive batch offsets only; don't enable it across compositionally distinct conditions such as tumor vs normal.
 - `transform(X_new)` on tile matrices expects columns in the exact leaf order of `dataset.X_leaf`.
 - The v0.4.0 1M-cell timing used the legacy streaming core; v0.7.0 caps `fit_embedding()` at 2^31 - 1 (2.147B) nonzeros and materializes `CompactChromatinStore` to CSR in RAM.
@@ -572,6 +596,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
 | Linking null, GLR and lfdr | Deterministic all-trans + same-chr distal (>1 Mb, beat-max p_dist=0); smooth James-Stein state/within SNR weights (2,000-element trans-SNR probe); m_g-weighted pool; 1,000-bin-per-log-unit log(d) LOCO Fisher PAVA with James-Stein shrinkage; local forward contiguous super-block scan-guarded Grenander `p_link` with distance-weighted empirical-Bayes posterior | Zero random sampling, zero KDE bandwidth, 1,000-bin-per-log-unit log-distance grid, copy-number clone safe |
 | Genome-GC PWM thresholds | 0.01-bit DP ceiling; `p = 1e-4` (`footprint_tfs`); `motif_pvalue = 5e-4` (`build_leaf_motif_matrices`) | `5e-4` was chosen empirically on PBMC 10k (`1e-4`: 0.866, `2.5e-4`: 0.874, `5e-4`: 0.880) |
 | Gene-activity window & specificity | 2000 bp upstream; 500 bp downstream; uniform body; `log2(1+sqrt(N/df))` | Full gene body plus promoter weighted by unsupervised tile specificity (0 denormals) |
+| Gene-activity neighbourhood | 15 nearest neighbours; 4 steps | Pools counts over similar cells. Tracked openly: doubling either one costs about 2 points of label transfer from RNA, halving either one costs about 1 point of marker AUROC |
 | Fragment-length physics & multi-sample leaf | 11-tap smooth; NFR 20–120 bp (clip 80–155), nuc 145–240 bp (clip 150–220); 10-bp PAVA Quasi-BIC nuc test; leaf 128–512 (fixed 256 multi-sample) | Data-derived fragment geometry and default tile width |
 | Footprinting window, open/closed leaves & affinity | Empirical `R_nfr = min(nfr_max, mu_short + sd_short, 4*mu_short*(nfr_max-mu_short)/nfr_max)` (open `#13`, multiplier `4` sensitive; steric floor); open leaves >=3 cuts & >3 sigma; closed `<= med + sqrt(med)`; motif affinity `+0.25` offset, cap `3.0` | Data-derived site geometry (`#13` tracked openly), open/closed partition, and motif affinity |
 | Linking cis window & prefilters | `max_cis_bp = 1,000,000` (1 Mb); active leaves `2 <= nnz <= N - 2`; retains all positive cis pairs `z > 0` with exact lower DOF gene filtering `nnz > p_depth` (`r_var >= 1e-12` removes constant genes) (FDR divides by all tested pairs) | Cis search radius and zero-median-cliff filtering |
@@ -585,7 +610,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.14.3},
+  version = {0.14.5},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

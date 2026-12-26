@@ -19,6 +19,7 @@ from .fragments import (
     from_fragments_fast,
     ingest_samples,
 )
+from .gene_activity import GeneActivityMatrix
 from .io import (
     MotifPWM,
     compute_exact_pwm_threshold,
@@ -31,7 +32,7 @@ from .linking import link_enhancers_to_genes, to_nomos_prior
 from .store import CompactChromatinStore
 from .tn5_bias import Tn5BiasModel, fit_cell_gc_tilts, fit_tn5_bias_model
 
-__version__ = "0.14.3"
+__version__ = "0.14.5"
 
 __all__ = [
     "Intaglio",
@@ -48,6 +49,7 @@ __all__ = [
     "from_anndata",
     "from_bam",
     "compute_gene_activity",
+    "GeneActivityMatrix",
     "fit_tn5_bias_model",
     "fit_cell_gc_tilts",
     "fit_embedding",

@@ -19,6 +19,7 @@ import pandas as pd
 import scipy.sparse as sp
 
 from ._native import _single_thread_blas, get_native_lib
+from .gene_activity import GeneActivityMatrix, fitted_neighbors
 from .store import CompactChromatinStore
 
 SparseLike = Union[sp.csr_matrix, CompactChromatinStore]
@@ -1263,8 +1264,14 @@ def compute_gene_activity(
     downstream_bp: int = 500,
     include_gene_body: bool = True,
     decay_bp: float = 5000.0,
-) -> Tuple[sp.csr_matrix, List[str]]:
-    """Compute sparse peak-free gene-activity score matrix via one sparse multiply X_leaf @ M_gene.
+    embedding: Optional[Any] = None,
+    genes: Optional[Sequence[str]] = None,
+) -> Tuple[Union[sp.csr_matrix, GeneActivityMatrix], List[str]]:
+    """Compute peak-free gene activity: raw sparse sums, or, given a fitted embedding, pooled single-cell scores.
+
+    Without ``embedding`` this is one sparse multiply X_leaf @ M_gene. With it, those sums are pooled over each cell's
+    neighbourhood in the embedding and returned as a ``GeneActivityMatrix`` that computes genes on request. ``genes``
+    restricts the result to the named genes, in the order given.
 
     Aggregates chromatin counts uniformly across the full gene body [gene_start, gene_end]
     plus promoter window [tss - upstream_bp, tss + downstream_bp] (with no exponential decay
@@ -1280,6 +1287,17 @@ def compute_gene_activity(
             stacklevel=2,
         )
     n_cells, n_leaves = dataset.X_leaf.shape
+    if embedding is not None and embedding.embedding.shape[0] != n_cells:
+        raise ValueError(f"embedding has {embedding.embedding.shape[0]} cells, the dataset {n_cells}.")
+    if genes is not None:
+        want: Dict[str, int] = {}
+        for i, g in enumerate(genes):
+            want.setdefault(str(g), i)
+        place = tss_df["gene_name"].astype(str).map(want)
+        missing = sorted(set(want) - set(tss_df["gene_name"].astype(str)))
+        if missing:
+            raise ValueError(f"{len(missing)} requested genes are not in tss_df: {missing[:5]}")
+        tss_df = tss_df.iloc[np.argsort(place.to_numpy(dtype=np.float64), kind="stable")[: int(place.notna().sum())]]
     chr_to_cid = {c: i for i, c in enumerate(dataset.chroms)}
     chr_l = {}
     for cid in range(len(dataset.chroms)):
@@ -1338,7 +1356,8 @@ def compute_gene_activity(
         vals_m.append(w_tile[li])
 
     if not gene_names:
-        return sp.csr_matrix((n_cells, 0), dtype=np.float32), []
+        G = sp.csr_matrix((n_cells, 0), dtype=np.float32)
+        return (G if embedding is None else _pool_gene_activity(G, dataset, embedding)), []
 
     M_gene = sp.csc_matrix(
         (np.concatenate(vals_m), (np.concatenate(rows_m), np.concatenate(cols_m))),
@@ -1350,7 +1369,13 @@ def compute_gene_activity(
         G = sp.vstack(blocks, format="csr").astype(np.float32)
     else:
         G = (dataset.X_leaf @ M_gene).tocsr().astype(np.float32)
-    return G, gene_names
+    return (G if embedding is None else _pool_gene_activity(G, dataset, embedding)), gene_names
+
+
+def _pool_gene_activity(G: sp.csr_matrix, dataset: ChromatinDataset, embedding: Any) -> GeneActivityMatrix:
+    depth = np.asarray(dataset.X_leaf.sum(axis=1)).ravel()
+    return GeneActivityMatrix(G, depth, fitted_neighbors(embedding, seen=depth > 0.0))
+
 
 def from_fragments_fast(
     fragments_path: str | Path,

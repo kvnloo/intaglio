@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -25,6 +25,7 @@ from .fragments import (
     ingest_fragments,
     ingest_samples,
 )
+from .gene_activity import GeneActivityMatrix
 from .io import MotifPWM, load_chrom_sizes, load_tss_table, parse_meme_motifs
 from .linking import link_enhancers_to_genes, to_nomos_prior
 from .tn5_bias import Tn5BiasModel, fit_tn5_bias_model
@@ -259,8 +260,14 @@ class Intaglio:
         upstream_bp: int = 2000,
         downstream_bp: int = 500,
         include_gene_body: bool = True,
-    ) -> Tuple[sp.csr_matrix, List[str]]:
-        """Compute sparse peak-free gene-activity matrix."""
+        genes: Optional[Sequence[str]] = None,
+    ) -> Tuple[Union[GeneActivityMatrix, sp.csr_matrix], List[str]]:
+        """Compute peak-free gene activity (all genes of ``tss_df``, or only ``genes``).
+
+        After ``fit_embedding()`` the scores are pooled over each cell's neighbourhood in the embedding, and genes without
+        biological variation come out flat: a ``GeneActivityMatrix`` that computes genes on request (``A[:, j]``,
+        ``A.toarray()``). Before it, the raw sparse sums, as from ``compute_gene_activity(dataset, tss_df)``.
+        """
         if self.dataset is None:
             raise RuntimeError("Load or ingest a dataset first.")
         return compute_gene_activity(
@@ -269,6 +276,8 @@ class Intaglio:
             upstream_bp=upstream_bp,
             downstream_bp=downstream_bp,
             include_gene_body=include_gene_body,
+            embedding=self.embedding_model,
+            genes=genes,
         )
 
     def footprint_tfs(
