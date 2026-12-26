@@ -1081,18 +1081,16 @@ def from_tile_matrix(
             lib_ftm is not None
             and hasattr(lib_ftm, "intaglio_aj2_submatrix_fill")
             and (n_cells + n_feat <= np.iinfo(np.int32).max)
-            and (X_csr.nnz <= np.iinfo(np.int32).max)
         ):
-            if X_csr.indptr.dtype != np.int32:
-                X_csr.indptr = X_csr.indptr.astype(np.int32, copy=False)
+            rp_in64 = np.ascontiguousarray(X_csr.indptr, dtype=np.int64)
             if X_csr.indices.dtype != np.int32:
                 X_csr.indices = X_csr.indices.astype(np.int32, copy=False)
             col_remap = np.full(n_feat, -1, dtype=np.int32)
             col_remap[source_col_idx] = np.arange(source_col_idx.size, dtype=np.int32)
-            rp_out = np.empty(n_cells + 1, dtype=np.int32)
+            rp_out = np.empty(n_cells + 1, dtype=np.int64)
             lib_ftm.intaglio_aj2_submatrix_count(
                 n_cells, 0,
-                int(X_csr.indptr.ctypes.data), int(X_csr.indices.ctypes.data),
+                int(rp_in64.ctypes.data), int(X_csr.indices.ctypes.data),
                 int(col_remap.ctypes.data), int(rp_out.ctypes.data),
             )
             nnz_out = int(rp_out[n_cells])
@@ -1100,12 +1098,18 @@ def from_tile_matrix(
             rx_out = np.empty(nnz_out, dtype=np.float32)
             lib_ftm.intaglio_aj2_submatrix_fill(
                 n_cells, 0,
-                int(X_csr.indptr.ctypes.data), int(X_csr.indices.ctypes.data), int(X_csr.data.ctypes.data),
+                int(rp_in64.ctypes.data), int(X_csr.indices.ctypes.data), int(X_csr.data.ctypes.data),
                 int(col_remap.ctypes.data), 1 if need_reorder else 0,
                 int(rp_out.ctypes.data), int(ri_out.ctypes.data), int(rx_out.ctypes.data),
             )
-            del X_csr
-            X_csr = sp.csr_matrix((rx_out, ri_out, rp_out), shape=(n_cells, source_col_idx.size), copy=False)
+            del X_csr, rp_in64
+            if nnz_out <= np.iinfo(np.int32).max:
+                X_csr = sp.csr_matrix((rx_out, ri_out, rp_out.astype(np.int32)), shape=(n_cells, source_col_idx.size), copy=False)
+            else:
+                X_csr = sp.csr_matrix((n_cells, source_col_idx.size), dtype=np.float32)
+                X_csr.data = rx_out
+                X_csr.indices = ri_out
+                X_csr.indptr = rp_out
             X_csr.has_canonical_format = True
             del col_remap, rp_out, ri_out, rx_out
         else:

@@ -185,8 +185,9 @@ def _fit_compact_opk_transform(
         (not is_st)
         and sp.isspmatrix_csr(X_csr)
         and X_csr.has_canonical_format
-        and X_csr.indptr.dtype == np.int32 and X_csr.indptr.flags.c_contiguous
-        and X_csr.indices.dtype == np.int32 and X_csr.indices.flags.c_contiguous
+        and (n_c + P <= np.iinfo(np.int32).max)
+        and X_csr.indptr.dtype in (np.int32, np.int64) and X_csr.indptr.flags.c_contiguous
+        and X_csr.indices.dtype in (np.int32, np.int64) and X_csr.indices.flags.c_contiguous
         and X_csr.data.dtype == np.float32 and X_csr.data.flags.c_contiguous
         and hasattr(_lib_opk, "intaglio_aj2_opk_pass1")
         and (X_csr.nnz == 0 or float(X_csr.data.min()) > 0.0)
@@ -203,12 +204,14 @@ def _fit_compact_opk_transform(
                 _nz_b = np.flatnonzero(_loc[1:] > _loc[:-1])
                 d_cell[_r0 + _nz_b] = np.add.reduceat(_d64, _loc[_nz_b])
         inv_d_all = np.ascontiguousarray(np.where(d_cell > 0.0, 1.0 / np.maximum(d_cell, 1.0), 0.0), dtype=np.float64)
-        cp_t = np.empty(P + 1, dtype=np.int32)
+        rp64_opk = X_csr.indptr if X_csr.indptr.dtype == np.int64 else np.ascontiguousarray(X_csr.indptr, dtype=np.int64)
+        ci32_opk = X_csr.indices if X_csr.indices.dtype == np.int32 else np.ascontiguousarray(X_csr.indices, dtype=np.int32)
+        cp_t = np.empty(P + 1, dtype=np.int64)
         ci_t = np.empty(X_csr.nnz, dtype=np.int32)
         cx_t = np.empty(X_csr.nnz, dtype=np.float32)
         _lib_opk.intaglio_aj2_transpose(
             n_c, P,
-            int(X_csr.indptr.ctypes.data), int(X_csr.indices.ctypes.data), int(X_csr.data.ctypes.data),
+            int(rp64_opk.ctypes.data), int(ci32_opk.ctypes.data), int(X_csr.data.ctypes.data),
             int(cp_t.ctypes.data), int(ci_t.ctypes.data), int(cx_t.ctypes.data),
         )
         b_i32 = np.ascontiguousarray(b_ids, dtype=np.int32) if b_ids is not None else np.zeros(1, dtype=np.int32)
@@ -274,7 +277,7 @@ def _fit_compact_opk_transform(
         sf_c = np.ascontiguousarray(scale_f, dtype=np.float64)
         _lib_opk.intaglio_aj2_opk_pass2(
             n_c, D,
-            int(X_csr.indptr.ctypes.data), int(X_csr.indices.ctypes.data), int(X_csr.data.ctypes.data),
+            int(rp64_opk.ctypes.data), int(ci32_opk.ctypes.data), int(X_csr.data.ctypes.data),
             int(inv_d_all.ctypes.data), int(W_buf.ctypes.data), int(wm_c.ctypes.data),
             int(sf_c.ctypes.data), int(z_eff_c.ctypes.data), int(Z_loo.ctypes.data),
         )

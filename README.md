@@ -1,4 +1,4 @@
-# INTAGLIO v0.14.6
+# INTAGLIO v0.14.7
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,21 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.14.7
+
+- **End-to-end `int64` CSR `indptr` breaks the 2^31 - 1 nonzero ceiling (`src/intaglio/csrc/intaglio_aj2.hpp`, `_aj2_core.py`, `embedding.py`, `fragments.py`):** Upgrades all 19 spectral C++20 kernels and Python callers from 32-bit to 64-bit CSR row/column pointers (`int64_t`) while retaining compact 32-bit row/column indices (halving index RAM versus 64-bit indices above 2.15B nonzeros). Verified live under ASan+UBSan at virtual offsets past 2.20B nonzeros.
+- **Zero-copy L1-striped SpMM & shared `_Collision` buffers (1.12x faster on BMMC 69k, -860 MB RAM on Cusanovich 45k):** Exploits the already-sorted column slices of CSR/CSC matrices to sweep 4,096-row L1-resident stripes with zero data duplication when `n > 65,536` (exercised by BMMC 69k, where per-thread vectors spill L2), fuses `m_col`/`q_col`/`row_sum` into one OpenMP pass (`intaglio_aj2_col_stats`), and shares `_Collision` scratch buffers across all 4 random-phase draws (cutting peak RAM on Cusanovich 45k, which has 45,033 cells and runs the unstriped path).
+- **Zero accuracy drift, bit-exact determinism & portable baseline C++20:** Preserves exact 1.000000 15-NN Jaccard parity (`max |dZ| <= 1.6e-14` on BMMC 69k, 0.0 on Cusanovich 45k), 0.0 fixed-thread repeat bit difference via deterministic OpenMP static scheduling, 0 false calls across all 5 null classes (including 70,000-cell structureless nulls exercising the `n > 65,536` L1-striped path), 16 open audited constants unchanged, `#ifdef _OPENMP` guards across all of `intaglio_aj2.hpp`, `#ifndef INTAGLIO_NO_ZLIB` cleanup, and BAM header `n_ref` OOM guard.
+
+| Paired benchmark (3-run mean, 8 threads) | v0.14.6 | v0.14.7 | Change |
+|---|---:|---:|---|
+| BMMC 69k CPU embedding wall (s) | 124.43 | 111.01 | 1.12x faster (-13.4 s; Jaccard 1.000000, repeat diff 0.0) |
+| BMMC 69k peak RSS (MB) | 8246.2 | 8262.8 | +16.6 MB (+0.20% for 16.8 MB stripe index) |
+| Cusanovich 45k CPU embedding wall (s) | 132.84 | 131.88 | parity (1.007x; unstriped path, max dZ 0.0) |
+| Cusanovich 45k peak RSS (MB) | 16596.9 | 15736.8 | -860.1 MB (-5.18% lower RAM) |
+| 70,000-cell structureless null rank (L1-striped path) | 0 | 0 | exact 0 spurious dimensions (n > 65,536) |
+| Bulk, scATAC, & gene activity parity | 0.0 | 0.0 | exact parity (15-NN Jaccard 1.000000) |
 
 ## What's new in v0.14.6
 
@@ -303,7 +318,7 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 ## Known issues (0.14.3)
 
-- **Native C++20 requirement and size ceiling:** `fit_embedding()` requires the bundled C++20 extension (prebuilt Linux/macOS wheels or C++20 compiler from source; no pure-Python fallback for `fit_embedding()` and no Windows wheel). Inputs are capped at 2^31 - 1 (2.147B) nonzeros, and `CompactChromatinStore` loads to CSR in RAM during `fit_embedding()`.
+- **Native C++20 requirement and size ceiling:** `fit_embedding()` requires the bundled C++20 extension (prebuilt Linux/macOS wheels or C++20 compiler from source; no pure-Python fallback for `fit_embedding()` and no Windows wheel). Since v0.14.7, `fit_embedding()` uses `int64` CSR `indptr` (breaking the 2^31 - 1 nonzero ceiling while keeping `int32` column/row indices capping rows + columns at 2^31 - 1); `CompactChromatinStore` still materializes CSR in host RAM during `fit_embedding()`.
 - **Weakly bridged unrelated groups:** On the simple 2-group test, 0, 1, and 2 stray reads give 1.0000 purity, but adding 500 unrelated contiguous-region cells bridged by >=2 stray reads into Chen 1k drops Chen 1k purity (0.985 -> 0.412 on 120 bins; ~0.692 on wider bins vs. ~0.909 in v0.6.1).
 - **Near-duplicates and thinning asymmetry:** Exact copies are removed cleanly (0/56), while 1-count edited 10% near-duplicates leak about 80.2 false dimensions (vs. 0.6 in v0.6.1). On Buenrostro 3x / 10x thinning, pooled mixing (0.5021 / 0.5318) and linear AUROC (0.5028 / 0.5140) improve, while directed mixing is asymmetric (0.425/0.570 at 3x; 0.294/0.642 at 10x; block-norm 0.537 / 0.590).
 - **Accuracy, memory, seed, and linking tradeoffs:** Mouse purity 0.8365 vs. 0.8519 (32.37 vs. 31.20 GB), Fly ARI 0.132 vs. 0.144, Arabidopsis 5-seed flip 0.0092 vs. 0.0023; default `link_genes()` recovers 349/400 BH and 311/400 `p_link>=0.5` PBMC 3k planted links and 402/402 BH and 394/402 `p_link>=0.5` on BMMC (v0.9.0 `embedding=False`: 397/400 BH and 370/400 `p_link>=0.5` on PBMC 3k; 378/402 on BMMC).
@@ -581,7 +596,7 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 - After `fit_embedding()`, `gene_activity()` returns scores in which neighbouring cells share counts. Use them to view markers and to name cells, not to test for differences or to correlate genes; `compute_gene_activity(ds, tss_df)` returns the raw sums for that. In a cell type sequenced ten times shallower than the rest, strong contrasts come out 7% to 15% smaller.
 - `batch_labels` removes additive batch offsets only; don't enable it across compositionally distinct conditions such as tumor vs normal.
 - `transform(X_new)` on tile matrices expects columns in the exact leaf order of `dataset.X_leaf`.
-- The v0.4.0 1M-cell timing used the legacy streaming core; v0.7.0 caps `fit_embedding()` at 2^31 - 1 (2.147B) nonzeros and materializes `CompactChromatinStore` to CSR in RAM.
+- The v0.4.0 1M-cell timing used the legacy streaming core; since v0.14.7 `fit_embedding()` uses `int64` CSR `indptr` (removing the 2^31 - 1 nonzero cap; rows + columns remain capped at 2^31 - 1) while still materializing `CompactChromatinStore` to CSR in host RAM.
 
 <details><summary>Full limitations</summary>
 
@@ -590,7 +605,7 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 - **Standalone `p_bind` on sparse scATAC:** On 12× enhancer domes, steric filtering reaches AUROC >= 0.95 with 0.0% naked-DNA FPs. On the legacy v0.4.0 sparse PBMC 10k chr19–22 all-site setup, `p_bind` scored 0.5383 (`acc+PWM+p_bind` 0.6354 vs. `acc+PWM` 0.6473); on the different v0.10.0+ in-peak GM12878 IDR ChIP setup, standalone `p_bind` scores 0.8080 (true per-base steric cuts still benefit from deeper pseudobulk).
 - **Motif comparator and GC skew:** the comparator is a Python chromVAR-style implementation, not the R package. Under extreme 16× GC skew, residual motif-group shifts fall from >1.1 (v0.1.0) to ~0.3 z; on a two-group ×3 promoter-class contrast, z std is 1.43 (3.3–4.5 in v0.1.0).
 - **Enhancer–gene links on multi-lineage atlases:** Since v0.8.0, `Intaglio.link_genes()` defaults to `embedding=self.embedding_model` when fitted, combining cell-state manifold correlation and within-state conditional Poisson deviance with data-driven cis-over-trans SNR weights; pass `embedding=False` for raw unconditioned linking (v0.11.0 PBMC 3k planted within-state recall with embedding: 349/400 BH and 311/400 `p_link>=0.5`; v0.9.0 `embedding=False`: 397/400 BH and 370/400 `p_link>=0.5`).
-- **1M-cell benchmark:** 199.1 s and 2.40 GB VRAM were measured on a synthetic replicated 8-type matrix (566.25M nonzeros, `compute_knn=False`); in v0.7.0 `fit_embedding()` is capped at 2^31 - 1 (2.147B) nonzeros and loads `CompactChromatinStore` into CSR RAM.
+- **1M-cell benchmark:** 199.1 s and 2.40 GB VRAM were measured on a synthetic replicated 8-type matrix (566.25M nonzeros, `compute_knn=False`); since v0.14.7 `fit_embedding()` supports >2^31 nonzeros via `int64` CSR `indptr` (rows + columns capped at 2^31 - 1) while still loading `CompactChromatinStore` into host CSR RAM.
 
 </details>
 
@@ -628,7 +643,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.14.6},
+  version = {0.14.7},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

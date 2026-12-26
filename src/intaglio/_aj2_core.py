@@ -37,18 +37,30 @@ def _ptr(*arrays: np.ndarray) -> List[int]:
     return ptrs
 
 
+def _make_csr_i64(data: np.ndarray, indices: np.ndarray, indptr: np.ndarray, shape: Tuple[int, int]) -> sp.csr_matrix:
+    """Zero-copy canonical CSR keeping int64 indptr and int32 indices across all nnz (including > 2^31)."""
+    A = sp.csr_matrix(shape, dtype=data.dtype)
+    A.data = data
+    A.indices = indices
+    A.indptr = indptr
+    A.has_canonical_format = True
+    return A
+
+
 def _csr_ptrs(A: sp.csr_matrix) -> Tuple[int, int, int]:
     if not (
         sp.isspmatrix_csr(A)
         and A.data.dtype == np.float32
-        and A.indptr.dtype == np.int32
+        and A.indptr.dtype in (np.int64, np.int32)
         and A.indices.dtype == np.int32
         and A.has_canonical_format
         and A.indptr.flags.c_contiguous
         and A.indices.flags.c_contiguous
         and A.data.flags.c_contiguous
     ):
-        raise ValueError("Internal error: expected canonical C-contiguous float32/int32 CSR matrix.")
+        raise ValueError("Internal error: expected canonical C-contiguous float32/int64-indptr/int32-indices CSR matrix.")
+    if A.indptr.dtype != np.int64:
+        A.indptr = np.ascontiguousarray(A.indptr, dtype=np.int64)
     return (int(A.indptr.ctypes.data), int(A.indices.ctypes.data), int(A.data.ctypes.data))
 
 
@@ -78,10 +90,10 @@ def _validate_and_canonicalize(X_in: Any) -> sp.csr_matrix:
         n0, p0 = X_in.shape
         if (
             n0 >= 1 and p0 >= 1
-            and (n0 + p0 <= np.iinfo(np.int32).max) and (X_in.nnz <= np.iinfo(np.int32).max)
+            and (n0 + p0 <= np.iinfo(np.int32).max)
             and X_in.has_canonical_format
-            and X_in.indptr.dtype == np.int32 and X_in.indptr.flags.c_contiguous
-            and X_in.indices.dtype == np.int32 and X_in.indices.flags.c_contiguous
+            and X_in.indptr.dtype in (np.int32, np.int64) and X_in.indptr.flags.c_contiguous
+            and X_in.indices.dtype in (np.int32, np.int64) and X_in.indices.flags.c_contiguous
             and X_in.data.dtype == np.float32 and X_in.data.flags.c_contiguous
         ):
             d0 = X_in.data
@@ -95,7 +107,11 @@ def _validate_and_canonicalize(X_in: Any) -> sp.csr_matrix:
                 if not np.equal(sl, np.floor(sl)).all():
                     raise ValueError("Expected raw integer counts, not normalized/log-transformed floats.")
             if can_borrow:
-                return X_in
+                if X_in.indptr.dtype == np.int64 and X_in.indices.dtype == np.int32:
+                    return X_in
+                rp64 = X_in.indptr if X_in.indptr.dtype == np.int64 else np.ascontiguousarray(X_in.indptr, dtype=np.int64)
+                ri32 = X_in.indices if X_in.indices.dtype == np.int32 else np.ascontiguousarray(X_in.indices, dtype=np.int32)
+                return _make_csr_i64(X_in.data, ri32, rp64, (n0, p0))
         X = X_in.copy()
     elif sp.issparse(X_in):
         X = X_in.tocsr(copy=True)
@@ -112,8 +128,8 @@ def _validate_and_canonicalize(X_in: Any) -> sp.csr_matrix:
     n, p = X.shape
     if n < 1 or p < 1:
         raise ValueError(f"Expected non-empty 2D matrix, got shape {(n, p)}.")
-    if n + p > np.iinfo(np.int32).max or X.nnz > np.iinfo(np.int32).max:
-        raise ValueError(f"Matrix dimensions ({n}x{p}, nnz={X.nnz}) exceed int32 kernel index limit.")
+    if n + p > np.iinfo(np.int32).max:
+        raise ValueError(f"Matrix dimensions ({n}x{p}) exceed int32 row/column index limit.")
 
     d = X.data
     if d.dtype.kind not in "buif":
@@ -128,6 +144,9 @@ def _validate_and_canonicalize(X_in: Any) -> sp.csr_matrix:
             X.eliminate_zeros()
             d = X.data
             if d.size == 0:
+                X.indptr = np.ascontiguousarray(X.indptr, dtype=np.int64)
+                X.indices = np.ascontiguousarray(X.indices, dtype=np.int32)
+                X.data = np.ascontiguousarray(X.data, dtype=np.float32)
                 return X
         if float(d.max()) > float(np.finfo(np.float32).max):
             raise ValueError("Stored counts exceed float32 representable range.")
@@ -141,8 +160,8 @@ def _validate_and_canonicalize(X_in: Any) -> sp.csr_matrix:
     if not X.has_canonical_format:
         X.sum_duplicates()
         X.sort_indices()
-    if X.indptr.dtype != np.int32:
-        X.indptr = X.indptr.astype(np.int32, copy=False)
+    if X.indptr.dtype != np.int64 or not X.indptr.flags.c_contiguous:
+        X.indptr = np.ascontiguousarray(X.indptr, dtype=np.int64)
     if X.indices.dtype != np.int32:
         X.indices = X.indices.astype(np.int32, copy=False)
     if X.data.dtype != np.float32:
@@ -304,13 +323,11 @@ def _dedup_exact_rows(
 # ---------------------------------------------------------------------------
 def _transpose_csr(lib, A: sp.csr_matrix) -> sp.csr_matrix:
     n, p = A.shape
-    cp = np.empty(p + 1, dtype=np.int32)
+    cp = np.empty(p + 1, dtype=np.int64)
     ci = np.empty(A.nnz, dtype=np.int32)
     cx = np.empty(A.nnz, dtype=np.float32)
     lib.intaglio_aj2_transpose(n, p, *_csr_ptrs(A), *_ptr(cp, ci, cx))
-    C = sp.csr_matrix((cx, ci, cp), shape=(p, n), copy=False)
-    C.has_canonical_format = True
-    return C
+    return _make_csr_i64(cx, ci, cp, (p, n))
 
 
 def _m24(lib, A: sp.csr_matrix) -> Tuple[np.ndarray, np.ndarray]:
@@ -348,10 +365,13 @@ def _mm_f64(lib, X: sp.csr_matrix, R: np.ndarray) -> np.ndarray:
 
 
 def _measure_units(lib, X: sp.csr_matrix) -> Tuple[sp.csr_matrix, sp.csr_matrix]:
+    if X.indptr.dtype != np.int64 or not X.indptr.flags.c_contiguous:
+        X.indptr = np.ascontiguousarray(X.indptr, dtype=np.int64)
+    if X.indices.dtype != np.int32 or not X.indices.flags.c_contiguous:
+        X.indices = np.ascontiguousarray(X.indices, dtype=np.int32)
     x = np.array(X.data, dtype=np.float32, copy=True, order="C")
     lib.intaglio_aj2_units(X.shape[0], int(X.indptr.ctypes.data), int(x.ctypes.data))
-    Y = sp.csr_matrix((x, X.indices, X.indptr), shape=X.shape, copy=False)
-    Y.has_canonical_format = True
+    Y = _make_csr_i64(x, X.indices, X.indptr, X.shape)
     return Y, _transpose_csr(lib, Y)
 
 
@@ -359,10 +379,10 @@ def _support_factors(lib, Y: sp.csr_matrix, C: sp.csr_matrix) -> List[np.ndarray
     n, p = Y.shape
     out = np.empty(n, dtype=np.int32)
     stats = np.zeros(3, dtype=np.int64)
+    yp, yi, _ = _csr_ptrs(Y)
+    cp, ci, _ = _csr_ptrs(C)
     code = lib.intaglio_aj2_factors(
-        n, p,
-        int(Y.indptr.ctypes.data), int(Y.indices.ctypes.data),
-        int(C.indptr.ctypes.data), int(C.indices.ctypes.data),
+        n, p, yp, yi, cp, ci,
         int(out.ctypes.data), int(stats.ctypes.data),
     )
     if code != 0:
@@ -393,31 +413,62 @@ def _content_hashes(lib, Y: sp.csr_matrix, cov: Dict[str, Any]) -> np.ndarray:
 
 class _Collision:
     WIDTH = 8
+    STRIPE_ROWS = 4096
 
-    def __init__(self, lib, C: sp.csr_matrix):
+    def __init__(self, lib, C: sp.csr_matrix, ix: Optional[np.ndarray] = None, sptr: Optional[np.ndarray] = None, tmp: Optional[np.ndarray] = None):
+        if not (sp.isspmatrix_csr(C) and C.data.dtype == np.float32 and C.data.flags.c_contiguous):
+            raise ValueError("Internal error: _Collision expects C-contiguous float32 CSR matrix.")
         self.lib = lib
         self.C = C
         self.p, self.n = C.shape
+        self.cp64 = C.indptr if (C.indptr.dtype == np.int64 and C.indptr.flags.c_contiguous) else np.ascontiguousarray(C.indptr, dtype=np.int64)
         self.nt = int(lib.intaglio_aj2_threads())
-        self.tmp = np.empty((self.nt, self.n, self.WIDTH), dtype=np.float64)
-        self.ix = C.indices.astype(np.uint16) if self.n <= 65536 else C.indices
+        self.tmp = tmp if tmp is not None else np.empty((self.nt, self.n, self.WIDTH), dtype=np.float64)
+        if ix is not None:
+            self.ix = ix
+        elif self.n <= 65536:
+            self.ix = np.ascontiguousarray(C.indices, dtype=np.uint16)
+        else:
+            self.ix = C.indices if (C.indices.dtype == np.int32 and C.indices.flags.c_contiguous) else np.ascontiguousarray(C.indices, dtype=np.int32)
         self.one = np.ones(self.p, dtype=np.float64)
+        self._has_w = False
+        self.cb = 512 if self.p > 200_000 else 1024
+        if sptr is not None:
+            self.sptr = sptr
+        elif self.n > 65536 and self.p > 0 and C.nnz >= 1_000_000 and hasattr(lib, "intaglio_aj2_build_stripes"):
+            ns = (self.n + self.STRIPE_ROWS - 1) // self.STRIPE_ROWS
+            self.sptr = np.empty((ns + 1, self.p), dtype=np.int64)
+            lib.intaglio_aj2_build_stripes(
+                self.n, self.p, self.STRIPE_ROWS, self.ix.itemsize,
+                int(self.cp64.ctypes.data), int(self.ix.ctypes.data), int(self.sptr.ctypes.data),
+            )
+        else:
+            self.sptr = None
 
     def one_col(self, x: np.ndarray) -> np.ndarray:
         xc = np.ascontiguousarray(x, dtype=np.float64)
         y = np.empty(self.n, dtype=np.float64)
         c = self.C
-        self.lib.intaglio_aj2_compact(
-            self.n, self.p, self.ix.itemsize, 4,
-            int(c.indptr.ctypes.data), int(self.ix.ctypes.data), int(c.data.ctypes.data),
-            int(xc.ctypes.data), int(self.one.ctypes.data),
-            int(self.tmp.ctypes.data), int(y.ctypes.data),
-        )
+        if self.sptr is not None:
+            self.lib.intaglio_aj2_compact_striped(
+                self.n, self.p, self.STRIPE_ROWS, self.cb, self.ix.itemsize,
+                int(self.sptr.ctypes.data), int(self.ix.ctypes.data), int(c.data.ctypes.data),
+                int(xc.ctypes.data), int(self.one.ctypes.data),
+                int(self.tmp.ctypes.data), int(y.ctypes.data),
+            )
+        else:
+            self.lib.intaglio_aj2_compact(
+                self.n, self.p, self.ix.itemsize, 4,
+                int(self.cp64.ctypes.data), int(self.ix.ctypes.data), int(c.data.ctypes.data),
+                int(xc.ctypes.data), int(self.one.ctypes.data),
+                int(self.tmp.ctypes.data), int(y.ctypes.data),
+            )
         return y
 
     def dot(self, X: np.ndarray) -> np.ndarray:
         if X.shape[1] == 0:
             return X.copy()
+        w_ptr = int(self.one.ctypes.data) if self._has_w else 0
         parts = []
         for s0 in range(0, X.shape[1], self.WIDTH):
             a = X[:, s0 : s0 + self.WIDTH]
@@ -430,7 +481,11 @@ class _Collision:
                     dtype=np.float64,
                 )
                 y = np.empty_like(xc)
-                self.lib.intaglio_aj2_many(self.n, self.p, *_csr_ptrs(self.C), *_ptr(xc, self.tmp, y))
+                self.lib.intaglio_aj2_many(
+                    self.n, self.p, self.ix.itemsize,
+                    int(self.cp64.ctypes.data), int(self.ix.ctypes.data), int(self.C.data.ctypes.data),
+                    int(xc.ctypes.data), w_ptr, int(self.tmp.ctypes.data), int(y.ctypes.data),
+                )
                 parts.append(y[:, :k])
         return parts[0] if len(parts) == 1 else np.hstack(parts)
 
@@ -579,6 +634,8 @@ def _censoring_field(
     w: np.ndarray,
     alpha: np.ndarray,
     Q: np.ndarray,
+    N_tot: Optional[np.ndarray] = None,
+    m_col: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any], Optional[np.ndarray]]:
     """Compute detector-censoring survival mean interaction (L, F, info, remove_basis)."""
     n, p = Y.shape
@@ -596,8 +653,8 @@ def _censoring_field(
     # Exact Poisson extreme-value uncensored check when max_x > 1: if the top 128x128 rank-1 Poisson rates
     # expect fewer than ln(n_act * p_act) entries above max_x, counts are uncensored (prevents dens > 0.95 bias).
     if max_x > 1:
-        N_i = np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
-        M_j = np.asarray(X.sum(axis=0, dtype=np.float64)).ravel()
+        N_i = N_tot if N_tot is not None else np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
+        M_j = m_col if m_col is not None else np.asarray(X.sum(axis=0, dtype=np.float64)).ravel()
         T_tot = float(N_i.sum())
         if T_tot > 0.0:
             top_n = np.sort(N_i)[-min(len(N_i), 128) :]
@@ -619,7 +676,7 @@ def _censoring_field(
     nz = index >= 0
     cv = index[nz]
     scale = np.sqrt(np.bincount(cv, weights=w[nz] ** 2))
-    totals = np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
+    totals = N_tot if N_tot is not None else np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
 
     m = min(levels, max_x)
     rc_bins = np.zeros(m + 1, dtype=np.int64)
@@ -707,7 +764,7 @@ def _censoring_field(
             D_small = D_u
             R_map = None
 
-    obs_col = np.asarray(X.sum(axis=0, dtype=np.float64)).ravel()
+    obs_col = m_col if m_col is not None else np.asarray(X.sum(axis=0, dtype=np.float64)).ravel()
     fitted_col = np.zeros_like(obs_col)
     fitted_col[nz] = fitted[cv]
     latent_col = np.zeros_like(obs_col)
@@ -896,22 +953,16 @@ class _SpectralBase:
         self.info: Dict[str, Any] = {}
 
         p = X.shape[1]
-        m_col = np.zeros(p, dtype=np.float64)
-        q_col = np.zeros(p, dtype=np.float64)
-        for p0 in range(0, X.data.size, 1 << 23):
-            p1 = min(X.data.size, p0 + (1 << 23))
-            xf = X.data[p0:p1].astype(np.float64)
-            ix_s = X.indices[p0:p1]
-            m_col += np.bincount(ix_s, weights=xf, minlength=p)
-            q_col += np.bincount(ix_s, weights=xf * xf, minlength=p)
-            del xf
+        m_col = np.empty(p, dtype=np.float64)
+        q_col = np.empty(p, dtype=np.float64)
+        self.N_tot = N_tot = np.empty(n, dtype=np.float64)
+        lib.intaglio_aj2_col_stats(n, p, *_csr_ptrs(X), *_ptr(m_col, q_col, N_tot))
         inv_m = np.divide(1.0, m_col, out=np.zeros_like(m_col), where=m_col > 0.0)
         self.w = w = np.sqrt(np.divide(np.maximum(0.0, 1.0 - inv_m), q_col, out=np.zeros_like(q_col), where=q_col > 0.0))
 
         self.d = np.diff(Y.indptr).astype(np.float64)
         _, r2 = _rowsums(lib, Y, w * w)
         self.relative_square = _m24(lib, Y)[0]
-        N_tot = np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
         rz = float(r2 @ ((np.sqrt(N_tot) / np.maximum(self.d, 1.0)) ** 2))
         if rz <= 0.0 or float(N_tot.min()) <= 0.0 or float(self.d.min()) <= 0.0:
             self.info["degenerate"] = "zero row support or energy"
@@ -924,7 +975,7 @@ class _SpectralBase:
             self.info["degenerate"] = "zero residual design dimension"
             return
 
-        L, F, occ_info, rem_basis = _censoring_field(lib, X, Y, C, w, s * self.d, Q)
+        L, F, occ_info, rem_basis = _censoring_field(lib, X, Y, C, w, s * self.d, Q, N_tot=N_tot, m_col=m_col)
         totals = _mm_f64(lib, C, np.ones((n, 1)))[:, 0] if cov.get("gc") is not None else None
         _weighted_inplace(lib, Y, s, w)
         _weighted_inplace(lib, C, w, s)
@@ -945,7 +996,7 @@ class _SpectralBase:
             return
 
         # Complete rank-1 feature composition projection
-        m_comp = (np.asarray(X.sum(axis=0, dtype=np.float64)).ravel() * w) if rem_basis is None else rem_basis.sum(axis=1)
+        m_comp = (m_col * w) if rem_basis is None else rem_basis.sum(axis=1)
         sz_c = float(la.norm(m_comp))
         self.R = np.empty((p, 0), dtype=np.float64)
         if sz_c > 0.0:
@@ -1034,7 +1085,7 @@ class _BalancedPriorOp:
 
         # Centered within-batch log-depth prior vector b
         a_exp = self.d * self.s
-        unit = np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
+        unit = base.N_tot
         logd = np.log(unit, out=np.zeros_like(a_exp), where=unit > 0.0)
         batch = cov.get("batch")
         blocks = np.zeros(self.n, dtype=np.int64) if batch is None else np.unique(batch, return_inverse=True)[1]
@@ -1230,11 +1281,10 @@ def _signed_horizon_edge(
         h_blk = np.ascontiguousarray(np.cumsum(np.r_[False, changes], dtype=np.int32)[order], dtype=np.int32)
 
         lib.intaglio_aj2_draw(f, *_csr_ptrs(base.C), *_ptr(hashes, h_blk), nonce, int(v_draw.ctypes.data))
-        C_s = sp.csr_matrix((v_draw, base.C.indices, base.C.indptr), shape=base.C.shape, copy=False)
-        C_s.has_canonical_format = True
-        pk_s = _Collision(lib, C_s)
-        pk_s.ix = base.pk.ix
+        C_s = _make_csr_i64(v_draw, base.C.indices, base.C.indptr, base.C.shape)
+        pk_s = _Collision(lib, C_s, ix=base.pk.ix, sptr=base.pk.sptr, tmp=base.pk.tmp)
         pk_s.one = share_c
+        pk_s._has_w = True
         R0 = np.column_stack([pk_s.one_col(col) for col in Q0.T])
         v0 = row_mass + np.einsum("ij,ij->i", Q0, Q0 @ (Q0.T @ R0) - 2.0 * R0)
         D_s = np.divide(v0, 1.0 - lev0, out=np.zeros_like(v0), where=lev0 < 1.0 - np.finfo(float).eps)
@@ -1429,7 +1479,14 @@ def fit_aj2_embedding(
 
     group, src, dedup_info = _dedup_exact_rows(X, cov["batch"])
     same = len(src) == n
-    X_q = X if same else X[src].tocsr()
+    if same:
+        X_q = X
+    else:
+        X_q = X[src].tocsr()
+        X_q.indptr = np.ascontiguousarray(X_q.indptr, dtype=np.int64)
+        X_q.indices = np.ascontiguousarray(X_q.indices, dtype=np.int32)
+        X_q.data = np.ascontiguousarray(X_q.data, dtype=np.float32)
+        X_q.has_canonical_format = True
     if not X_q.has_canonical_format:
         X_q.sort_indices()
     cov_q = dict(cov)
@@ -1462,7 +1519,7 @@ def fit_aj2_embedding(
             keys = np.flatnonzero(col_hit)
             col_remap = np.full(p_q, -1, dtype=np.int32)
             col_remap[keys] = np.arange(keys.size, dtype=np.int32)
-            rp_0 = np.empty(idx_i32.size + 1, dtype=np.int32)
+            rp_0 = np.empty(idx_i32.size + 1, dtype=np.int64)
             lib.intaglio_aj2_submatrix_count(
                 idx_i32.size, int(idx_i32.ctypes.data),
                 int(X_q.indptr.ctypes.data), int(X_q.indices.ctypes.data),
@@ -1477,8 +1534,7 @@ def fit_aj2_embedding(
                 int(col_remap.ctypes.data), 0,
                 int(rp_0.ctypes.data), int(ri_0.ctypes.data), int(rx_0.ctypes.data),
             )
-            X0 = sp.csr_matrix((rx_0, ri_0, rp_0), shape=(idx_i32.size, keys.size), copy=False)
-            X0.has_canonical_format = True
+            X0 = _make_csr_i64(rx_0, ri_0, rp_0, (idx_i32.size, keys.size))
             del col_hit, col_remap
             Y0, C0 = _measure_units(lib, X0)
             c0 = {

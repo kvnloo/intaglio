@@ -623,6 +623,7 @@ struct OpenError : std::runtime_error { using std::runtime_error::runtime_error;
 static inline uint32_t le16(const char* p) { return uint8_t(p[0]) | (uint32_t(uint8_t(p[1])) << 8); }
 static inline uint32_t le32(const char* p) { return le16(p) | (le16(p + 2) << 16); }
 
+#ifndef INTAGLIO_NO_ZLIB
 // Length of the BGZF block starting at p, 0 when more bytes are needed, -1 when this is no BGZF block.
 static int64_t bgzf_block_size(const char* p, size_t avail) {
     if (avail < 12) return 0;
@@ -644,6 +645,7 @@ static inline bool is_bgzf_eof_block(const char* p, size_t len) {
     };
     return len == 28 && std::memcmp(p, EOF_BLK, 28) == 0;
 }
+#endif
 
 // Hands the uncompressed stream to eat(data, size, last) piece by piece; eat returns how many bytes it used and
 // sees the rest again. BGZF blocks (bgzip text, BAM) inflate in parallel; other gzip or plain files stream.
@@ -920,6 +922,7 @@ private:
         if (n_ref_i < 0) throw std::runtime_error("damaged BAM header");
         const uint32_t n_ref = static_cast<uint32_t>(n_ref_i);
         at += 4;
+        if (static_cast<uint64_t>(n_ref) * 9ULL > static_cast<uint64_t>(n - at)) return 0;
         std::vector<int32_t> cid;
         cid.reserve(n_ref);
         for (uint32_t r = 0; r < n_ref; ++r) {
