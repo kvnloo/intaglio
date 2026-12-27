@@ -721,16 +721,16 @@ inline void find_mate_clusters(
         i = j;
     }
 
-    // Build small top-8 list by votes strictly for single-mate rescue fallback
+    // Build top-16 list by votes strictly for single-mate rescue fallback (evaluates up to 12 copies)
     sc.top_clusters.reserve(sc.clusters_fwd.size() + sc.clusters_rc.size());
     sc.top_clusters.insert(sc.top_clusters.end(), sc.clusters_fwd.begin(), sc.clusters_fwd.end());
     sc.top_clusters.insert(sc.top_clusters.end(), sc.clusters_rc.begin(), sc.clusters_rc.end());
-    if (sc.top_clusters.size() > 8) {
-        std::nth_element(sc.top_clusters.begin(), sc.top_clusters.begin() + 8, sc.top_clusters.end(),
+    if (sc.top_clusters.size() > 16) {
+        std::nth_element(sc.top_clusters.begin(), sc.top_clusters.begin() + 16, sc.top_clusters.end(),
             [](const AnchorCluster& a, const AnchorCluster& b) {
                 return (a.votes != b.votes) ? (a.votes > b.votes) : (a.approx_start < b.approx_start);
             });
-        sc.top_clusters.resize(8);
+        sc.top_clusters.resize(16);
     }
     std::sort(sc.top_clusters.begin(), sc.top_clusters.end(), [](const AnchorCluster& a, const AnchorCluster& b) {
         return (a.votes != b.votes) ? (a.votes > b.votes) : (a.approx_start < b.approx_start);
@@ -889,11 +889,12 @@ inline PairAlignResult align_read_pair(
         uint64_t t_start;   // linear genome 0-based inclusive
         uint64_t t_end;     // linear genome 0-based exclusive
         int ed;
+        int from_rescue;    // 0: concordant pair, 1: R1-anchored rescue, 2: R2-anchored rescue
     };
     CandPair pairs[64];
     int n_pairs = 0;
 
-    auto add_pair = [&](int32_t cid, uint64_t ts, uint64_t te, int ed) -> bool {
+    auto add_pair = [&](int32_t cid, uint64_t ts, uint64_t te, int ed, int from_r) -> bool {
         if (te <= ts || (te - ts) > static_cast<uint64_t>(max_insert)) return false;
         // Merge duplicate evaluations of the same genomic locus (within +-50 bp)
         for (int i = 0; i < n_pairs; ++i) {
@@ -904,25 +905,27 @@ inline PairAlignResult align_read_pair(
                     pairs[i].t_start = ts;
                     pairs[i].t_end = te;
                     pairs[i].ed = ed;
+                    pairs[i].from_rescue = from_r;
+                } else if (ed == pairs[i].ed && from_r == 0) {
+                    pairs[i].from_rescue = 0;
                 }
                 return became_exact;
             }
         }
         if (n_pairs < 64) {
-            pairs[n_pairs++] = {cid, ts, te, ed};
+            pairs[n_pairs++] = {cid, ts, te, ed, from_r};
             return true;
         }
         int worst = 0;
         for (int i = 1; i < n_pairs; ++i) if (pairs[i].ed > pairs[worst].ed) worst = i;
         if (ed < pairs[worst].ed) {
-            pairs[worst] = {cid, ts, te, ed};
+            pairs[worst] = {cid, ts, te, ed, from_r};
             return true;
         }
         return false;
     };
 
     // 3. Exact O(n1 + n2) two-pointer linear co-location merge across ALL clusters (FR and RF symmetrically!)
-    //    Eliminates multi-mapper blind spots on high-copy repeats (>48 copies) AND runs faster!
     struct RawPairCand {
         int32_t contig_id;
         uint16_t votes;
@@ -932,6 +935,7 @@ inline PairAlignResult align_read_pair(
     };
     RawPairCand raw_cands[128];
     int n_raw = 0;
+    int n_raw_total = 0;
     const uint64_t ins_pad = static_cast<uint64_t>(max_insert + 32);
 
     auto sweep_concordant = [&](
@@ -953,6 +957,7 @@ inline PairAlignResult align_read_pair(
                 if (approx_e > cf.approx_start + ins_pad) break;
                 if (cr.contig_id != cf.contig_id) continue;
                 if (approx_e <= cf.approx_start) continue;
+                ++n_raw_total;
                 const uint16_t vsum = static_cast<uint16_t>(std::min<int>(65535, static_cast<int>(cf.votes) + static_cast<int>(cr.votes)));
                 if (n_raw < 128) {
                     raw_cands[n_raw++] = {cf.contig_id, vsum, is_fr, cf, cr};
@@ -968,11 +973,11 @@ inline PairAlignResult align_read_pair(
     sweep_concordant(sc1.clusters_fwd, sc2.clusters_rc, l2, true);
     sweep_concordant(sc2.clusters_fwd, sc1.clusters_rc, l1, false);
 
-    // Sort candidate pairs by seed votes descending (tie-break deterministically by position) and verify top 48
+    // Sort candidate pairs by seed votes descending (tie-break deterministically by position) and verify top 64
     std::sort(raw_cands, raw_cands + n_raw, [](const RawPairCand& a, const RawPairCand& b) {
         return (a.votes != b.votes) ? (a.votes > b.votes) : (a.fwd_cl.approx_start < b.fwd_cl.approx_start);
     });
-    const int eval_limit = std::min(n_raw, 48);
+    const int eval_limit = std::min(n_raw, 64);
     int exact_ties = 0;
     for (int ci = 0; ci < eval_limit; ++ci) {
         const auto& rc = raw_cands[ci];
@@ -990,7 +995,7 @@ inline PairAlignResult align_read_pair(
         }
         if (vr.ref_end > vf.ref_start && (vr.ref_end - vf.ref_start) <= static_cast<uint64_t>(max_insert)) {
             const int ed = vf.ed + vr.ed;
-            const bool new_locus = add_pair(rc.contig_id, vf.ref_start, vr.ref_end, ed);
+            const bool new_locus = add_pair(rc.contig_id, vf.ref_start, vr.ref_end, ed, 0);
             if (ed == 0 && new_locus && ++exact_ties >= 2 && min_mapq >= 10) {
                 // Already proved >= 2 exact 0-edit genomic loci -> guaranteed MAPQ <= 3 < min_mapq, early exit!
                 return out;
@@ -998,15 +1003,15 @@ inline PairAlignResult align_read_pair(
         }
     }
 
-    // 4. Symmetric Mate Rescue: if no clean low-edit concordant pair was found
+    // 4. Symmetric Mate Rescue (up to 6 top anchor clusters per mate) if no exact concordant pair was found
     int best_so_far = 999999;
     for (int i = 0; i < n_pairs; ++i) if (pairs[i].ed < best_so_far) best_so_far = pairs[i].ed;
+    int tried1 = 0, tried2 = 0;
 
     if (n_pairs == 0 || best_so_far > 0) {
         const auto& contigs = idx.contigs();
-        // Rescue R2 from top 4 R1 clusters
-        int tried1 = 0;
-        for (size_t i = 0; i < sc1.top_clusters.size() && tried1 < 4; ++i) {
+        static constexpr int RESCUE_CAP = 6;
+        for (size_t i = 0; i < sc1.top_clusters.size() && tried1 < RESCUE_CAP; ++i) {
             const auto& c1 = sc1.top_clusters[i];
             auto vh1 = verify_cluster(idx, r1_seq, l1, c1, max_ed1, sc1);
             if (vh1.contig_id < 0) continue;
@@ -1026,12 +1031,12 @@ inline PairAlignResult align_read_pair(
             if (vh2.contig_id >= 0) {
                 const uint64_t ts = (c1.strand == 0U) ? vh1.ref_start : vh2.ref_start;
                 const uint64_t te = (c1.strand == 0U) ? vh2.ref_end : vh1.ref_end;
-                add_pair(c1.contig_id, ts, te, vh1.ed + vh2.ed);
+                const int ed = vh1.ed + vh2.ed;
+                const bool nl = add_pair(c1.contig_id, ts, te, ed, 1);
+                if (ed == 0 && nl && ++exact_ties >= 2 && min_mapq >= 10) return out;
             }
         }
-        // Symmetrically rescue R1 from top 4 R2 clusters
-        int tried2 = 0;
-        for (size_t j = 0; j < sc2.top_clusters.size() && tried2 < 4; ++j) {
+        for (size_t j = 0; j < sc2.top_clusters.size() && tried2 < RESCUE_CAP; ++j) {
             const auto& c2 = sc2.top_clusters[j];
             auto vh2 = verify_cluster(idx, r2_seq, l2, c2, max_ed2, sc2);
             if (vh2.contig_id < 0) continue;
@@ -1051,24 +1056,24 @@ inline PairAlignResult align_read_pair(
             if (vh1.contig_id >= 0) {
                 const uint64_t ts = (c2.strand == 0U) ? vh2.ref_start : vh1.ref_start;
                 const uint64_t te = (c2.strand == 0U) ? vh1.ref_end : vh2.ref_end;
-                add_pair(c2.contig_id, ts, te, vh1.ed + vh2.ed);
+                const int ed = vh1.ed + vh2.ed;
+                const bool nl = add_pair(c2.contig_id, ts, te, ed, 2);
+                if (ed == 0 && nl && ++exact_ties >= 2 && min_mapq >= 10) return out;
             }
         }
     }
 
     if (n_pairs == 0) return out;
 
-    // Exact hyper-repeat sentinel guard: when best_ed == 0 and any expanded seed anchored the pair,
-    // ALL other exact copies were already enumerated by the untruncated O(n1+n2) two-pointer merge.
-    // Only a mutated (best_ed > 0) hit where BOTH mates consist almost entirely of hyper-repeats (>f_rescue)
-    // can hide an unmutated hyper-repeat copy!
+    // Hyper-repeat guard for mutated hits where both mates are completely masked by hyper-repeats
     int min_ed_chk = 999999;
     for (int i = 0; i < n_pairs; ++i) if (pairs[i].ed < min_ed_chk) min_ed_chk = pairs[i].ed;
     const bool r1_only_hyper = (sc1.n_hyper_repeats > 0 && sc1.n_seeds_extracted <= sc1.n_hyper_repeats + 1);
     const bool r2_only_hyper = (sc2.n_hyper_repeats > 0 && sc2.n_seeds_extracted <= sc2.n_hyper_repeats + 1);
     if (min_ed_chk > 0 && r1_only_hyper && r2_only_hyper && min_mapq > 0) return out;
 
-    // 5. Select best pair & compute calibrated Bayesian Phred MAPQ
+    // 5. Select best pair & compute calibrated Bayesian Phred MAPQ with search-completeness posterior
+    //    P(wrong | R1, R2) = (M_seen + M_unseen) / (1 + M_seen + M_unseen)
     int best_idx = 0;
     for (int i = 1; i < n_pairs; ++i) {
         if (pairs[i].ed < pairs[best_idx].ed ||
@@ -1077,14 +1082,82 @@ inline PairAlignResult align_read_pair(
         }
     }
     const int best_ed = pairs[best_idx].ed;
-    // Base mismatch log-odds lambda = ln(3 * (1 - eps) / eps) at eps = 0.01 (~5.6937)
-    static constexpr double LAMBDA = 5.6937321388027;
-    double sum_alt = 0.0;
+    const int fr = pairs[best_idx].from_rescue;
+
+    // Effective per-edit log-odds lambda = ln(3 * (1 - eps_eff) / eps_eff) at eps_eff = 0.04 (~4.2767, ~18.6 Phred/edit),
+    // accounting for sequencing errors + correlated diploid/paralog divergence (~delta=1->19, 2->37, 3->56, >=4->60).
+    static constexpr double LAMBDA = 4.276666119016055;
+    double sum_seen = 0.0;
     for (int i = 0; i < n_pairs; ++i) {
         if (i == best_idx) continue;
         const int delta = pairs[i].ed - best_ed;
-        if (delta <= 12) sum_alt += std::exp(-LAMBDA * static_cast<double>(delta));
+        if (delta <= 12) sum_seen += std::exp(-LAMBDA * static_cast<double>(delta));
     }
+
+    // Exact search-completeness unseen-locus mass M_unseen (accounts for truncated rescue / dropped concordant repeats)
+    double m_unseen = 0.0;
+    const int hk1 = sc1.n_hyper_repeats + sc1.n_skipped_high;
+    const int hk2 = sc2.n_hyper_repeats + sc2.n_skipped_high;
+    const bool both_non_unique = (sc1.n_unique_seeds == 0 && sc2.n_unique_seeds == 0);
+    const bool both_repeat_masked = (hk1 > 0 && hk2 > 0);
+
+    auto count_competing_cl = [](const MateScratch& sc) -> int {
+        uint16_t mv = 0;
+        for (const auto& c : sc.clusters_fwd) if (c.votes > mv) mv = c.votes;
+        for (const auto& c : sc.clusters_rc)  if (c.votes > mv) mv = c.votes;
+        if (mv == 0) return 0;
+        const uint16_t thr = (mv > 1) ? static_cast<uint16_t>(mv - 1) : 1;
+        int cnt = 0;
+        for (const auto& c : sc.clusters_fwd) if (c.votes >= thr) ++cnt;
+        for (const auto& c : sc.clusters_rc)  if (c.votes >= thr) ++cnt;
+        return cnt;
+    };
+
+    if (fr > 0) {
+        const int anc_cl = (fr == 1) ? count_competing_cl(sc1) : count_competing_cl(sc2);
+        const int anc_tr = (fr == 1) ? tried1 : tried2;
+        const int anc_u  = (fr == 1) ? sc1.n_unique_seeds : sc2.n_unique_seeds;
+        const double n_unch = (anc_cl > anc_tr) ? static_cast<double>(anc_cl - anc_tr) : 0.0;
+        if (both_non_unique && (both_repeat_masked || n_unch > 0.0)) {
+            double p_pass = 0.0;
+            if (n_pairs >= 2) {
+                p_pass = static_cast<double>(n_pairs - 1) / static_cast<double>(std::max(1, anc_tr));
+            } else if (best_ed > 0) {
+                p_pass = 1.0 / static_cast<double>(std::max(1, anc_tr) + 1);
+            } else if (both_repeat_masked) {
+                p_pass = 0.25 / static_cast<double>(std::max(1, anc_tr) + 1);
+            }
+            const double eff_unch = n_unch + (both_repeat_masked ? static_cast<double>(std::min(hk1, hk2)) * 8.0 : 0.0);
+            const double gap_est = std::max(0.0, 2.0 - static_cast<double>(best_ed));
+            m_unseen += (eff_unch * p_pass) * std::exp(-LAMBDA * gap_est);
+        } else if (anc_u == 0 && best_ed >= 2 && (hk1 + hk2) > 0) {
+            // Non-unique anchor mate with >=2 edits and repeat-masked seeds
+            const double gap_est = std::max(0.0, 3.0 - static_cast<double>(best_ed));
+            m_unseen += (0.5 * static_cast<double>(hk1 + hk2)) * std::exp(-LAMBDA * gap_est);
+        }
+    }
+
+    if (n_raw_total > eval_limit && eval_limit > 0) {
+        const double n_drop = static_cast<double>(n_raw_total - eval_limit);
+        double p_pass = 0.0;
+        if (n_pairs >= 2) {
+            p_pass = static_cast<double>(n_pairs - 1) / static_cast<double>(eval_limit);
+        } else if (best_ed > 0 && both_non_unique) {
+            p_pass = 1.0 / static_cast<double>(eval_limit + 1);
+        }
+        if (p_pass > 0.0) {
+            const double gap_est = std::max(0.0, 2.0 - static_cast<double>(best_ed));
+            m_unseen += (n_drop * p_pass) * std::exp(-LAMBDA * gap_est);
+        }
+    }
+
+    if (fr == 0 && best_ed > 0 && both_non_unique && both_repeat_masked) {
+        const double n_skip = static_cast<double>(std::min(hk1, hk2));
+        const double gap_est = std::max(0.0, 2.0 - static_cast<double>(best_ed));
+        m_unseen += n_skip * std::exp(-LAMBDA * gap_est);
+    }
+
+    const double sum_alt = sum_seen + m_unseen;
     int mapq = 60;
     if (sum_alt > 0.0) {
         const double p_wrong = sum_alt / (1.0 + sum_alt);
@@ -1409,7 +1482,12 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
         std::string tdir = (env_tmp && *env_tmp) ? std::string(env_tmp) : std::string("/tmp");
         spill_dir_prefix = tdir + "/intaglio_spill";
     }
-    auto spill_base = spill_dir_prefix + "_" + std::to_string(s_nonce);
+#if !defined(_WIN32)
+    const unsigned long s_pid = static_cast<unsigned long>(::getpid());
+#else
+    const unsigned long s_pid = 0UL;
+#endif
+    auto spill_base = spill_dir_prefix + "_" + std::to_string(s_pid) + "_" + std::to_string(s_nonce);
 
     auto flush_all_to_spill = [&]() {
         if (!spilled) {

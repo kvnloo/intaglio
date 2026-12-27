@@ -1172,7 +1172,7 @@ public:
             ci.name.assign(reinterpret_cast<const char*>(cp + 24), nlen);
             contig_offsets_.push_back(ci.offset);
             contigs_.push_back(std::move(ci));
-            cp += 24 + nlen;
+            cp += static_cast<size_t>(24) + static_cast<size_t>(nlen);
         }
 
         nruns_ = reinterpret_cast<const NRun*>(base_ + hdr_.off_nruns);

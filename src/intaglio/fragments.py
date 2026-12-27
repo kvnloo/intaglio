@@ -59,6 +59,7 @@ class ChromatinDataset:
     _temp_shard_owned: bool = False
     source_col_idx: Optional[np.ndarray] = None  # maps raw input columns -> sorted/filtered X_leaf columns
     source_n_cols: Optional[int] = None
+    provenance: Optional[Dict[str, Any]] = None  # optional reactive Merkle stack provenance
 
     def __post_init__(self) -> None:
         if self._temp_shard_owned and self.shard_dir is not None:

@@ -13,6 +13,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from ._native import get_native_lib
+from ._provenance import build_alignment_provenance
 from .fragments import (
     ChromatinDataset,
     _build_chrom_csr_streaming,
@@ -268,8 +269,22 @@ def align_fastqs(
         len_hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
         err,
     )
+    from . import __version__ as _tool_version
     meta = _consume_json_ptr(lib, ptr, err)
     meta["len_hist"] = len_hist
+    meta["provenance"] = build_alignment_provenance(
+        tool_version=_tool_version,
+        index_path=index_path,
+        r1_paths=r1_list,
+        r2_paths=r2_list,
+        cb_paths=cb_list,
+        meta=meta,
+        len_hist=len_hist,
+        min_mapq=min_mapq,
+        max_insert=max_insert,
+        tn5_shift=tn5_shift,
+        exclude_organelle=exclude_organelle,
+    )
     if out_fragments is not None:
         meta["out_fragments"] = str(out_fragments)
     if role_info is not None:
@@ -370,8 +385,12 @@ def from_fastqs(
                 leaf_bp=leaf_bp,
                 min_leaf_count=min_leaf_count,
             )
-            ds64._temp_shard_owned = temp_shard_owned
+            if temp_shard_owned and getattr(ds64, "shard_dir", None) != shard_dir_str:
+                shutil.rmtree(shard_dir_str, ignore_errors=True)
+            else:
+                ds64._temp_shard_owned = temp_shard_owned
             ds64.align_meta = meta64  # type: ignore[attr-defined]
+            ds64.provenance = meta64.get("provenance")
             return ds64
         except Exception:
             if temp_shard_owned:
@@ -535,7 +554,22 @@ def from_fastqs(
             fasta_path=str(fasta_path) if fasta_path is not None else None,
             _temp_shard_owned=temp_shard_owned,
         )
+        from . import __version__ as _tool_version
+        meta["provenance"] = build_alignment_provenance(
+            tool_version=_tool_version,
+            index_path=index_path,
+            r1_paths=r1_list,
+            r2_paths=r2_list,
+            cb_paths=cb_list,
+            meta=meta,
+            len_hist=len_hist,
+            min_mapq=min_mapq,
+            max_insert=max_insert,
+            tn5_shift=tn5_shift,
+            exclude_organelle=exclude_organelle,
+        )
         ds.align_meta = meta  # type: ignore[attr-defined]
+        ds.provenance = meta["provenance"]
         if store_dir is not None:
             ds.to_compact_store(store_dir=store_dir, build_csc=True)
         return ds

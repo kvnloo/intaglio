@@ -365,7 +365,7 @@ def test_fastq_compression_parity_plain_gz1_gz9_multimember_bgzf(tmp_path: Path)
 
     rng = np.random.default_rng(232)
     fa, seqs = _make_synth_genome(tmp_path)
-    idx_p = tmp_path / "td232a.iidx"
+    idx_p = tmp_path / "compress_parity.iidx"
     build_index(fa, idx_p, threads=2)
     arc_bcs = _load_wl_sample("atac_737K-arc-v1", 10)
 
@@ -523,12 +523,12 @@ def test_v0153_r2_hostile_binary_headers_c_abi_and_short_qual(tmp_path: Path):
     intaglio.build_index(fa, idx_p, threads=2)
     raw_idx = bytearray(idx_p.read_bytes())
 
-    # B1a: Corrupt off_contigs, bucket_bits > 2*k, k-s+1 > 16, misaligned off_entries -> clean RuntimeError!
+    # B1a: Corrupt off_contigs (80), bucket_bits > 2*k (24), k-s+1 > 16 (16), misaligned off_entries (112) -> clean RuntimeError!
     for tag, off, fmt, val in [
-        ("bad_off_contigs", 88, "<Q", 0x7FFFFFFF),
+        ("bad_off_contigs", 80, "<Q", 0x7FFFFFFF),
         ("bad_bucket_bits", 24, "<I", 40),
         ("bad_s_shring", 16, "<I", 1),
-        ("misaligned_entries", 120, "<Q", struct.unpack_from("<Q", raw_idx, 120)[0] + 3),
+        ("misaligned_entries", 112, "<Q", struct.unpack_from("<Q", raw_idx, 112)[0] + 3),
     ]:
         bad = bytearray(raw_idx)
         struct.pack_into(fmt, bad, off, val)
@@ -578,16 +578,17 @@ def test_v0153_r2_hostile_binary_headers_c_abi_and_short_qual(tmp_path: Path):
     )
     assert rc == 0 and float(out_gc[2]) == 0.5
 
-    # B6b: Unique locus with 25-bp local tandem repeat must NOT be dropped by exact_ties at min_mapq=30!
+    # B6b: Unique locus with 25-bp local tandem repeat (2 raw_cands within +-50bp merging into 1 locus)
+    #      must NOT be dropped by exact_ties at min_mapq=30!
     unit = "ACGTCTAGGAACTTGCATCGGTTCA"  # 25 bp
     flank_l = "".join(np.array(list("ACGT"))[rng.integers(0, 4, 2000)])
     flank_r = "".join(np.array(list("ACGT"))[rng.integers(0, 4, 2000)])
-    tseq = flank_l + unit * 3 + flank_r
+    tseq = flank_l + unit * 4 + flank_r
     tfa = tmp_path / "tandem.fa"
     tfa.write_text(f">chr1\n{tseq}\n")
     tidx = tmp_path / "tandem.iidx"
     intaglio.build_index(tfa, tidx, threads=1)
-    frag_t = tseq[1980 : 2120]
+    frag_t = tseq[2000 : 2100]  # both mates sit directly on the 25-bp tandem repeat -> 2 overlapping raw_cands!
     tr1 = _write_fastq(tmp_path / "tr1.fq", [frag_t[:50]], gz=False)
     tr2 = _write_fastq(tmp_path / "tr2.fq", [_rc(frag_t[-50:])], gz=False)
     mt0 = intaglio.align_fastqs(tr1, tr2, tidx, min_mapq=0, threads=1)
@@ -603,3 +604,127 @@ def test_v0153_r2_hostile_binary_headers_c_abi_and_short_qual(tmp_path: Path):
     intaglio.align_fastqs(pr1, pr2, idx_p, cb=pcb1, whitelist=None, out_fragments=po1, threads=1)
     intaglio.align_fastqs(pr1, pr2, idx_p, cb=pcb2, whitelist=None, out_fragments=po2, threads=1)
     assert po1.read_bytes() == po2.read_bytes()
+
+
+def test_v0154_calibrated_mapq_repeat_paralog_and_strict_50_60_separation(tmp_path: Path):
+    """Mutant-proof v0.15.4 MAPQ calibration test (FAILS on v0.15.3 f5a5ec10, PASSES on v0.15.4!):
+    1) A 2-copy paralog differing by 3 edits (delta=3) must differentiate min_mapq=50 (kept, MAPQ=56)
+       from min_mapq=60 (filtered), closing v0.15.3's 50..60 dead zone!
+    2) A 12-copy repeat where a read carries 2 edits and triggers truncated single-mate rescue
+       must NOT receive bogus MAPQ >= 30!"""
+    rng = np.random.default_rng(15401)
+    bases = np.array(list("ACGT"))
+    def rand_seq(n: int) -> str:
+        return "".join(bases[rng.integers(0, 4, n)])
+
+    # Part A: 2-copy paralog differing by 3 single-base SNPs (positions 10, 25, 160 in a 200-bp block)
+    blk_a = list(rand_seq(200))
+    blk_b = list(blk_a)
+    for pos in (10, 25, 160):
+        blk_b[pos] = "ACGT"[("ACGT".index(blk_b[pos]) + 1) % 4]
+    seq_a, seq_b = "".join(blk_a), "".join(blk_b)
+
+    # Part B: 12 identical copies of a 220-bp repeat block (truncated rescue / repeat-masked regime)
+    rep = rand_seq(220)
+    parts = [rand_seq(1500), seq_a, rand_seq(1500), seq_b, rand_seq(1500)]
+    for _ in range(12):
+        parts.append(rep)
+        parts.append(rand_seq(1200))
+    genome = "".join(parts)
+    fa = tmp_path / "mapq_cal.fa"
+    fa.write_text(f">chr1\n{genome}\n")
+    idx_p = tmp_path / "mapq_cal.iidx"
+    intaglio.build_index(fa, idx_p, threads=2)
+
+    # Test A: Read from paralog A (ed=0 at A, ed=3 at B -> delta=3 -> v0.15.4 MAPQ=56, v0.15.3 MAPQ=60!)
+    r1_a = _write_fastq(tmp_path / "pa_r1.fq", [seq_a[:50]], gz=False)
+    r2_a = _write_fastq(tmp_path / "pa_r2.fq", [_rc(seq_a[-50:])], gz=False)
+    m50 = intaglio.align_fastqs(r1_a, r2_a, idx_p, min_mapq=50, threads=1)
+    m60 = intaglio.align_fastqs(r1_a, r2_a, idx_p, min_mapq=60, threads=1)
+    assert m50["unique_fragments"] == 1 and m60["unique_fragments"] == 0
+
+    # Test B: Mutated read from 12-copy repeat (2 SNPs in R1 so R1 fails seeding, R2 rescues only 6 of 12 copies -> MAPQ < 30!)
+    mut_r1 = list(rep[:50])
+    for pos in (8, 22, 36):
+        mut_r1[pos] = "ACGT"[("ACGT".index(mut_r1[pos]) + 1) % 4]
+    r1_b = _write_fastq(tmp_path / "pb_r1.fq", ["".join(mut_r1)], gz=False)
+    r2_b = _write_fastq(tmp_path / "pb_r2.fq", [_rc(rep[-50:])], gz=False)
+    m_rep30 = intaglio.align_fastqs(r1_b, r2_b, idx_p, min_mapq=30, threads=1)
+    assert m_rep30["unique_fragments"] == 0
+
+
+def test_v0154_merkle_provenance_fast_deterministic_move_invariant_and_sensitive(tmp_path: Path):
+    """Reactive Merkle stack provenance: <50 ms overhead, threads=1 == threads=4,
+    directory/filename-move invariant, preserved on from_fastqs() dataset, and 1-fragment sensitive."""
+    import shutil, time
+    rng = np.random.default_rng(15402)
+    fa, seqs = _make_synth_genome(tmp_path, seed=15402)
+    idx_a = tmp_path / "dir_a" / "ref_a.iidx"
+    idx_a.parent.mkdir()
+    intaglio.build_index(fa, idx_a, threads=2)
+
+    r1s, r2s = [], []
+    for i in range(60):
+        st = int(rng.integers(2000, 20000))
+        r1, r2 = _simulate_atac_pair(seqs["chr1"], st, st + 150, 50, rng)
+        r1s.append(r1); r2s.append(r2)
+    p1_a = _write_fastq(tmp_path / "dir_a" / "laneA_R1.fq.gz", r1s, gz=True)
+    p2_a = _write_fastq(tmp_path / "dir_a" / "laneA_R2.fq.gz", r2s, gz=True)
+
+    t0 = time.perf_counter()
+    m1 = intaglio.align_fastqs(p1_a, p2_a, idx_a, threads=1)
+    m4 = intaglio.align_fastqs(p1_a, p2_a, idx_a, threads=4)
+    p1 = m1["provenance"]; p4 = m4["provenance"]
+    for k in ("schema_version", "tool_version", "index_sha256", "chemistry_spec_sha256",
+              "input_fastqs_fingerprint", "output_summary_sha256", "provenance_sha256"):
+        assert k in p1
+    assert p1["schema_version"] == "1" and p1["tool_version"] == intaglio.__version__
+    assert p1["provenance_sha256"] == p4["provenance_sha256"]
+
+    # Directory/filename move invariance
+    dir_b = tmp_path / "moved_dir_b"; dir_b.mkdir()
+    idx_b = dir_b / "renamed_idx.iidx"; shutil.copy2(idx_a, idx_b)
+    p1_b = dir_b / "other_1.fq.gz"; shutil.copy2(p1_a, p1_b)
+    p2_b = dir_b / "other_2.fq.gz"; shutil.copy2(p2_a, p2_b)
+    mb = intaglio.align_fastqs(p1_b, p2_b, idx_b, threads=2)
+    assert mb["provenance"]["provenance_sha256"] == p1["provenance_sha256"]
+
+    # from_fastqs() carries identical provenance on dataset without altering fragments.tsv.gz
+    frag_out = dir_b / "frags.tsv.gz"
+    ds = intaglio.from_fastqs(p1_b, p2_b, idx_b, out_fragments=frag_out, exclude_organelle=False, min_leaf_count=1, threads=2)
+    assert ds.provenance is not None
+    assert ds.provenance["provenance_sha256"] == p1["provenance_sha256"]
+    # Verify fragments.tsv.gz remains pure 5-column BED!
+    with gzip.open(frag_out, "rt") as fh:
+        first_line = fh.readline().rstrip("\n")
+    assert len(first_line.split("\t")) == 5 and not first_line.startswith("#")
+
+    # 1-fragment mutation sensitivity & <50 ms provenance helper speed
+    from intaglio._provenance import build_alignment_provenance
+    t_p0 = time.perf_counter()
+    _ = build_alignment_provenance(
+        tool_version=intaglio.__version__, index_path=idx_a,
+        r1_paths=[p1_a], r2_paths=[p2_a], cb_paths=[], meta=m1,
+    )
+    assert (time.perf_counter() - t_p0) < 0.05
+    p1_m = _write_fastq(dir_b / "mut_R1.fq.gz", r1s[:-1], gz=True)
+    p2_m = _write_fastq(dir_b / "mut_R2.fq.gz", r2s[:-1], gz=True)
+    mm = intaglio.align_fastqs(p1_m, p2_m, idx_b, threads=2)
+    assert mm["provenance"]["output_summary_sha256"] != p1["output_summary_sha256"]
+    assert mm["provenance"]["provenance_sha256"] != p1["provenance_sha256"]
+
+
+def test_v0154_empty_fastq_and_empty_tile_buffer_safety(tmp_path: Path):
+    """Empty FASTQ / zero-fragment aligner & empty-tile sparse matrix must not crash under ASan+UBSan."""
+    import scipy.sparse as sp
+    fa, _ = _make_synth_genome(tmp_path, seed=15403)
+    idx_p = tmp_path / "empty.iidx"
+    intaglio.build_index(fa, idx_p, threads=1)
+    e1 = tmp_path / "e1.fq"; e1.write_text("")
+    e2 = tmp_path / "e2.fq"; e2.write_text("")
+    m = intaglio.align_fastqs(e1, e2, idx_p, threads=1)
+    assert m["total_pairs"] == 0 and m["unique_fragments"] == 0 and "provenance" in m
+    # Empty-tile / zero-count sparse matrix input handled cleanly (zero UB on empty numpy buffers)
+    X_empty = sp.csr_matrix((10, 20), dtype=np.float32)
+    ds_e = intaglio.from_tile_matrix(X_empty, ["chr1"] * 20, np.arange(20, dtype=np.int64) * 500, np.full(20, 500, dtype=np.int32), barcodes=[f"c{i}" for i in range(10)], min_leaf_count=0)
+    assert ds_e.X_leaf.nnz == 0

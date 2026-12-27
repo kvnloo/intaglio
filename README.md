@@ -1,4 +1,4 @@
-# INTAGLIO v0.15.3
+# INTAGLIO v0.15.4
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,22 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.15.4
+
+**First-principles search-completeness Bayesian MAPQ calibration (6.1x to 12.0x fewer misplaced fragments, calibrated Phred-30 error strictly below 0.10%) and reactive Merkle stack provenance (`src/intaglio/_provenance.py`).** Updates the native aligner's posterior error model to `P(wrong | R1, R2) = (M_seen + M_unseen) / (1 + M_seen + M_unseen)` with derived per-edit log-odds (lambda = ln(72) = 4.2767 at effective divergence rate 0.04, eliminating the MAPQ 50..60 plateau), Laplace-pass-rate search-completeness mass `M_unseen` for truncated rescue and repeat-masked candidates, deeper candidate verification (64 concordant / 6 rescue anchors with exact-tie early exit), and path-independent under 50 ms Merkle provenance dictionaries attached to `align_fastqs()` and `from_fastqs()` without modifying 5-column BED `fragments.tsv.gz` output.
+
+| Paired Google Spot CPU benchmark (16 threads, local SSD, default min_mapq=30) | INTAGLIO v0.15.3 | INTAGLIO v0.15.4 | chromap 0.3.2-r518 | Delta / Win |
+|---|---:|---:|---:|---|
+| hg38 50 bp 1M exact precision | 0.99559 | **0.99926** | 0.99976 | 6.11x fewer FPs (3,949 to 646; error 0.0740% < 0.10% Phred-30) |
+| hg38 50 bp 1M exact F1 | 0.94108 | **0.93131** | 0.92607 | Beats chromap by +0.52 pp (short-NFR +12.81 pp, variant +2.06 pp) |
+| hg38 50 bp 1M wall time (s) | 3.90 | **4.14** | 20.84 | 5.03x faster than chromap (5.17x less RAM) |
+| hg38 35 bp 250k exact precision | 0.99409 | **0.99847** | 0.99894 | 3.95x fewer FPs (1,289 to 326); F1 0.91723 vs chromap 0.89292 (9.18x faster) |
+| hg38 100 bp 250k exact precision | 0.99711 | **0.99975** | 0.99998 | 12.04x fewer FPs (662 to 55; error 0.0247%); F1 0.94194 vs chromap 0.93074 (7.07x faster) |
+| Real SRA SRR37114132 (4.0M pairs) peak FRiP of tool-only frags (%) | — | **35.99** | 18.88 | 1.91x higher open-peak FRiP & 2.27x lower repeat fraction (36.69% vs 83.41%) |
+| Real SRA SRR37114132 (4.0M pairs) peak RSS (GiB) | 3.410 | **3.401** | 19.353 | 5.69x less RAM (+26,252 net unique frags over chromap; dropped 76,066 frags that were 93.65% repeats) |
+
+- **Smooth Phred calibration, null purity & exact downstream parity:** On hg38 50 bp 1M, misplaced rate decreases monotonically across every threshold (min_mapq 10: 0.2368%, 20: 0.0909%, 30: 0.0740%, 40: 0.0622%, 50: 0.0619%, 60: 0.0601%), with 0 fragments on 100,000 random hg38 decoy pairs, bit-exact 1 vs 4 thread and read-order shuffle SHA-256 invariance (0.999828 R1/R2 swap Jaccard), exact 0.0 downstream bit parity with v0.15.3 across Buenrostro, PBMC 3k, gene activity, and K562 chr22, and 0 false calls across all 5 null classes.
 
 ## What's new in v0.15.3
 
@@ -782,7 +798,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.15.3},
+  version = {0.15.4},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }
