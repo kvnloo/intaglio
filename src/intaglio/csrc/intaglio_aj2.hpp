@@ -802,6 +802,7 @@ extern "C" int intaglio_aj2_opk_loo_stream(
     const double *Z_eff, double *w_mean, double *Z_loo
 ) {
     if (n <= 0 || p <= 0 || d <= 0) return 0;
+    if (!rp || !cp || !inv_d || !scale_f || !mu_rate || !Z_eff || !w_mean || !Z_loo) return -1;
     std::vector<double> self_h;
     try {
         self_h.assign(static_cast<size_t>(n), 0.0);

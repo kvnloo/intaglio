@@ -1134,6 +1134,7 @@ int64_t intaglio_shard_gc_and_bin_counts(
     n_threads = std::max(1, omp_get_max_threads());
 #endif
     std::vector<std::vector<int64_t>> tl_bins(n_threads, std::vector<int64_t>(n_bins, 0));
+    (void)n_cells;
     (void)cell_gc_sums;
 
 #ifdef _OPENMP
@@ -1152,7 +1153,6 @@ int64_t intaglio_shard_gc_and_bin_counts(
         for (int64_t i = 0; i < n_frags; ++i) {
             int32_t s = frags_3col[3 * i];
             int32_t e = frags_3col[3 * i + 1];
-            int32_t cell = frags_3col[3 * i + 2];
             int32_t mid = s + ((e - s) >> 1);
             int32_t b = mid / leaf_bp;
             if (b >= 0 && b < n_bins) {
@@ -2287,7 +2287,9 @@ static void read_bgzf(
     if (cuts.back() != bl.size()) cuts.push_back(bl.size());
     res.parts.resize(cuts.size() - 1);
 
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic)
+#endif
     for (size_t q = 0; q < res.parts.size(); ++q) {
         auto& part = res.parts[q];
         try {
@@ -2318,7 +2320,7 @@ static void read_bgzf(
                 used += b.total;
             }
             part.records.reserve(bytes / 48 + 16);
-            Parser parse{bc, chrom, sizes};
+            Parser parse{bc, chrom, sizes, {}};
             const char* cur = buf.get();
             const char* end = cur + used;
             const char* nl = static_cast<const char*>(std::memchr(cur, '\n', static_cast<size_t>(end - cur)));
@@ -2342,13 +2344,13 @@ static void read_bgzf(
         if (!part.error.empty()) throw std::runtime_error(part.error);
         carry += part.prefix;
         if (!part.no_break) {
-            Parser boundary{bc, chrom, sizes};
+            Parser boundary{bc, chrom, sizes, {}};
             boundary.line(part, carry.data(), carry.data() + carry.size());
             carry = part.suffix;
         }
     }
     if (!carry.empty()) {
-        Parser last{bc, chrom, sizes};
+        Parser last{bc, chrom, sizes, {}};
         last.line(res.parts.back(), carry.data(), carry.data() + carry.size());
     }
     for (auto& part : res.parts) {
@@ -2377,7 +2379,9 @@ static void bin_bgzf(Result& r, I leaf_bp, I min_leaf_count) {
     r.begin.resize(static_cast<size_t>(n + 1));
     r.cell_depth.resize(static_cast<size_t>(n));
 
+#ifdef _OPENMP
     #pragma omp parallel
+#endif
     {
 #ifdef _OPENMP
         const int id = omp_get_thread_num(), nw = omp_get_num_threads();
@@ -2392,12 +2396,16 @@ static void bin_bgzf(Result& r, I leaf_bp, I min_leaf_count) {
                 I col = static_cast<I>(bstart[static_cast<size_t>(v[0])] + v[1] / leaf_bp);
                 ++local[v[2]];
                 v[1] = col;
+#ifdef _OPENMP
                 #pragma omp atomic update
+#endif
                 tot[static_cast<size_t>(col)]++;
             }
         }
+#ifdef _OPENMP
         #pragma omp barrier
         #pragma omp single
+#endif
         {
             L offset = 0;
             for (L i = 0; i < n; ++i) {
@@ -2433,7 +2441,9 @@ static void bin_bgzf(Result& r, I leaf_bp, I min_leaf_count) {
     r.leaves = static_cast<L>(r.chrom.size());
     r.ptr.resize(static_cast<size_t>(n + 1));
     r.ptr[0] = 0;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 4)
+#endif
     for (L i = 0; i < n; ++i) {
         auto a = r.mids.begin() + r.begin[static_cast<size_t>(i)];
         auto b = r.mids.begin() + r.begin[static_cast<size_t>(i + 1)];
@@ -2499,7 +2509,9 @@ void intaglio_bgzf_copy_events(
     std::copy(r->chrom.begin(), r->chrom.end(), chrom);
     std::copy(r->start.begin(), r->start.end(), start);
     std::copy(r->cell_depth.begin(), r->cell_depth.end(), cell_depth);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 4)
+#endif
     for (int64_t i = 0; i < r->n; ++i) {
         int64_t h = rp[i];
         int64_t b0 = r->begin[static_cast<size_t>(i)];
@@ -2526,7 +2538,9 @@ void intaglio_bgzf_copy_events_f32(
     std::copy(r->chrom.begin(), r->chrom.end(), chrom);
     std::copy(r->start.begin(), r->start.end(), start);
     std::copy(r->cell_depth.begin(), r->cell_depth.end(), cell_depth);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 4)
+#endif
     for (int64_t i = 0; i < r->n; ++i) {
         int64_t h = rp[i];
         int64_t b0 = r->begin[static_cast<size_t>(i)];
@@ -3592,3 +3606,4 @@ int32_t intaglio_bh_and_grenander_f32(
 } // extern "C"
 
 #include "intaglio_aj2.hpp"
+#include "intaglio_aligner_api.hpp"

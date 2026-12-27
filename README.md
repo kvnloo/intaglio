@@ -1,4 +1,4 @@
-# INTAGLIO v0.15.2
+# INTAGLIO v0.15.3
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -17,6 +17,25 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
 
+## What's new in v0.15.3
+
+**Native C++20/OpenMP FASTQ-to-Fragments scATAC, Multiome, and bulk ATAC aligner replacing `chromap` (`build_index`, `inspect_index`, `detect_stream_roles`, `detect_chemistry`, `align_fastqs`, `from_fastqs`).** Uses a compact memory-mapped strand-symmetric open-syncmer genome index (`.iidx`, inline singletons + 2-bit packed reference + automatic cross-species mitochondrial/organelle tagging), in-flight blind stream-role and barcode chemistry detection with bundled lossless 10x whitelists (`atac_737K-arc-v1` and `737K-cratac-v1`, 18.3 KB total, handling spacers, adapter tails, per-read mixed multi-layouts, and combinatorial linkers with zero FASTQ rewriting), bit-parallel short-NFR overlap trimming, Myers semi-global alignment, exact Tn5 +4/-5 shifting, deterministic parallel PCR deduplication, native parallel BGZF `fragments.tsv.gz` output, and zero-copy `from_fastqs()` streaming straight into a `ChromatinDataset`.
+
+| Head-to-head Google Spot CPU benchmark (16 threads, local SSD) | chromap 0.3.2-r518 | INTAGLIO v0.15.3 | Delta / Ratio |
+|---|---:|---:|---|
+| Full hg38 index build time (s) | 189.6 | **48.2** | 3.93x faster |
+| Full hg38 index size (GiB) | 11.691 | **3.348** | 3.49x smaller |
+| Full hg38 index build peak RSS (GiB) | 26.09 | **4.28** | 6.09x less RAM |
+| hg38 50 bp 1M exact F1 | 0.9455 | **0.9472** | +0.17 pp (recall 0.9032 vs 0.8969, precision 0.9956 vs 0.9996, variant recall 0.8945 vs 0.8799) |
+| hg38 50 bp 1M wall time (s) | 20.78 | **4.19** | 4.96x faster |
+| hg38 50 bp 1M peak RSS (GiB) | 18.96 | **3.58** | 5.30x less RAM |
+| hg38 35 bp 250k exact F1 | 0.9035 | **0.9331** | +2.95 pp (8.66x faster) |
+| hg38 100 bp 250k exact F1 | 0.9480 | **0.9583** | +1.03 pp (6.97x faster) |
+| Real SRA SRR37114132 (4.0M pairs) wall time (s) | 40.57 | **28.11** | 1.44x faster (zero wrapper; +101,953 unique fragments) |
+| Real SRA SRR37114132 (4.0M pairs) peak RSS (GiB) | 19.29 | **3.41** | 5.66x less RAM (zero-copy from_fastqs 33.65 s, 3.39 GiB) |
+
+- **Null calibration, invariance & exact downstream parity:** Returns 0 fragments on 100,000 random hg38 decoy pairs, bit-exact SHA-256 invariance across 1 vs 4 threads and read-order shuffles (both whitelist and passthrough modes; 0.999007 R1/R2 swap Jaccard across 20,000 hg38 pairs), exact 64-bit coordinate fidelity past 2^31 and 2^32 bp single contigs, exact 0.0 bit parity with v0.15.2 across Buenrostro, PBMC 3k, gene activity, and bulk K562 chr22, and 0 false calls across all 5 null classes; also validates binary `.iidx`/`.iwl` headers strictly, refreshes `_ThreadpoolController()` dynamically in `_single_thread_blas()`, adds a concise read-only `IntaglioEmbedding.__repr__()` / `opk_W` view, and remaps shard cell indices when `from_fastqs(min_frags_per_cell > 1)` filters cells.
+
 ## What's new in v0.15.2
 
 **2.6x to 6.0x lower peak RAM on dense 256-bp raw-tile genomes and ultra-high-rank atlases at exact 0.0 embedding bit parity.** Streams large block eigensolves (`k_b > 32`) inside `_deterministic_block_qve_edge()` and `block_eigs_gpu()` in bounded 64 MiB chunks, replaces the monolithic `O(P x D)` `float64` OPK buffer with streaming `W_buf`-free C++20/OpenMP kernels (`Z_A = Z_eff @ A_mat` projection directly into compact per-row symmetric `int16`), stores `IntaglioEmbedding` OPK weights compactly in `int16` (preserving full backward compatibility for `emb.opk_W` and legacy `.npz` files), streams `save(opk_precision="int8")` and `compute_same_state_log_bf_knn()` in bounded row chunks, executes `transform()` directly on compact `int16` weights without allocating a `float64` weight copy, and advises the OS (`MADV_DONTNEED`) to retire read-once chromosome shard memmaps.
@@ -33,7 +52,7 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 | BMMC 69k end-to-end CPU wall (s) | 54.74 | **54.72** | -0.02 s (exact 0.0 Z & transform diff) |
 | Cusanovich 45k end-to-end CPU wall (s) | 187.43 | **187.17** | -0.26 s (exact 0.0 Z & transform diff) |
 
-- **Exact 0.0 parity & lifecycle hardening:** Matches v0.15.1 bit-for-bit on `fit_embedding()` (`max |dZ| = 0.0` across PBMC 10k, PBMC 3k, Buenrostro, BMMC 69k CPU & L4 GPU, and Cusanovich 45k), bulk K562 elements (`0.0`), and gene activity (`0.0`); keeps 0 false calls across all 5 null classes on both CPU and zero-CuPy NVIDIA L4 GPU; adds deterministic `base.pk.close()` cleanup in `_fit_component`, PID fork guard in `_CudaDriver.free()`, and 64-bit `(end[i] - 1)` widening in `intaglio_count_lengths` (14 open constants unchanged).
+- **Exact 0.0 parity & lifecycle hardening:** Matches v0.15.1 bit-for-bit on `fit_embedding()` (`max |dZ|` = 0.0 across PBMC 10k, PBMC 3k, Buenrostro, BMMC 69k CPU & L4 GPU, and Cusanovich 45k), bulk K562 elements (0.0), and gene activity (0.0); keeps 0 false calls across all 5 null classes on both CPU and zero-CuPy NVIDIA L4 GPU; adds deterministic `base.pk.close()` cleanup in `_fit_component`, PID fork guard in `_CudaDriver.free()`, and 64-bit `(end[i] - 1)` widening in `intaglio_count_lengths` (14 open constants unchanged).
 
 ## What's new in v0.15.1
 
@@ -763,7 +782,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.15.2},
+  version = {0.15.3},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

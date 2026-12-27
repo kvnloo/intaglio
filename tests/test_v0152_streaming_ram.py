@@ -110,7 +110,12 @@ def test_v0152_streaming_opk_exact_parity_compact_int16_and_legacy_load(tmp_path
         opk_W=None, opk_b=b_st, _opk_W_q16=wq16, _opk_W_scale=wsc,
     )
     assert emb.__dict__.get("_opk_W_dense") is None
-    assert np.array_equal(emb.opk_W, W_st)
+    r_str = repr(emb)
+    assert "opk_W=q16" in r_str and emb.__dict__.get("_opk_W_dense") is None
+    w_view = emb.opk_W
+    assert np.array_equal(w_view, W_st) and not w_view.flags.writeable
+    with pytest.raises(ValueError):
+        w_view[0, 0] = 0.0
     Z_tr_q16 = emb.transform(X)
 
     # Compare against explicit float32 dense opk_W setter path

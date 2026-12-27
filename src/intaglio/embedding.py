@@ -217,7 +217,7 @@ def _fit_compact_opk_transform_q16(
         # Guard against late VRAM OOM on high-k* runs: fall back cleanly to W_buf-free streaming CPU OPK.
         try:
             free_vram, _ = _gpu_tape.drv.mem_info(target_ctx=_gpu_tape.ctx_ptr)
-            need_opk = _wbuf_bytes + (int(n_b) * int(P) * 8 if n_b > 1 else 0) + int(n_c) * int(D) * 16 + (128 << 20)
+            need_opk = _wbuf_bytes + 24 * int(P) + (int(n_b) * int(P) * 8 if n_b > 1 else 0) + int(n_c) * int(D) * 16 + (128 << 20)
             if int(free_vram) < need_opk:
                 _use_gpu_opk = False
         except Exception:
@@ -506,6 +506,15 @@ class IntaglioEmbedding:
         if isinstance(self.__dict__.get("_opk_W_dense"), property):
             self._opk_W_dense = None
 
+    def __repr__(self) -> str:
+        """Concise summary that never materializes dense float32 opk_W from compact int16 storage."""
+        n_cells, dim = self.embedding.shape if self.embedding.ndim == 2 else (len(self.embedding), 0)
+        w_tag = "q16" if self._opk_W_q16 is not None else ("dense" if self._opk_W_dense is not None else "none")
+        return (
+            f"IntaglioEmbedding(n_cells={n_cells}, dim={dim}, k_star={self.k_star}, "
+            f"n_selected_features={self.n_selected_features}, backend={self.backend!r}, opk_W={w_tag})"
+        )
+
     @property
     def opk_W(self) -> Optional[np.ndarray]:
         dense = self.__dict__.get("_opk_W_dense")
@@ -514,7 +523,9 @@ class IntaglioEmbedding:
         q16 = self._opk_W_q16
         sc = self._opk_W_scale
         if q16 is not None and sc is not None:
-            return (q16.astype(np.float32) * sc[:, None]).astype(np.float32)
+            out = (q16.astype(np.float32) * sc[:, None]).astype(np.float32)
+            out.flags.writeable = False
+            return out
         return None
 
     @opk_W.setter

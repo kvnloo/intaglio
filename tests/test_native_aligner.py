@@ -1,0 +1,605 @@
+"""Comprehensive tests for INTAGLIO native C++20/OpenMP FASTQ-to-Fragments ATAC aligner."""
+from __future__ import annotations
+
+import gzip
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import intaglio
+from intaglio.aligner import (
+    _default_whitelists,
+    align_fastqs,
+    build_index,
+    detect_chemistry,
+    detect_stream_roles,
+    from_fastqs,
+    inspect_index,
+)
+
+_RC_TRANS = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+NEXTERA_ME = "CTGTCTCTTATACACATCT"
+
+
+def _rc(s: str) -> str:
+    return s.translate(_RC_TRANS)[::-1]
+
+
+def _load_wl_sample(which: str, n: int = 200) -> list[str]:
+    """Decode first n barcodes from bundled lossless .iwl.gz whitelist."""
+    import struct
+    pairs = dict(_default_whitelists())
+    raw = gzip.decompress(Path(pairs[which]).read_bytes())
+    magic, klen, n_bc = struct.unpack_from("<4sII", raw, 0)
+    assert magic == b"IWL1" and klen == 16
+    pos = 12
+    prev = 0
+    out = []
+    bases = "ACGT"
+    step = max(1, n_bc // n)
+    for i in range(n_bc):
+        d = 0
+        sh = 0
+        while True:
+            b = raw[pos]; pos += 1
+            d |= (b & 0x7F) << sh
+            if not (b & 0x80):
+                break
+            sh += 7
+        prev += d
+        if i % step == 0 and len(out) < n:
+            out.append("".join(bases[(prev >> (2 * (15 - j))) & 3] for j in range(16)))
+    return out
+
+
+def _write_fastq(path: Path, seqs: list[str], quals: list[str] | None = None, gz: bool = True) -> Path:
+    opener = gzip.open if gz else open
+    with opener(path, "wt", encoding="ascii") as fh:
+        for i, s in enumerate(seqs):
+            q = quals[i] if quals is not None else ("I" * len(s))
+            fh.write(f"@r{i}\n{s}\n+\n{q}\n")
+    return path
+
+
+def _make_synth_genome(tmp_path: Path, seed: int = 42) -> tuple[Path, dict[str, str]]:
+    rng = np.random.default_rng(seed)
+    bases = np.array(list("ACGT"))
+    # chr1 (120 kb) + chr2 (80 kb) with a duplicated 2 kb paralog block for multi-mapper testing + macaque mito NC_005943.1 + NUMT
+    c1 = "".join(bases[rng.integers(0, 4, size=120_000)])
+    dup_block = c1[50_000:52_000]
+    c1 = c1[:80_000] + dup_block + c1[82_000:]  # exact 2 kb repeat inside chr1
+    c1 = c1[:30_000] + ("N" * 500) + c1[30_500:]  # N-gap
+    c2 = "".join(bases[rng.integers(0, 4, size=80_000)])
+    mito = "".join(bases[rng.integers(0, 4, size=16_569)])
+    numt = "".join(bases[rng.integers(0, 4, size=12_000)])
+    fa = tmp_path / "synth.fa"
+    with open(fa, "w", encoding="ascii") as fh:
+        fh.write(f">chr1 synthetic chromosome 1\n{c1}\n")
+        fh.write(f">chr2 synthetic chromosome 2\n{c2}\n")
+        fh.write(f">NC_005943.1 Macaca mulatta mitochondrion, complete genome\n{mito}\n")
+        fh.write(f">chrUn_numt1 nuclear mitochondrial insertion\n{numt}\n")
+    return fa, {"chr1": c1, "chr2": c2, "NC_005943.1": mito, "chrUn_numt1": numt}
+
+
+def _simulate_atac_pair(seq: str, start: int, end: int, read_len: int, rng: np.random.Generator, n_snp: int = 0, indel: int = 0) -> tuple[str, str]:
+    frag = seq[start:end]
+    flen = len(frag)
+    # R1 from 5' + strand, R2 from 5' - strand (RC); add Nextera ME read-through if flen < read_len!
+    if flen >= read_len:
+        r1 = frag[:read_len]
+        r2 = _rc(frag[flen - read_len:])
+    else:
+        pad = (NEXTERA_ME * 4)[: read_len - flen]
+        r1 = frag + pad
+        r2 = _rc(frag) + pad
+
+    def mutate(s: str, snps: int, ind: int) -> str:
+        arr = list(s)
+        if ind > 0 and len(arr) > 20:
+            p = len(arr) // 2
+            arr = arr[:p] + ["A"] * ind + arr[p : len(arr) - ind]
+        elif ind < 0 and len(arr) > 20:
+            p = len(arr) // 2
+            arr = arr[:p] + arr[p - ind :] + ["C"] * (-ind)
+        for _ in range(snps):
+            p = int(rng.integers(3, min(len(arr), flen) - 3))
+            choices = [b for b in "ACGT" if b != arr[p]]
+            arr[p] = choices[int(rng.integers(0, 3))]
+        return "".join(arr[:read_len])
+
+    if n_snp > 0 or indel != 0:
+        r1 = mutate(r1, n_snp, indel)
+    return r1, r2
+
+
+def test_index_build_inspect_and_organelle_detection(tmp_path: Path):
+    fa, seqs = _make_synth_genome(tmp_path)
+    idx_p = tmp_path / "synth.iidx"
+    st = build_index(fa, idx_p, threads=2)
+    assert st["k"] == 13
+    assert st["s"] == 7
+    assert st["t"] == 3
+    assert st["n_contigs"] == 4
+    assert st["n_organelle_contigs"] == 1
+    assert st["n_entries"] > 10_000
+
+    info = inspect_index(idx_p)
+    org_map = {c["name"]: c["is_organelle"] for c in info["contigs"]}
+    assert org_map["chr1"] is False
+    assert org_map["chr2"] is False
+    assert org_map["NC_005943.1"] is True
+    assert org_map["chrUn_numt1"] is False  # NUMT must NOT be flagged as organelle!
+
+    # Thread-count bit-exact index determinism (1 thread vs 4 threads)
+    idx_1 = tmp_path / "synth_t1.iidx"
+    idx_4 = tmp_path / "synth_t4.iidx"
+    build_index(fa, idx_1, threads=1)
+    build_index(fa, idx_4, threads=4)
+    assert idx_1.read_bytes() == idx_4.read_bytes()
+
+
+def test_all_sra_chemistry_torture_modes(tmp_path: Path):
+    rng = np.random.default_rng(7)
+    arc_bcs = _load_wl_sample("atac_737K-arc-v1", 200)
+    cr_bcs = _load_wl_sample("737K-cratac-v1", 200)
+
+    # 1. Illumina 24-bp Multiome with mixed CAGACGCG + GGGGGGGG dark cycle (SRR37462512)
+    s_ill = [("GGGGGGGG" if i % 3 == 0 else "CAGACGCG") + _rc(arc_bcs[i % 100]) for i in range(600)]
+    c1 = detect_chemistry(_write_fastq(tmp_path / "ill.fq.gz", s_ill))
+    assert c1["mode"] == "s8_24_rc"
+    assert c1["whitelist_name"] == "atac_737K-arc-v1"
+    assert c1["on_wl_exact_frac"] > 0.99
+
+    # 2. MGI / AVITI 24-bp suffix spacer CGCGTCTG (SRR34870492 / SRR37114132)
+    s_mgi = [arc_bcs[i % 100] + "CGCGTCTG" for i in range(600)]
+    c2 = detect_chemistry(_write_fastq(tmp_path / "mgi.fq.gz", s_mgi))
+    assert c2["mode"] == "s0_16_fwd"
+    assert c2["whitelist_name"] == "atac_737K-arc-v1"
+
+    # 3. 24-bp standalone scATAC with GTGTAGAT adapter tail (SRR30006479)
+    s_cr = [cr_bcs[i % 100] + "GTGTAGAT" for i in range(600)]
+    c3 = detect_chemistry(_write_fastq(tmp_path / "cr.fq.gz", s_cr))
+    assert c3["mode"] == "s0_16_fwd"
+    assert c3["whitelist_name"] == "737K-cratac-v1"
+
+    # 4. 30-bp leading prefix + spacer (ATCTCG + CAGACGCG + 16bp RC)
+    s_30 = ["ATCTCGCAGACGCG" + _rc(arc_bcs[i % 100]) for i in range(600)]
+    c4 = detect_chemistry(_write_fastq(tmp_path / "p30.fq.gz", s_30))
+    assert c4["mode"] == "s14_30_rc"
+    assert c4["whitelist_name"] == "atac_737K-arc-v1"
+
+    # 5. HARD MIXED TWO-LAYOUT FILE (SRR35319940: 40% AAAAAAAA+16bp RC + 60% 16bp RC+GTGTAGAT!)
+    s_mix = []
+    for i in range(1000):
+        bc = cr_bcs[i % 150]
+        if i % 5 < 2:
+            s_mix.append("AAAAAAAA" + _rc(bc))
+        else:
+            s_mix.append(_rc(bc) + "GTGTAGAT")
+    c5 = detect_chemistry(_write_fastq(tmp_path / "mix.fq.gz", s_mix))
+    assert c5["mode"].startswith("multi_layout:")
+    assert len(c5["layouts"]) == 2
+    assert c5["on_wl_exact_frac"] > 0.99
+
+    # 6. 40-bp combinatorial linkers (PRJNA1245282: 10bp + GGGAC + 10bp + GTCAG + 10bp with 3% linker errors)
+    bases = np.array(list("ACGT"))
+    s_comb = []
+    for i in range(600):
+        b1 = "".join(bases[rng.integers(0, 4, size=10)])
+        b2 = "".join(bases[rng.integers(0, 4, size=10)])
+        b3 = "".join(bases[rng.integers(0, 4, size=10)])
+        lk1 = "GGAAC" if i % 30 == 0 else "GGGAC"
+        lk2 = "GTTAG" if i % 35 == 0 else "GTCAG"
+        s_comb.append(b1 + lk1 + b2 + lk2 + b3)
+    c6 = detect_chemistry(_write_fastq(tmp_path / "comb.fq.gz", s_comb))
+    assert c6["mode"] == "combinatorial_delinked"
+    assert c6["effective_bc_len"] == 30
+    assert c6["var_spans"] == [[0, 10], [15, 25], [30, 40]]
+
+    # 7. 8-bp truncated barcode guard (PRJNA1259014)
+    s_trunc = ["".join(bases[rng.integers(0, 4, size=8)]) for _ in range(400)]
+    c7 = detect_chemistry(_write_fastq(tmp_path / "trunc.fq.gz", s_trunc))
+    assert c7["is_truncated"] is True
+
+
+@pytest.mark.parametrize("read_len", [35, 50, 75, 100])
+def test_ground_truth_accuracy_short_nfr_snps_indels_and_multimappers(tmp_path: Path, read_len: int):
+    rng = np.random.default_rng(100 + read_len)
+    fa, seqs = _make_synth_genome(tmp_path)
+    idx_p = tmp_path / "g.iidx"
+    build_index(fa, idx_p, threads=2)
+    arc_bcs = _load_wl_sample("atac_737K-arc-v1", 20)
+
+    r1s, r2s, cbs = [], [], []
+    truth_unique = {}  # (chrom, start+4, end-5, bc) -> copy_count
+    # Clean unique fragments (normal + short NFR 32..55bp + 1 SNP + 1-bp indel + PCR duplicates)
+    for i in range(400):
+        chrom = "chr1" if i % 2 == 0 else "chr2"
+        seq = seqs[chrom]
+        # Avoid N-gap [30000..30500] and duplicated paralog [50000..52000] & [80000..82000]
+        if chrom == "chr1":
+            st = int(rng.integers(1000, 28_000))
+        else:
+            st = int(rng.integers(1000, 75_000))
+        if i % 5 == 0:
+            flen = int(rng.integers(32, 56))   # Short NFR overlapping fragment (with Nextera read-through!)
+        else:
+            flen = int(rng.integers(80, 450))
+        en = st + flen
+        n_snp = 1 if (i % 7 == 0 and flen >= 40) else 0
+        indel = 1 if (i % 13 == 0 and flen >= read_len + 10) else 0
+        r1, r2 = _simulate_atac_pair(seq, st, en, read_len, rng, n_snp=n_snp, indel=indel)
+        bc = arc_bcs[i % 10]
+        # Encode as 24-bp Illumina Multiome with 1-bp error on 10% of barcodes!
+        raw_bc = _rc(bc)
+        if i % 10 == 0:
+            alt = [b for b in "ACGT" if b != raw_bc[5]][0]
+            raw_bc = raw_bc[:5] + alt + raw_bc[6:]
+        cb_seq = ("GGGGGGGG" if i % 4 == 0 else "CAGACGCG") + raw_bc
+
+        copies = 2 if i % 6 == 0 else 1
+        for _ in range(copies):
+            r1s.append(r1); r2s.append(r2); cbs.append(cb_seq)
+        key = (chrom, st + 4, en - 5, bc)
+        truth_unique[key] = truth_unique.get(key, 0) + copies
+
+    # Add 50 true multi-mappers inside the exact 2 kb duplicated region [50200..51800] (must be filtered at min_mapq=30!)
+    for i in range(50):
+        st = int(rng.integers(50_200, 51_400))
+        r1, r2 = _simulate_atac_pair(seqs["chr1"], st, st + 150, read_len, rng)
+        r1s.append(r1); r2s.append(r2); cbs.append("CAGACGCG" + _rc(arc_bcs[0]))
+
+    p1 = _write_fastq(tmp_path / f"r1_{read_len}.fq.gz", r1s)
+    p2 = _write_fastq(tmp_path / f"r2_{read_len}.fq.gz", r2s)
+    pc = _write_fastq(tmp_path / f"cb_{read_len}.fq.gz", cbs)
+    out_frag = tmp_path / f"frags_{read_len}.tsv.gz"
+
+    meta = align_fastqs(p1, p2, idx_p, cb=pc, out_fragments=out_frag, threads=2)
+    assert meta["chemistry"]["mode"] == "s8_24_rc"
+    assert meta["bc_corrected_pairs"] > 0
+
+    called = {}
+    with gzip.open(out_frag, "rt", encoding="ascii") as fh:
+        for line in fh:
+            c, s, e, bc, cnt = line.rstrip("\n").split("\t")
+            called[(c, int(s), int(e), bc)] = int(cnt)
+
+    # Zero multi-mappers inside the exact 2 kb duplicated blocks [50000..52000] & [80000..82000]
+    mm_leaks = sum(1 for (c, s, e, _) in called if c == "chr1" and ((50_000 <= s <= 52_000) or (80_000 <= s <= 82_000)))
+    assert mm_leaks == 0
+
+    # Exact coordinate & barcode precision/recall
+    tp = sum(1 for k in called if k in truth_unique)
+    prec = tp / max(1, len(called))
+    rec = tp / max(1, len(truth_unique))
+    assert prec >= 0.99, f"read_len={read_len}: precision={prec:.4f}"
+    assert rec >= 0.96, f"read_len={read_len}: recall={rec:.4f}"
+
+    # Verify exact PCR copy counts on matched fragments
+    exact_cnt = sum(1 for k, v in called.items() if k in truth_unique and truth_unique[k] == v)
+    assert exact_cnt == tp
+
+
+def test_five_null_and_invariance_classes_plus_zero_copy_from_fastqs(tmp_path: Path):
+    rng = np.random.default_rng(2026)
+    fa, seqs = _make_synth_genome(tmp_path)
+    idx_p = tmp_path / "null.iidx"
+    build_index(fa, idx_p, threads=2)
+    cr_bcs = _load_wl_sample("737K-cratac-v1", 20)
+
+    # Null 1: Pure random decoy DNA reads -> 0 false fragments!
+    bases = np.array(list("ACGT"))
+    nr1 = ["".join(bases[rng.integers(0, 4, size=50)]) for _ in range(500)]
+    nr2 = ["".join(bases[rng.integers(0, 4, size=50)]) for _ in range(500)]
+    null_meta = align_fastqs(
+        _write_fastq(tmp_path / "null1.fq.gz", nr1),
+        _write_fastq(tmp_path / "null2.fq.gz", nr2),
+        idx_p,
+        out_fragments=tmp_path / "null_frags.tsv.gz",
+        threads=2,
+    )
+    assert null_meta["unique_fragments"] == 0
+
+    # Build a mixed two-layout scATAC dataset (simulating SRR35319940!) for invariance & zero-copy tests
+    r1s, r2s, cbs = [], [], []
+    for i in range(600):
+        chrom = "chr1" if i % 2 == 0 else "chr2"
+        st = int(rng.integers(2000, 25_000))
+        flen = int(rng.integers(60, 300))
+        r1, r2 = _simulate_atac_pair(seqs[chrom], st, st + flen, 50, rng)
+        bc = cr_bcs[i % 12]
+        # Mixed two-layout CB file!
+        cb = ("AAAAAAAA" + _rc(bc)) if (i % 2 == 0) else (_rc(bc) + "GTGTAGAT")
+        r1s.append(r1); r2s.append(r2); cbs.append(cb)
+
+    p1 = _write_fastq(tmp_path / "a1.fq.gz", r1s)
+    p2 = _write_fastq(tmp_path / "a2.fq.gz", r2s)
+    pc = _write_fastq(tmp_path / "ac.fq.gz", cbs)
+
+    # Test blind stream-role detection on scrambled order [cb, r2, r1]!
+    roles = detect_stream_roles([pc, p2, p1], idx_p)
+    assert roles["cb"] == str(pc)
+    assert {roles["r1"], roles["r2"]} == {str(p1), str(p2)}
+
+    # Base run (threads=1)
+    f_t1 = tmp_path / "t1.tsv.gz"
+    m_t1 = align_fastqs(p1, p2, idx_p, cb=pc, out_fragments=f_t1, threads=1)
+    assert m_t1["chemistry"]["mode"].startswith("multi_layout:")
+    assert m_t1["unique_fragments"] >= 580
+
+    # Invariance 2: Multi-thread bit-exact determinism (threads=1 vs threads=4)
+    f_t4 = tmp_path / "t4.tsv.gz"
+    align_fastqs(p1, p2, idx_p, cb=pc, out_fragments=f_t4, threads=4)
+    assert gzip.decompress(f_t1.read_bytes()) == gzip.decompress(f_t4.read_bytes())
+
+    # Invariance 3: R1 <-> R2 mate swap symmetry -> identical fragments!
+    f_swap = tmp_path / "swap.tsv.gz"
+    align_fastqs(p2, p1, idx_p, cb=pc, out_fragments=f_swap, threads=2)
+    assert gzip.decompress(f_t1.read_bytes()) == gzip.decompress(f_swap.read_bytes())
+
+    # Invariance 4: Read-order permutation invariance -> identical fragments!
+    perm = rng.permutation(len(r1s))
+    ps1 = _write_fastq(tmp_path / "s1.fq.gz", [r1s[i] for i in perm])
+    ps2 = _write_fastq(tmp_path / "s2.fq.gz", [r2s[i] for i in perm])
+    psc = _write_fastq(tmp_path / "sc.fq.gz", [cbs[i] for i in perm])
+    f_shuf = tmp_path / "shuf.tsv.gz"
+    align_fastqs(ps1, ps2, idx_p, cb=psc, out_fragments=f_shuf, threads=2)
+    assert gzip.decompress(f_t1.read_bytes()) == gzip.decompress(f_shuf.read_bytes())
+
+    # Zero-copy from_fastqs() direct ChromatinDataset + Intaglio.from_fastqs() end-to-end!
+    ds = from_fastqs([pc, p2, p1], index_path=idx_p, min_leaf_count=1, threads=2)
+    assert ds.X_leaf.shape[0] == 12
+    assert int(ds.cell_nfrag.sum()) == m_t1["unique_fragments"]
+    assert ds.cell_gc_moments is not None and ds.cell_gc_moments.shape == (12, 4)
+    assert np.all((ds.leaf_gc >= 0.0) & (ds.leaf_gc <= 1.0))
+
+    # High-level Intaglio API
+    eng = intaglio.Intaglio()
+    ds2 = eng.from_fastqs(p1, p2, idx_p, cb=pc, min_leaf_count=1, threads=2)
+    assert int(ds2.cell_nfrag.sum()) == m_t1["unique_fragments"]
+
+def test_fastq_compression_parity_plain_gz1_gz9_multimember_bgzf(tmp_path: Path):
+    """align_fastqs() and from_fastqs() produce bit-identical fragments across plain, gzip -1, gzip -9, and multi-member BGZF."""
+    import struct, zlib
+
+    rng = np.random.default_rng(232)
+    fa, seqs = _make_synth_genome(tmp_path)
+    idx_p = tmp_path / "td232a.iidx"
+    build_index(fa, idx_p, threads=2)
+    arc_bcs = _load_wl_sample("atac_737K-arc-v1", 10)
+
+    r1s, r2s, cbs = [], [], []
+    for i in range(300):
+        chrom = "chr1" if i % 2 == 0 else "chr2"
+        st = int(rng.integers(2000, 25_000))
+        flen = int(rng.integers(55, 250))
+        r1, r2 = _simulate_atac_pair(seqs[chrom], st, st + flen, 50, rng)
+        r1s.append(r1); r2s.append(r2); cbs.append("CAGACGCG" + _rc(arc_bcs[i % 10]))
+
+    def make_text(seq_list: list[str]) -> bytes:
+        return "".join(f"@r{i}\n{s}\n+\n{'I' * len(s)}\n" for i, s in enumerate(seq_list)).encode("ascii")
+
+    def write_multimember_bgzf(path: Path, payload: bytes, chunk: int = 4096) -> Path:
+        eof = bytes([
+            0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 6, 0, 0x42, 0x43, 2, 0,
+            0x1b, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        with open(path, "wb") as out:
+            for off in range(0, len(payload), chunk):
+                blk = payload[off : off + chunk]
+                co = zlib.compressobj(level=3, method=zlib.DEFLATED, wbits=-15)
+                cd = co.compress(blk) + co.flush()
+                bsize = 18 + len(cd) + 8 - 1
+                hdr = bytes([0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 6, 0, 0x42, 0x43, 2, 0]) + struct.pack("<H", bsize)
+                ftr = struct.pack("<II", zlib.crc32(blk) & 0xFFFFFFFF, len(blk))
+                out.write(hdr + cd + ftr)
+            out.write(eof)
+        return path
+
+    b1, b2, bc = make_text(r1s), make_text(r2s), make_text(cbs)
+    variants = {}
+    # Plain uncompressed
+    p_r1, p_r2, p_cb = tmp_path / "plain_r1.fq", tmp_path / "plain_r2.fq", tmp_path / "plain_cb.fq"
+    p_r1.write_bytes(b1); p_r2.write_bytes(b2); p_cb.write_bytes(bc)
+    variants["plain"] = (p_r1, p_r2, p_cb)
+    # gzip -1 and gzip -9
+    for lvl in (1, 9):
+        g1, g2, gc = tmp_path / f"g{lvl}_r1.fq.gz", tmp_path / f"g{lvl}_r2.fq.gz", tmp_path / f"g{lvl}_cb.fq.gz"
+        with gzip.open(g1, "wb", compresslevel=lvl) as f: f.write(b1)
+        with gzip.open(g2, "wb", compresslevel=lvl) as f: f.write(b2)
+        with gzip.open(gc, "wb", compresslevel=lvl) as f: f.write(bc)
+        variants[f"gz{lvl}"] = (g1, g2, gc)
+    # Multi-member BGZF
+    variants["bgzf"] = (
+        write_multimember_bgzf(tmp_path / "bgzf_r1.fq.gz", b1),
+        write_multimember_bgzf(tmp_path / "bgzf_r2.fq.gz", b2),
+        write_multimember_bgzf(tmp_path / "bgzf_cb.fq.gz", bc),
+    )
+
+    ref_tsv = None
+    ref_x = None
+    for name, (f1, f2, fc) in variants.items():
+        out_f = tmp_path / f"out_{name}.tsv.gz"
+        align_fastqs(f1, f2, idx_p, cb=fc, out_fragments=out_f, threads=2)
+        tsv = gzip.decompress(out_f.read_bytes())
+        ds = from_fastqs(f1, f2, idx_p, cb=fc, min_leaf_count=1, threads=2)
+        if ref_tsv is None:
+            ref_tsv = tsv
+            ref_x = ds.X_leaf.toarray()
+            assert len(ref_tsv) > 5000
+        else:
+            assert tsv == ref_tsv, f"align_fastqs mismatch on {name} vs plain!"
+            assert np.array_equal(ds.X_leaf.toarray(), ref_x), f"from_fastqs mismatch on {name} vs plain!"
+
+def test_midstream_concatenated_layout_switch_rescue(tmp_path: Path):
+    """Verify automatic mid-stream layout discovery when a concatenated SRA file switches layouts after >65,536 reads!"""
+    rng = np.random.default_rng(1322323)
+    fa, seqs = _make_synth_genome(tmp_path)
+    idx_p = tmp_path / "mid.iidx"
+    build_index(fa, idx_p, threads=2)
+    cr_bcs = _load_wl_sample("737K-cratac-v1", 20)
+
+    # First 70,000 reads (> initial 50,000 probe AND > 65,536 batch 1): Layout A (s0_16_rc + GTGTAGAT)
+    # Next 5,000 reads (batch 2): Layout B (AAAAAAAA + s8_24_rc) — simulating concatenated PRJNA1322323!
+    r1s, r2s, cbs = [], [], []
+    # Reuse 50 real simulated pairs cyclically so generation takes <0.1s!
+    pool = []
+    for i in range(50):
+        st = 2000 + i * 400
+        pool.append(_simulate_atac_pair(seqs["chr1"], st, st + 120, 50, rng))
+    for i in range(70_000):
+        s1, s2 = pool[i % 50]
+        r1s.append(s1); r2s.append(s2); cbs.append(_rc(cr_bcs[i % 10]) + "GTGTAGAT")
+    for i in range(5_000):
+        s1, s2 = pool[i % 50]
+        # Distinct barcodes (10..19) ONLY present in Layout B after read 70,000!
+        r1s.append(s1); r2s.append(s2); cbs.append("AAAAAAAA" + _rc(cr_bcs[10 + (i % 10)]))
+
+    p1 = _write_fastq(tmp_path / "m1.fq", r1s, gz=False)
+    p2 = _write_fastq(tmp_path / "m2.fq", r2s, gz=False)
+    pc = _write_fastq(tmp_path / "mc.fq", cbs, gz=False)
+    out_f = tmp_path / "mid_out.tsv.gz"
+    meta = align_fastqs(p1, p2, idx_p, cb=pc, out_fragments=out_f, threads=2)
+    assert meta["chemistry"]["mode"].startswith("multi_layout:")
+    assert len(meta["chemistry"]["layouts"]) == 2
+    assert meta["n_unique_barcodes"] == 20  # Recovered ALL 10 Layout-A + ALL 10 Layout-B barcodes!
+    assert meta["bc_rejected_pairs"] == 0
+
+
+
+
+def test_v0153_from_fastqs_min_frags_per_cell_shard_consistency_and_validation(tmp_path: Path):
+    """Ensure from_fastqs(min_frags_per_cell > 1) remaps shard cell_idx consistently with ds.barcodes
+    (so downstream shard reads stay in-bounds) and align_fastqs validates bad numeric arguments."""
+    rng = np.random.default_rng(15301)
+    seq1 = "".join(np.array(list("ACGT"))[rng.integers(0, 4, 40_000)])
+    fa = tmp_path / "ref.fa"
+    fa.write_text(f">chr1\n{seq1}\n")
+    idx_p = tmp_path / "ref.iidx"
+    intaglio.build_index(fa, idx_p, threads=2)
+
+    with pytest.raises(ValueError, match="min_mapq"):
+        intaglio.align_fastqs(tmp_path / "a.fq", tmp_path / "b.fq", idx_p, min_mapq=-1)
+    with pytest.raises(ValueError, match="max_insert"):
+        intaglio.align_fastqs(tmp_path / "a.fq", tmp_path / "b.fq", idx_p, max_insert=0)
+
+    wl_p = tmp_path / "wl.txt"
+    bcs = ["ACGTACGTACGTACGT", "TGACTGACTGACTGAC", "CATGCATGCATGCATG"]
+    wl_p.write_text("\n".join(bcs) + "\n")
+    r1s, r2s, cbs = [], [], []
+    counts = [12, 2, 12]
+    for bi, cnt in enumerate(counts):
+        for k in range(cnt):
+            s0 = 1000 + (bi * 100 + k * 250)
+            frag = seq1[s0 : s0 + 180]
+            r1s.append(frag[:50])
+            r2s.append(_rc(frag[-50:]))
+            cbs.append(bcs[bi])
+    p1 = _write_fastq(tmp_path / "r1.fq", r1s, gz=False)
+    p2 = _write_fastq(tmp_path / "r2.fq", r2s, gz=False)
+    pc = _write_fastq(tmp_path / "cb.fq", cbs, gz=False)
+
+    model = intaglio.Intaglio(device="cpu")
+    ds = model.from_fastqs(p1, p2, idx_p, cb=pc, whitelist=wl_p, min_frags_per_cell=5, min_leaf_count=1, threads=2)
+    assert len(ds.barcodes) == 2
+    assert ds.X_leaf.shape[0] == 2
+    from intaglio.fragments import read_chrom_shard
+    sh_a = read_chrom_shard(ds.shard_dir, 0, len(ds.chroms), memmap=False)
+    assert sh_a.shape[0] == 24
+    assert int(sh_a[:, 2].min()) == 0 and int(sh_a[:, 2].max()) == 1
+
+
+def test_v0153_r2_hostile_binary_headers_c_abi_and_short_qual(tmp_path: Path):
+    """Mutant-proof R2 regression test for B1 (corrupt .iidx/.iwl + null C ABI), B2 (mismatched lanes),
+    B3 (short qual on ambiguous 1-bp CB), B6 (leaf_gc huge bin_id wrap + tandem-repeat exact_ties),
+    and passthrough read-order tie-break invariance."""
+    import ctypes, struct
+    from intaglio._native import get_native_lib
+
+    rng = np.random.default_rng(15320)
+    fa, seqs = _make_synth_genome(tmp_path, seed=15320)
+    idx_p = tmp_path / "good.iidx"
+    intaglio.build_index(fa, idx_p, threads=2)
+    raw_idx = bytearray(idx_p.read_bytes())
+
+    # B1a: Corrupt off_contigs, bucket_bits > 2*k, k-s+1 > 16, misaligned off_entries -> clean RuntimeError!
+    for tag, off, fmt, val in [
+        ("bad_off_contigs", 88, "<Q", 0x7FFFFFFF),
+        ("bad_bucket_bits", 24, "<I", 40),
+        ("bad_s_shring", 16, "<I", 1),
+        ("misaligned_entries", 120, "<Q", struct.unpack_from("<Q", raw_idx, 120)[0] + 3),
+    ]:
+        bad = bytearray(raw_idx)
+        struct.pack_into(fmt, bad, off, val)
+        bp = tmp_path / f"{tag}.iidx"
+        bp.write_bytes(bad)
+        with pytest.raises(RuntimeError):
+            intaglio.inspect_index(bp)
+
+    # B1b: Corrupt IWL1 varint (12 bytes of 0x80) -> clean RuntimeError, ZERO shift UB!
+    bad_iwl = tmp_path / "bad.iwl"
+    bad_iwl.write_bytes(b"IWL1" + struct.pack("<II", 16, 1) + b"\x80" * 12)
+    cb_dummy = _write_fastq(tmp_path / "cb_dummy.fq", ["ACGTACGTACGTACGT"] * 20, gz=False)
+    with pytest.raises(RuntimeError):
+        intaglio.detect_chemistry(cb_dummy, whitelist=bad_iwl)
+
+    # B1c: Null pointer C ABI -> clean error, ZERO UBSan/SIGSEGV!
+    lib = get_native_lib()
+    err = ctypes.create_string_buffer(512)
+    assert not lib.intaglio_aligner_inspect_index(None, err)
+    assert err.value
+
+    # B2: Mismatched r1/r2 lane counts -> clean ValueError (zero split_nul_list heap overflow!)
+    p1 = _write_fastq(tmp_path / "m1.fq", ["A" * 50], gz=False)
+    p2 = _write_fastq(tmp_path / "m2.fq", ["T" * 50], gz=False)
+    with pytest.raises(ValueError, match="equal lane counts"):
+        intaglio.align_fastqs([p1, p1, p1], [p2], idx_p)
+
+    # B3: Short qual string (< seq len) on 36-bp CB with >=2 1-bp Hamming neighbors -> zero ASan heap-buffer-overflow!
+    wl_amb = tmp_path / "wl_amb.txt"
+    wl_amb.write_text("ACGTACGTACGTACGA\nACGTACGTACGTACGC\n")
+    r1_s, r2_s = _simulate_atac_pair(seqs["chr1"], 2000, 2180, 50, rng)
+    r1_q = _write_fastq(tmp_path / "q_r1.fq", [r1_s] * 30, gz=False)
+    r2_q = _write_fastq(tmp_path / "q_r2.fq", [r2_s] * 30, gz=False)
+    cb_seqs = ["T" * 20 + "ACGTACGTACGTACGA"] * 20 + ["T" * 20 + "ACGTACGTACGTACGT"] * 10
+    cb_quals = ["I" * 36] * 20 + ["I" * 18] * 10
+    cb_q = _write_fastq(tmp_path / "q_cb.fq", cb_seqs, quals=cb_quals, gz=False)
+    m_q = intaglio.align_fastqs(r1_q, r2_q, idx_p, cb=cb_q, whitelist=wl_amb, threads=2)
+    assert m_q["unique_fragments"] >= 1
+
+    # B6a: intaglio_aligner_leaf_gc huge bin_id (1 << 62) must NOT wrap modulo 2^64 to bin 0!
+    bins = np.array([0, 1, 1 << 62], dtype=np.int64)
+    out_gc = np.empty(3, dtype=np.float32)
+    rc = lib.intaglio_aligner_leaf_gc(
+        str(idx_p).encode("utf-8"), ctypes.c_int32(0),
+        bins.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), ctypes.c_int64(3),
+        ctypes.c_int32(256), out_gc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), err,
+    )
+    assert rc == 0 and float(out_gc[2]) == 0.5
+
+    # B6b: Unique locus with 25-bp local tandem repeat must NOT be dropped by exact_ties at min_mapq=30!
+    unit = "ACGTCTAGGAACTTGCATCGGTTCA"  # 25 bp
+    flank_l = "".join(np.array(list("ACGT"))[rng.integers(0, 4, 2000)])
+    flank_r = "".join(np.array(list("ACGT"))[rng.integers(0, 4, 2000)])
+    tseq = flank_l + unit * 3 + flank_r
+    tfa = tmp_path / "tandem.fa"
+    tfa.write_text(f">chr1\n{tseq}\n")
+    tidx = tmp_path / "tandem.iidx"
+    intaglio.build_index(tfa, tidx, threads=1)
+    frag_t = tseq[1980 : 2120]
+    tr1 = _write_fastq(tmp_path / "tr1.fq", [frag_t[:50]], gz=False)
+    tr2 = _write_fastq(tmp_path / "tr2.fq", [_rc(frag_t[-50:])], gz=False)
+    mt0 = intaglio.align_fastqs(tr1, tr2, tidx, min_mapq=0, threads=1)
+    mt30 = intaglio.align_fastqs(tr1, tr2, tidx, min_mapq=30, threads=1)
+    assert mt0["unique_fragments"] == 1 and mt30["unique_fragments"] == 1
+
+    # Polish: Passthrough read-order shuffle tie-break must be 100% bit-exact!
+    pr1 = _write_fastq(tmp_path / "p_r1.fq", [r1_s, r1_s], gz=False)
+    pr2 = _write_fastq(tmp_path / "p_r2.fq", [r2_s, r2_s], gz=False)
+    pcb1 = _write_fastq(tmp_path / "p_cb1.fq", ["CUSTOMBC00000002", "CUSTOMBC00000001"], gz=False)
+    pcb2 = _write_fastq(tmp_path / "p_cb2.fq", ["CUSTOMBC00000001", "CUSTOMBC00000002"], gz=False)
+    po1, po2 = tmp_path / "po1.tsv", tmp_path / "po2.tsv"
+    intaglio.align_fastqs(pr1, pr2, idx_p, cb=pcb1, whitelist=None, out_fragments=po1, threads=1)
+    intaglio.align_fastqs(pr1, pr2, idx_p, cb=pcb2, whitelist=None, out_fragments=po2, threads=1)
+    assert po1.read_bytes() == po2.read_bytes()

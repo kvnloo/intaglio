@@ -30,12 +30,13 @@ def _single_thread_blas():
     while an INTAGLIO scope remains open in another thread, BLAS stays at 1 thread;
     with OpenMP-backed OpenBLAS builds, thread limits are per-thread.
     """
-    global _BLAS_SINGLE_THREAD_DEPTH, _BLAS_SAVED_THREADS
+    global _BLAS_SINGLE_THREAD_DEPTH, _BLAS_SAVED_THREADS, _BLAS_CONTROLLER
     if not _HAVE_THREADPOOLCTL or _BLAS_CONTROLLER is None:
         yield
         return
     with _BLAS_LOCK:
         if _BLAS_SINGLE_THREAD_DEPTH == 0:
+            _BLAS_CONTROLLER = _ThreadpoolController()
             saved = []
             for lib_c in _BLAS_CONTROLLER.lib_controllers:
                 if getattr(lib_c, "user_api", None) == "blas":
@@ -243,6 +244,30 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.intaglio_bh_and_grenander_f32.restype = ctypes.c_int32
 
+    if hasattr(lib, "intaglio_aligner_build_index"):
+        c_vp = ctypes.c_void_p
+        c_cp = ctypes.c_char_p
+        c_i32 = ctypes.c_int32
+        c_i64 = ctypes.c_int64
+        lib.intaglio_aligner_free_str.argtypes = [c_vp]
+        lib.intaglio_aligner_free_str.restype = None
+        lib.intaglio_aligner_build_index.argtypes = [c_cp, c_cp, c_i32, c_i32, c_cp]
+        lib.intaglio_aligner_build_index.restype = c_vp
+        lib.intaglio_aligner_inspect_index.argtypes = [c_cp, c_cp]
+        lib.intaglio_aligner_inspect_index.restype = c_vp
+        lib.intaglio_aligner_detect_roles.argtypes = [c_cp, c_cp, c_i32, c_cp, c_cp, c_i32, c_cp]
+        lib.intaglio_aligner_detect_roles.restype = c_vp
+        lib.intaglio_aligner_detect_chemistry.argtypes = [c_cp, c_i32, c_cp, c_cp, c_i32, c_i32, c_cp]
+        lib.intaglio_aligner_detect_chemistry.restype = c_vp
+        lib.intaglio_aligner_leaf_gc.argtypes = [c_cp, c_i32, c_i64_p, c_i64, c_i32, c_f32_p, c_cp]
+        lib.intaglio_aligner_leaf_gc.restype = c_i32
+        lib.intaglio_aligner_run.argtypes = [
+            c_cp, c_cp, c_i32, c_cp, c_i32, c_cp, c_i32, c_cp, c_cp,
+            c_cp, c_cp, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32,
+            c_i64_p, c_cp,
+        ]
+        lib.intaglio_aligner_run.restype = c_vp
+
     if hasattr(lib, "intaglio_aj2_block_eigs"):
         vp = ctypes.c_void_p
         ci = ctypes.c_int32
@@ -325,8 +350,9 @@ def get_native_lib(compile_if_missing: bool = True) -> Optional[ctypes.CDLL]:
                 cxx_ver = cxx_probe
         h_obj = hashlib.sha256()
         h_obj.update(cpp_path.read_bytes())
-        if hpp_path.exists():
-            h_obj.update(hpp_path.read_bytes())
+        for hdr_p in sorted((here / "csrc").glob("*.hpp")):
+            h_obj.update(hdr_p.name.encode("utf-8"))
+            h_obj.update(hdr_p.read_bytes())
         h_obj.update(f"{_plat.machine()}|{_plat.system()}|{sys.implementation.cache_tag}|{cxx_ver}".encode("utf-8", errors="ignore"))
         src_hash = h_obj.hexdigest()[:16]
         import warnings

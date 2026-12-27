@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
+from .aligner import from_fastqs as _from_fastqs
 from .differential import call_accessible_elements, differential_accessibility
 from .embedding import IntaglioEmbedding, fit_embedding
 from .footprinting import (
@@ -109,6 +110,52 @@ class Intaglio:
             gc_key=gc_key,
             min_leaf_count=min_leaf_count,
             store_dir=store_dir,
+        )
+        return self.dataset
+
+    def from_fastqs(
+        self,
+        r1: Union[str, Path, Sequence[Union[str, Path]]],
+        r2: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
+        index_path: Union[str, Path] = "",
+        *,
+        cb: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
+        out_fragments: Optional[Union[str, Path]] = None,
+        fasta_path: Optional[Union[str, Path]] = None,
+        shard_dir: Optional[Union[str, Path]] = None,
+        store_dir: Optional[Union[str, Path]] = None,
+        leaf_bp: Optional[int] = None,
+        min_leaf_count: int = 2,
+        min_frags_per_cell: int = 1,
+        whitelist: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = "auto",
+        min_mapq: int = 30,
+        max_insert: int = 2000,
+        tn5_shift: bool = True,
+        exclude_organelle: bool = True,
+        strict_barcode_qc: bool = False,
+        threads: int = 0,
+    ) -> ChromatinDataset:
+        """Align raw scATAC/Multiome/bulk FASTQs directly into a ChromatinDataset with zero intermediate disk round-trip."""
+        self.embedding_model = None
+        self.dataset = _from_fastqs(
+            r1=r1,
+            r2=r2,
+            index_path=index_path,
+            cb=cb,
+            out_fragments=out_fragments,
+            fasta_path=fasta_path,
+            shard_dir=shard_dir,
+            store_dir=store_dir,
+            leaf_bp=leaf_bp,
+            min_leaf_count=min_leaf_count,
+            min_frags_per_cell=min_frags_per_cell,
+            whitelist=whitelist,
+            min_mapq=min_mapq,
+            max_insert=max_insert,
+            tn5_shift=tn5_shift,
+            exclude_organelle=exclude_organelle,
+            strict_barcode_qc=strict_barcode_qc,
+            threads=threads,
         )
         return self.dataset
 
