@@ -597,9 +597,9 @@ def fit_embedding(
 ) -> IntaglioEmbedding:
     """Fit INTAGLIO's zero-tuning conditional spectral chromatin embedding.
 
-    ``device`` accepts ``"auto"`` (uses optional CuPy/CUDA GPU acceleration when a CUDA GPU,
-    CuPy, and VRAM are available, otherwise falls back cleanly to multi-threaded C++20/OpenMP CPU),
-    ``"cpu"`` (forces CPU), or ``"cuda"`` (requires CuPy + CUDA GPU).
+    ``device`` accepts ``"auto"`` (uses zero-dependency NVIDIA CUDA Driver acceleration when a CUDA GPU
+    and VRAM are available, otherwise falls back cleanly to multi-threaded C++20/OpenMP CPU),
+    ``"cpu"`` (forces CPU), or ``"cuda"`` (requires an NVIDIA CUDA GPU and driver).
     ``use_2shift`` is retained for backward API compatibility.
     """
     from ._cuda_backend import validate_device
@@ -616,7 +616,7 @@ def fit_embedding(
         if dev == "cuda":
             from ._cuda_backend import _import_cupy
             if _import_cupy() is None:
-                raise RuntimeError("device='cuda' requested, but CuPy / a CUDA GPU is not available.")
+                raise RuntimeError("device='cuda' requested, but an NVIDIA CUDA GPU / driver is not available.")
         doublet_z = _compute_diploid_collision_score(dataset.cell_collisions, dataset.cell_nfrag)
         return IntaglioEmbedding(
             embedding=np.zeros((n_cells, 0), dtype=np.float32),
@@ -677,7 +677,7 @@ def fit_embedding(
             if dev == "cuda":
                 from ._cuda_backend import _import_cupy
                 if _import_cupy() is None:
-                    raise RuntimeError("device='cuda' requested, but CuPy / a CUDA GPU is not available.")
+                    raise RuntimeError("device='cuda' requested, but an NVIDIA CUDA GPU / driver is not available.")
             Z_full = np.zeros((n_cells, 0), dtype=np.float64)
             info = {"rank": 0, "columns": 0, "threshold": 0.0, "eigen": np.empty(0), "component_info": []}
         elif bool(np.all(active_rows)):

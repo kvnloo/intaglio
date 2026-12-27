@@ -1,4 +1,4 @@
-# INTAGLIO v0.15.0
+# INTAGLIO v0.15.1
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,25 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.15.1
+
+**Zero-dependency NVIDIA GPU acceleration out of the box.** `pip install intaglio-atac` now runs on NVIDIA GPUs directly via Python `ctypes` against `libcuda.so.1` (Linux) or `nvcuda.dll` (Windows) using a bundled 464 KiB precompiled multi-architecture `--fmad=false` fatbin (`sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120`, plus `compute_75` PTX forward compatibility). No `cupy-cuda12x` install, no NVRTC compilation delay, non-destructive context pushing (`cuCtxPushCurrent_v2` / `cuCtxPopCurrent_v2`) so existing PyTorch or JAX contexts stay untouched, and clean recovery across external context teardown or primary-context resets.
+
+| Like-for-like NVIDIA L4 GPU benchmark (3-run mean, fresh OS subprocesses) | v0.15.0 (CuPy + NVRTC) | v0.15.1 (ctypes fatbin) | Delta / Parity |
+|---|---:|---:|---|
+| BMMC 69k cold GPU init + load (s) | 1.432 | **0.217** | 6.60x faster cold start |
+| BMMC 69k cold end-to-end L4 wall (s) | 27.08 | **24.79** | -2.29 s faster (warm 25.65 -> 24.57 s; exact 0.0 bit diff) |
+| BMMC 69k L4 host RSS (MB) | 7161.2 | **6441.7** | -719.5 MB lower host RAM |
+| BMMC 69k L4 peak VRAM (MB) | 2482.0 | **2120.0** | -362.0 MB lower VRAM (0.0 MB leaked vs 2.0 MB) |
+| BMMC 69k L4 total Host + VRAM (MB) | 9643.2 | **8561.7** | -1,081.5 MB (-1.08 GB) lower total memory |
+| Cusanovich 45k cold GPU init + load (s) | 1.508 | **0.223** | 6.76x faster cold start |
+| Cusanovich 45k cold end-to-end L4 wall (s) | 101.64 | **95.53** | -6.11 s faster (warm 100.13 -> 95.31 s; exact 0.0 bit diff) |
+| Cusanovich 45k L4 host RSS (MB) | 12863.7 | **12093.4** | -770.3 MB lower host RAM |
+| Cusanovich 45k L4 peak VRAM (MB) | 5196.0 | **4902.0** | -294.0 MB lower VRAM (0.0 MB leaked vs 2.0 MB) |
+| Cusanovich 45k L4 total Host + VRAM (MB) | 18059.7 | **16995.4** | -1,064.3 MB (-1.06 GB) lower total memory |
+
+- **Exact 0.0 bit parity & zero regressions:** Matches v0.15.0 bit-for-bit on GPU (`max |dZ| = 0.0`, `max |dW| = 0.0`, repeat bit diff 0.0, CPU-vs-GPU 15-NN Jaccard 1.000000) and CPU (Buenrostro, PBMC 3k, gene activity, K562 elements), keeps 0 false calls across all 5 null classes on both CPU and L4 GPU, preserves caller CUDA contexts intact across teardown/reset, frees 100% of VRAM on partial-init OOM, and widens `intaglio_count_lengths` fragment-length subtraction to 64-bit integer arithmetic.
 
 ## What's new in v0.15.0
 
@@ -726,7 +745,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.15.0},
+  version = {0.15.1},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

@@ -1,6 +1,8 @@
 """Regression, edge-case, and mathematical contract tests for INTAGLIO v0.14.9 (G2_BQVE)."""
 from __future__ import annotations
 
+import os
+
 from unittest import mock
 
 import numpy as np
@@ -210,15 +212,21 @@ def test_v0149_cuda_empty_matrix_contract_and_obsolete_symbols_deleted():
     assert not hasattr(cb, "translated_gpu_slabs")
     cb._cuda_source().encode("ascii")
 
-    fake_cp = mock.MagicMock()
-    fake_cp.cuda.runtime.getDevice.return_value = 999
-    cb._MODULE_CACHE.pop((999, 10, 4, 10, 4), None)
+    from contextlib import contextmanager
+    fake_drv = mock.MagicMock()
+    @contextmanager
+    def _noop_ctx(*a, **k):
+        yield (999, 12345)
+    fake_drv.ctx_scope.side_effect = _noop_ctx
+    fake_drv.cuModuleLoadData.return_value = 0
+    key = (os.getpid(), 999, 12345, 0)
+    cb._MODULE_CACHE.pop(key, None)
     try:
-        m1 = cb._get_module(fake_cp, 10, 4, 10, 4)
-        m2 = cb._get_module(fake_cp, 10, 4, 10, 4)
-        assert m1 is m2 and fake_cp.RawModule.call_count == 1
+        m1 = cb._get_module(fake_drv, 999, 12345)
+        m2 = cb._get_module(fake_drv, 999, 12345)
+        assert m1 is m2 and fake_drv.cuModuleLoadData.call_count == 1
     finally:
-        cb._MODULE_CACHE.pop((999, 10, 4, 10, 4), None)
+        cb._MODULE_CACHE.pop(key, None)
 
     X_empty = sp.csr_matrix((10, 20), dtype=np.int32)
     ds_empty = intaglio.from_tile_matrix(X_empty, ["chr1"] * 20, np.arange(20) * 500, np.full(20, 500))

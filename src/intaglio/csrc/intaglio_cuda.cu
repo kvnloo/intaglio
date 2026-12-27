@@ -1,24 +1,21 @@
-// INTAGLIO v0.14.9 - Optional CuPy/NVRTC CUDA Kernels (int64_t CSR/CSC pointers, --fmad=false).
+// INTAGLIO - Precompiled Zero-CuPy CUDA Driver Kernels (int64_t CSR/CSC pointers, --fmad=false).
 using I = int;
 using L = long long;
 using V = unsigned int;
 using U = unsigned long long;
 
-template<class Word, int Bits>
-struct Codec {
+template<class Word>
+struct RuntimeCodec {
     using T = Word;
-    static constexpr Word MASK = (Word(1) << Bits) - Word(1);
-    static __device__ __forceinline__ I index(Word w) { return I(w & MASK); }
-    static __device__ __forceinline__ V count(Word w) { return V((w >> Bits) & Word(0x00ffffffu)) + 1u; }
-    static __device__ __forceinline__ Word zip(I i, V c) {
-        return Word(V(i)) | (Word(c - 1u) << Bits);
+    I bits;
+    Word mask;
+    __device__ __forceinline__ RuntimeCodec(I b) : bits(b), mask((Word(1) << b) - Word(1)) {}
+    __device__ __forceinline__ I index(Word w) const { return I(w & mask); }
+    __device__ __forceinline__ V count(Word w) const { return V((w >> bits) & Word(0x00ffffffu)) + 1u; }
+    __device__ __forceinline__ Word zip(I i, V c) const {
+        return Word(V(i)) | (Word(c - 1u) << bits);
     }
 };
-
-using A = Codec<AX, BX>;
-using B = Codec<AY, BY>;
-using R = typename A::T;
-using C = typename B::T;
 
 static __device__ __forceinline__ float unit_val(V count, double inv_depth) {
     return float(double(count) * inv_depth);
@@ -28,10 +25,12 @@ static __device__ __forceinline__ float weight_val(V count, double inv_depth, fl
     return unit_val(count, inv_depth) * (row_w * col_w);
 }
 
-// ---- Tape encode & parallel 32-row-bitmap CSC transpose (int64_t pointers) ----
-extern "C" __global__ void encode(
-    I n, I p, L shift, const L *rp, const I *ix, const float *x, R *y, I *df, U *bad
+// ---- Encode & parallel 32-row-bitmap CSC transpose (int64_t pointers) ----
+template<class Word>
+__device__ void encode_impl(
+    I n, I p, I bx, L shift, const L *rp, const I *ix, const float *x, Word *y, I *df, U *bad
 ) {
+    RuntimeCodec<Word> A(bx);
     I k = (L(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
     if (k >= n) return;
     I lane = threadIdx.x % 32;
@@ -43,8 +42,8 @@ extern "C" __global__ void encode(
             atomicAdd(bad, 1ULL);
             continue;
         }
-        R a = A::zip(j, V(v));
-        if (A::index(a) != j || A::count(a) != V(v)) {
+        Word a = A.zip(j, V(v));
+        if (A.index(a) != j || A.count(a) != V(v)) {
             atomicAdd(bad, 1ULL);
             continue;
         }
@@ -53,13 +52,15 @@ extern "C" __global__ void encode(
     }
 }
 
-extern "C" __global__ void mark(I n, I p, const L *r, const R *v, V *maps) {
+template<class Word>
+__device__ void mark_impl(I n, I p, I bx, const L *r, const Word *v, V *maps) {
+    RuntimeCodec<Word> A(bx);
     I k = (L(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
     if (k >= n) return;
     I lane = threadIdx.x % 32;
     L off = L(k / 32) * p;
     V bit = V(1) << (k % 32);
-    for (L q = r[k] + lane; q < r[k + 1]; q += 32) atomicOr(maps + off + A::index(v[q]), bit);
+    for (L q = r[k] + lane; q < r[k + 1]; q += 32) atomicOr(maps + off + A.index(v[q]), bit);
 }
 
 extern "C" __global__ void prefix(I blocks, I p, const V *maps, L *positions, L *next) {
@@ -74,26 +75,31 @@ extern "C" __global__ void prefix(I blocks, I p, const V *maps, L *positions, L 
     next[j] = h;
 }
 
-extern "C" __global__ void populate(I n, I p, I start, const L *r, const R *v, const V *maps, const L *positions, C *y) {
+template<class WordA, class WordB>
+__device__ void populate_impl(I n, I p, I bx, I by, I start, const L *r, const WordA *v, const V *maps, const L *positions, WordB *y) {
+    RuntimeCodec<WordA> A(bx);
+    RuntimeCodec<WordB> B(by);
     I k = (L(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
     if (k >= n) return;
     I lane = threadIdx.x % 32;
     L off = L(k / 32) * p;
     V below = (V(1) << (k % 32)) - 1u;
     for (L q = r[k] + lane; q < r[k + 1]; q += 32) {
-        R u = v[q];
-        L h = off + A::index(u);
+        WordA u = v[q];
+        L h = off + A.index(u);
         L t = positions[h] + __popc(maps[h] & below);
-        y[t] = B::zip(start + k, A::count(u));
+        y[t] = B.zip(start + k, A.count(u));
     }
 }
 
 // ---- Exact sparse column-pair dot products <C[fu], C[fv]> for deterministic Block-QVE ----
-extern "C" __global__ void block_pair_dots(
-    L n_pairs, const I *pair_u, const I *pair_v,
-    const L *cp, const C *tape, const double *depth,
+template<class WordB>
+__device__ void block_pair_dots_impl(
+    L n_pairs, I by, const I *pair_u, const I *pair_v,
+    const L *cp, const WordB *tape, const double *depth,
     const float *a, const float *b, double *out_dots
 ) {
+    RuntimeCodec<WordB> B(by);
     L tid = L(blockIdx.x) * blockDim.x + threadIdx.x;
     if (tid >= n_pairs) return;
     I fu = pair_u[tid], fv = pair_v[tid];
@@ -102,11 +108,11 @@ extern "C" __global__ void block_pair_dots(
     float bu = b[fu], bv = b[fv];
     double dot = 0.0;
     while (pa < a1 && pb < b1) {
-        C wa = tape[pa], wb = tape[pb];
-        I ia = B::index(wa), ib = B::index(wb);
+        WordB wa = tape[pa], wb = tape[pb];
+        I ia = B.index(wa), ib = B.index(wb);
         if (ia == ib) {
-            double xa = double(weight_val(B::count(wa), depth[ia], a[ia], bu));
-            double xb = double(weight_val(B::count(wb), depth[ib], a[ib], bv));
+            double xa = double(weight_val(B.count(wa), depth[ia], a[ia], bu));
+            double xb = double(weight_val(B.count(wb), depth[ib], a[ib], bv));
             dot += xa * xb;
             ++pa; ++pb;
         } else if (ia < ib) {
@@ -119,21 +125,22 @@ extern "C" __global__ void block_pair_dots(
 }
 
 // ---- SpMM (k=1, k=8) & slab unpack ----
-template<class Codec, bool Rev, int D>
+template<class Word, bool Rev, int D>
 __device__ void multiply_impl(
-    I n, const L *ptr, const typename Codec::T *tape, const double *depth,
+    I n, I bits, const L *ptr, const Word *tape, const double *depth,
     const float *a, const float *b, const double *x, double *y
 ) {
+    RuntimeCodec<Word> cd(bits);
     I r = (L(blockDim.x) * blockIdx.x + threadIdx.x) / 32;
     if (r >= n) return;
     I lane = threadIdx.x % 32;
     double u[D] = {};
     for (L k = ptr[r] + lane; k < ptr[r + 1]; k += 32) {
-        auto w = tape[k];
-        I j = Codec::index(w);
+        Word w = tape[k];
+        I j = cd.index(w);
         I row = Rev ? j : r;
         I col = Rev ? r : j;
-        double q = double(weight_val(Codec::count(w), depth[row], a[row], b[col]));
+        double q = double(weight_val(cd.count(w), depth[row], a[row], b[col]));
         const double *v = x + L(D) * j;
         #pragma unroll
         for (I s = 0; s < D; ++s) {
@@ -151,43 +158,27 @@ __device__ void multiply_impl(
     }
 }
 
-#define DECL_MUL(name, CD, Rev, D) \
-extern "C" __global__ void name(I n, const L *ptr, const typename CD::T *tape, const double *depth, const float *a, const float *b, const double *x, double *y) { \
-    multiply_impl<CD, Rev, D>(n, ptr, tape, depth, a, b, x, y); \
-}
-DECL_MUL(left1, A, false, 1)
-DECL_MUL(right1, B, true, 1)
-DECL_MUL(left8, A, false, 8)
-DECL_MUL(right8, B, true, 8)
-
-template<class Codec, bool Rev>
+template<class Word, bool Rev>
 __device__ void unpack_impl(
-    I nr, const L *r, const typename Codec::T *y, const double *depth,
+    I nr, I bits, const L *r, const Word *y, const double *depth,
     const float *a, const float *b, const I *sel, const L *rp, I *jout, float *out
 ) {
+    RuntimeCodec<Word> cd(bits);
     I h = blockIdx.x;
     if (h >= nr) return;
     I i = sel[h];
     L base = rp[h];
     for (L k = r[i] + threadIdx.x; k < r[i + 1]; k += blockDim.x) {
-        auto e = y[k];
-        I j = Codec::index(e);
+        Word e = y[k];
+        I j = cd.index(e);
         I row = Rev ? j : i;
         I col = Rev ? i : j;
         L t = base + (k - r[i]);
         jout[t] = j;
-        out[t] = weight_val(Codec::count(e), depth[row], a[row], b[col]);
+        out[t] = weight_val(cd.count(e), depth[row], a[row], b[col]);
     }
 }
 
-extern "C" __global__ void extract_A(I nr, const L *r, const R *y, const double *depth, const float *a, const float *b, const I *sel, const L *rp, I *jout, float *out) {
-    unpack_impl<A, false>(nr, r, y, depth, a, b, sel, rp, jout, out);
-}
-extern "C" __global__ void extract_B(I nr, const L *r, const C *y, const double *depth, const float *a, const float *b, const I *sel, const L *rp, I *jout, float *out) {
-    unpack_impl<B, true>(nr, r, y, depth, a, b, sel, rp, jout, out);
-}
-
-// ---- Moments, row sums, dense projections & grouped matmul ----
 struct PosSum {
     double sum, err;
     __device__ __forceinline__ void add(double x) {
@@ -198,18 +189,19 @@ struct PosSum {
     __device__ __forceinline__ double val() const { return sum + err; }
 };
 
-template<class Code, bool Rev>
+template<class Word, bool Rev>
 struct EncodedOps {
+    RuntimeCodec<Word> cd;
     const L *r;
-    const typename Code::T *x;
+    const Word *x;
     const double *rat;
     const float *a, *b;
     __device__ __forceinline__ double load(I i, L k, I &j) const {
-        auto y = x[k];
-        j = Code::index(y);
+        Word y = x[k];
+        j = cd.index(y);
         I h = Rev ? j : i;
         I t = Rev ? i : j;
-        return double(weight_val(Code::count(y), rat[h], a[h], b[t]));
+        return double(weight_val(cd.count(y), rat[h], a[h], b[t]));
     }
     __device__ void moments(I n, double *m2, double *m4, double *pairs) const {
         L iz = L(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -276,29 +268,21 @@ struct EncodedOps {
     }
 };
 
-extern "C" __global__ void moments_A(I n, const L *r, const R *x, const double *rat, const float *a, const float *b, double *u, double *v, double *w) { EncodedOps<A, false>{r, x, rat, a, b}.moments(n, u, v, w); }
-extern "C" __global__ void sums_A(I n, const L *r, const R *x, const double *rat, const float *a, const float *b, const double *y, double *u, double *v) { EncodedOps<A, false>{r, x, rat, a, b}.sums(n, y, u, v); }
-extern "C" __global__ void scaled_A(I n, const L *r, const R *x, const double *rat, const float *a, const float *b, int w, const double *y, double *o) { EncodedOps<A, false>{r, x, rat, a, b}.scaled(n, w, y, o); }
-extern "C" __global__ void grouped_A(I n, const L *r, const R *x, const double *rat, const float *a, const float *b, int w, const I *g, const double *y, double *o) { EncodedOps<A, false>{r, x, rat, a, b}.grouped(n, w, g, y, o); }
-extern "C" __global__ void moments_B(I n, const L *r, const C *x, const double *rat, const float *a, const float *b, double *u, double *v, double *w) { EncodedOps<B, true>{r, x, rat, a, b}.moments(n, u, v, w); }
-extern "C" __global__ void sums_B(I n, const L *r, const C *x, const double *rat, const float *a, const float *b, const double *y, double *u, double *v) { EncodedOps<B, true>{r, x, rat, a, b}.sums(n, y, u, v); }
-extern "C" __global__ void scaled_B(I n, const L *r, const C *x, const double *rat, const float *a, const float *b, int w, const double *y, double *o) { EncodedOps<B, true>{r, x, rat, a, b}.scaled(n, w, y, o); }
-extern "C" __global__ void grouped_B(I n, const L *r, const C *x, const double *rat, const float *a, const float *b, int w, const I *g, const double *y, double *o) { EncodedOps<B, true>{r, x, rat, a, b}.grouped(n, w, g, y, o); }
-
-// ---- OPK projection pass1 & pass2 (int64_t CSR/CSC pointers, bit-exact source entry order) ----
-extern "C" __global__ void opk_load(
-    I m, I d, I b, const L *ptr, const C *rec, const double *inv, const I *ids, const double *Z,
+template<class WordB>
+__device__ void opk_load_impl(
+    I m, I d, I b, I by, const L *ptr, const WordB *rec, const double *inv, const I *ids, const double *Z,
     double *sum, double *sq, L *nnz, double *W, double *batch
 ) {
+    RuntimeCodec<WordB> B(by);
     I i = (L(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
     I q = blockIdx.y * 32 + (threadIdx.x % 32);
     if (i >= m || q >= d) return;
     double a = 0.0, h = 0.0, z = 0.0;
     L p0 = ptr[i], p1 = ptr[i + 1];
     for (L k = p0; k < p1; ++k) {
-        C w = rec[k];
-        I r = B::index(w);
-        double v = double(B::count(w)) * inv[r];
+        WordB w = rec[k];
+        I r = B.index(w);
+        double v = double(B.count(w)) * inv[r];
         z += v * Z[L(r) * d + q];
         if (!q) {
             a += v;
@@ -314,20 +298,52 @@ extern "C" __global__ void opk_load(
     }
 }
 
-extern "C" __global__ void opk_predict(
-    I n, I d, const L *ptr, const R *rec, const double *inv,
+template<class WordA>
+__device__ void opk_predict_impl(
+    I n, I d, I bx, const L *ptr, const WordA *rec, const double *inv,
     const double *W, const double *mean, const double *scale, const double *Z, double *out
 ) {
+    RuntimeCodec<WordA> A(bx);
     I i = (L(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
     I q = blockIdx.y * 32 + (threadIdx.x % 32);
     if (i >= n || q >= d) return;
     double a = 0.0, s = 0.0, r_inv = inv[i];
     for (L k = ptr[i]; k < ptr[i + 1]; ++k) {
-        R w = rec[k];
-        I j = A::index(w);
-        double v = double(A::count(w)) * r_inv;
+        WordA w = rec[k];
+        I j = A.index(w);
+        double v = double(A.count(w)) * r_inv;
         a += v * W[L(j) * d + q];
         s += v * v * scale[j];
     }
     out[L(i) * d + q] = (a - mean[q]) - s * Z[L(i) * d + q];
 }
+
+// ---- Concrete C-linkage instantiations for u4 (V) and u8 (U) ----
+#define DECL_WORD_SUITE(SFX, W) \
+extern "C" __global__ void encode_##SFX(I n, I p, I bx, L sh, const L *rp, const I *ix, const float *x, W *y, I *df, U *bad) { encode_impl<W>(n, p, bx, sh, rp, ix, x, y, df, bad); } \
+extern "C" __global__ void mark_##SFX(I n, I p, I bx, const L *r, const W *v, V *maps) { mark_impl<W>(n, p, bx, r, v, maps); } \
+extern "C" __global__ void block_pair_dots_##SFX(L np, I by, const I *pu, const I *pv, const L *cp, const W *tp, const double *dp, const float *a, const float *b, double *o) { block_pair_dots_impl<W>(np, by, pu, pv, cp, tp, dp, a, b, o); } \
+extern "C" __global__ void left1_##SFX(I n, I b, const L *p, const W *t, const double *d, const float *a, const float *c, const double *x, double *y) { multiply_impl<W, false, 1>(n, b, p, t, d, a, c, x, y); } \
+extern "C" __global__ void right1_##SFX(I n, I b, const L *p, const W *t, const double *d, const float *a, const float *c, const double *x, double *y) { multiply_impl<W, true, 1>(n, b, p, t, d, a, c, x, y); } \
+extern "C" __global__ void left8_##SFX(I n, I b, const L *p, const W *t, const double *d, const float *a, const float *c, const double *x, double *y) { multiply_impl<W, false, 8>(n, b, p, t, d, a, c, x, y); } \
+extern "C" __global__ void right8_##SFX(I n, I b, const L *p, const W *t, const double *d, const float *a, const float *c, const double *x, double *y) { multiply_impl<W, true, 8>(n, b, p, t, d, a, c, x, y); } \
+extern "C" __global__ void extract_A_##SFX(I nr, I b, const L *r, const W *y, const double *d, const float *a, const float *c, const I *sel, const L *rp, I *jo, float *o) { unpack_impl<W, false>(nr, b, r, y, d, a, c, sel, rp, jo, o); } \
+extern "C" __global__ void extract_B_##SFX(I nr, I b, const L *r, const W *y, const double *d, const float *a, const float *c, const I *sel, const L *rp, I *jo, float *o) { unpack_impl<W, true>(nr, b, r, y, d, a, c, sel, rp, jo, o); } \
+extern "C" __global__ void moments_A_##SFX(I n, I b, const L *r, const W *x, const double *rat, const float *a, const float *c, double *u, double *v, double *w) { EncodedOps<W, false>{RuntimeCodec<W>(b), r, x, rat, a, c}.moments(n, u, v, w); } \
+extern "C" __global__ void sums_A_##SFX(I n, I b, const L *r, const W *x, const double *rat, const float *a, const float *c, const double *y, double *u, double *v) { EncodedOps<W, false>{RuntimeCodec<W>(b), r, x, rat, a, c}.sums(n, y, u, v); } \
+extern "C" __global__ void scaled_A_##SFX(I n, I b, const L *r, const W *x, const double *rat, const float *a, const float *c, I w, const double *y, double *o) { EncodedOps<W, false>{RuntimeCodec<W>(b), r, x, rat, a, c}.scaled(n, w, y, o); } \
+extern "C" __global__ void grouped_A_##SFX(I n, I b, const L *r, const W *x, const double *rat, const float *a, const float *c, I w, const I *g, const double *y, double *o) { EncodedOps<W, false>{RuntimeCodec<W>(b), r, x, rat, a, c}.grouped(n, w, g, y, o); } \
+extern "C" __global__ void moments_B_##SFX(I n, I b, const L *r, const W *x, const double *rat, const float *a, const float *c, double *u, double *v, double *w) { EncodedOps<W, true>{RuntimeCodec<W>(b), r, x, rat, a, c}.moments(n, u, v, w); } \
+extern "C" __global__ void sums_B_##SFX(I n, I b, const L *r, const W *x, const double *rat, const float *a, const float *c, const double *y, double *u, double *v) { EncodedOps<W, true>{RuntimeCodec<W>(b), r, x, rat, a, c}.sums(n, y, u, v); } \
+extern "C" __global__ void scaled_B_##SFX(I n, I b, const L *r, const W *x, const double *rat, const float *a, const float *c, I w, const double *y, double *o) { EncodedOps<W, true>{RuntimeCodec<W>(b), r, x, rat, a, c}.scaled(n, w, y, o); } \
+extern "C" __global__ void grouped_B_##SFX(I n, I b, const L *r, const W *x, const double *rat, const float *a, const float *c, I w, const I *g, const double *y, double *o) { EncodedOps<W, true>{RuntimeCodec<W>(b), r, x, rat, a, c}.grouped(n, w, g, y, o); } \
+extern "C" __global__ void opk_load_##SFX(I m, I d, I b, I by, const L *ptr, const W *rec, const double *inv, const I *ids, const double *Z, double *sum, double *sq, L *nnz, double *Wout, double *batch) { opk_load_impl<W>(m, d, b, by, ptr, rec, inv, ids, Z, sum, sq, nnz, Wout, batch); } \
+extern "C" __global__ void opk_predict_##SFX(I n, I d, I bx, const L *ptr, const W *rec, const double *inv, const double *Wmat, const double *mean, const double *scale, const double *Z, double *out) { opk_predict_impl<W>(n, d, bx, ptr, rec, inv, Wmat, mean, scale, Z, out); }
+
+DECL_WORD_SUITE(u4, V)
+DECL_WORD_SUITE(u8, U)
+
+extern "C" __global__ void populate_u4_u4(I n, I p, I bx, I by, I s, const L *r, const V *v, const V *m, const L *pos, V *y) { populate_impl<V, V>(n, p, bx, by, s, r, v, m, pos, y); }
+extern "C" __global__ void populate_u4_u8(I n, I p, I bx, I by, I s, const L *r, const V *v, const V *m, const L *pos, U *y) { populate_impl<V, U>(n, p, bx, by, s, r, v, m, pos, y); }
+extern "C" __global__ void populate_u8_u4(I n, I p, I bx, I by, I s, const L *r, const U *v, const V *m, const L *pos, V *y) { populate_impl<U, V>(n, p, bx, by, s, r, v, m, pos, y); }
+extern "C" __global__ void populate_u8_u8(I n, I p, I bx, I by, I s, const L *r, const U *v, const V *m, const L *pos, U *y) { populate_impl<U, U>(n, p, bx, by, s, r, v, m, pos, y); }

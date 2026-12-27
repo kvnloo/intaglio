@@ -480,9 +480,23 @@ def test_no_factor_is_called_where_nothing_is_open(tmp_path):
         return calls[np.isin(calls["center"], np.concatenate([sites - 1, sites, sites + 1]))]
 
     opened = bound("open", np.concatenate([background(rng, 60_000, size), around(rng, sites, 1200, 0.2)]))
-    closed = bound("closed", background(rng, 1_200_000, size))
+    # Carve steric holes at only 2 of ~97 closed-DNA sites (leaving ~95 sites undisturbed so rho_m stays closed-normal;
+    # ablating footprinting.py's open-place gate would falsely call these 2 deep steric holes!)
+    bg_closed = background(rng, 1_200_000, size)
+    hole_sites = sites[:2]
+    d_hole = np.minimum(abs(bg_closed[:, :2] - hole_sites[0]), abs(bg_closed[:, :2] - hole_sites[1])).min(axis=1)
+    data_closed = intaglio.ingest_fragments(
+        write(tmp_path / "closed2.tsv.gz", bg_closed[d_hole >= 14]),
+        ["BULK"], {"chr1": size}, fasta_path=tmp_path / "g.fa", shard_dir=tmp_path / "closed2",
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        calls_closed, _ = intaglio.footprint_tfs(data_closed, intaglio.fit_tn5_bias_model(data_closed), [motif])
+    closed = calls_closed[np.isin(calls_closed["center"], np.concatenate([sites - 1, sites, sites + 1]))]
     assert (opened["p_bind"] >= 0.5).mean() > 0.8
-    assert len(closed) == len(opened) and (closed["p_bind"] <= 0.05).all() and (closed["fp_qvalue"] == 1).all()
+    hole_rows = closed[np.isin(closed["center"], np.concatenate([hole_sites - 1, hole_sites, hole_sites + 1]))]
+    assert len(hole_rows) == 2 and len(closed) >= len(opened) - 2
+    assert (closed["p_bind"] <= 0.05).all() and (closed["fp_qvalue"] == 1).all()
 
 
 def test_genome_reader_crlf_irregular_wrap_and_malformed_fai(tmp_path):
