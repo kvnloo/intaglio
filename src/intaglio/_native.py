@@ -115,6 +115,14 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.intaglio_shard_gc_and_bin_counts.restype = ctypes.c_int64
 
+    if hasattr(lib, "intaglio_count_kmers"):
+        lib.intaglio_count_kmers.argtypes = [c_u8_p, c_i64_p, c_i32_p, c_i64_p, c_i64_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32]
+        lib.intaglio_count_kmers.restype = None
+        lib.intaglio_sum_kmers.argtypes = [c_u8_p, c_i64_p, c_i64_p, c_i64_p, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32]
+        lib.intaglio_sum_kmers.restype = None
+        lib.intaglio_count_lengths.argtypes = [c_i32_p, c_i32_p, c_i32_p, c_u8_p, c_i64_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+        lib.intaglio_count_lengths.restype = None
+
     lib.intaglio_count_tn5_bias_chrom.argtypes = [
         c_i32_p, ctypes.c_int64, c_u8_p, ctypes.c_int64,
         ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
@@ -171,15 +179,11 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         lib.intaglio_dedup_frags_inplace.argtypes = [c_i32_p, ctypes.c_int64]
         lib.intaglio_dedup_frags_inplace.restype = ctypes.c_int64
 
-    if hasattr(lib, "intaglio_score_element_cands_chrom"):
-        lib.intaglio_score_element_cands_chrom.argtypes = [
-            c_u8_p, ctypes.c_int64,
-            c_i64_p, c_i64_p, c_i64_p, ctypes.c_int32,
-            c_i32_p, c_i64_p, c_i64_p, c_i64_p, c_i64_p, c_i64_p, c_i64_p, ctypes.c_int32,
-            c_f64_p, ctypes.c_int32, ctypes.c_int32,
-            c_f64_p, c_f64_p,
-        ]
-        lib.intaglio_score_element_cands_chrom.restype = None
+    if hasattr(lib, "intaglio_give_back_memory"):
+        lib.intaglio_give_back_memory.argtypes, lib.intaglio_give_back_memory.restype = [], None
+    if hasattr(lib, "intaglio_copies_within"):
+        lib.intaglio_copies_within.argtypes = [c_u8_p, c_i64_p, c_i64_p, c_f64_p, ctypes.c_int64, ctypes.c_int32]
+        lib.intaglio_copies_within.restype = None
 
     lib.intaglio_rivera_walther_scan.argtypes = [
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,

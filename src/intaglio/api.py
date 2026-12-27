@@ -249,7 +249,7 @@ class Intaglio:
         cell_mask: Optional[np.ndarray] = None,
         alpha: float = 0.05,
     ) -> pd.DataFrame:
-        """One-sample continuous multi-scale peak-free accessible-element calling."""
+        """Accessible elements of one sample, each judged against the closed DNA of the same sample (``call_accessible_elements``)."""
         if self.dataset is None:
             raise RuntimeError("Load or ingest a dataset first.")
         return call_accessible_elements(self.dataset, cell_mask=cell_mask, alpha=alpha)

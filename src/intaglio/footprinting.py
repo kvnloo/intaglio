@@ -12,8 +12,10 @@ import scipy.sparse as sp
 from scipy.stats import norm, t as student_t
 
 from ._native import get_native_lib
+from .differential import call_accessible_elements
 from .fragments import ChromatinDataset, read_chrom_sequence, read_chrom_shard
 from .io import MotifPWM, compute_exact_pwm_threshold, recalibrate_motifs_for_gc
+from .openness import lies_within
 from .store import CompactChromatinStore
 from .tn5_bias import Tn5BiasModel
 
@@ -435,12 +437,15 @@ def footprint_tfs(
     - Computes the LOCO Tn5 bias track ONCE per chromosome over scanned spans (50x faster across 800 motifs).
     - Recalibrates PWM thresholds to the genome's empirical GC composition via DP-quantized thresholds when `calibrate_to_genome_gc=True`.
     - Removes depth-dependent site truncation (`max_sites_per_motif_chrom=None` by default).
+    - Calls sites only in the places that `call_accessible_elements` finds open; elsewhere `p_bind` is at most `alpha`.
     - Optionally writes per-motif site tables as gzipped TSVs to `out_dir`.
     """
     del use_decoy_null  # deprecated no-op retained for backward API compatibility
     lib = get_native_lib()
     if lib is None or dataset.shard_dir is None or dataset.fasta_path is None:
         raise ValueError("footprint_tfs requires raw fragment shards, FASTA path, and native core.")
+    open_places = call_accessible_elements(dataset, cell_mask, alpha)          # first, so that its working memory is free again
+    open_places = open_places[open_places["significant"]]
 
     import pyfaidx
     fa = pyfaidx.Fasta(str(dataset.fasta_path))
@@ -816,6 +821,10 @@ def footprint_tfs(
         )
         p_bind[idx_m] = pb_m
         occ_score[idx_m] = occ_m
+
+    # 5. A site is called only in a place that is open (openness.py). Elsewhere its p_bind is at most alpha and its q is 1.
+    elsewhere = ~lies_within(open_places, df["chrom"].to_numpy(), df["center"].to_numpy())
+    p_bind[elsewhere], qvals[elsewhere] = np.minimum(p_bind[elsewhere], alpha), 1.0
 
     df["z_fp"] = z_fp.astype(np.float32)
     df["z_vspan"] = z_vspan.astype(np.float32)

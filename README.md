@@ -1,4 +1,4 @@
-# INTAGLIO v0.14.9
+# INTAGLIO v0.15.0
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,48 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.15.0
+
+**INTAGLIO now finds much more of the open chromatin in samples with few reads.** `call_elements()` compares every place in the genome with the closed DNA of the same sample. A place is called open if closed DNA would not explain how many fragments it holds and how short they are.
+
+![Agreement with ENCODE's peaks in 12 mouse tissues with 10%, 25% and all of the reads, and the number of places called in DNA without chromatin](figures/fig4_open_chromatin_by_depth.png)
+
+| Agreement with ENCODE's peaks (F1 in base pairs) | MACS3 3.0.3 | v0.14.9 | v0.15.0 |
+|---|---:|---:|---:|
+| 12 mouse tissues, 10% of the reads | 0.274 | 0.317 | **0.567** |
+| 12 mouse tissues, 25% of the reads | 0.483 | 0.548 | **0.676** |
+| 12 mouse tissues, all reads | 0.679 | 0.741 | **0.745** |
+| K562, 5% of the reads | 0.043 | 0.060 | **0.344** |
+| K562, 10% of the reads | 0.165 | 0.189 | **0.483** |
+| K562, 25% of the reads | 0.361 | 0.420 | **0.623** |
+| K562, all reads | 0.617 | 0.704 | **0.737** |
+| GM12878, 5% of the reads | 0.287 | 0.278 | **0.541** |
+| GM12878, 10% of the reads | 0.433 | 0.444 | **0.651** |
+| GM12878, 25% of the reads | 0.616 | 0.649 | **0.759** |
+| GM12878, all reads | 0.760 | 0.818 | **0.839** |
+
+- Each value is the mean over ENCODE's strict, default and ranked peak lists. In the mouse tissues, these three lists agree with each other at 0.73 to 0.78.
+- The 12 mouse tissues were not used while the method was developed; K562 and GM12878 were. 10% of the reads are 2.9 million read pairs per tissue on average.
+- With all reads, v0.15.0 is better than v0.14.9 in 7 of the 12 tissues.
+
+**What is better**
+
+- **More places.** With 10% of the reads, 44% of ENCODE's peaks hold the middle of a called place (28% in v0.14.9, 32% with MACS3).
+- **They show in a second replicate, too.** At this depth, 14,607 of 14,720 places per tissue hold more cuts than their surroundings in the second replicate as well (9,002 of 9,010 in v0.14.9, 10,127 of 10,780 with MACS3).
+- **Fewer false places.** In human DNA without chromatin, 64 places are called (203 in v0.14.9, 11,302 with MACS3). In four simulated samples whose counts scatter far more than chance and where nothing is open, 4 places are called instead of 8,859.
+- **Fewer false footprints.** In DNA without chromatin, those with q <= 0.05 fall from 185 to 39. The 26 with a probability of binding (`p_bind`) of 0.5 or more stay, since they lie in the false places.
+- **Calling is as fast as before, or faster.** It takes 9 s on K562 (15 s in v0.14.9), 12 s on PBMC 3k (14 s) and 20 s on PBMC 10k (20 s). Peak memory changes by -0.2 to +0.3 GB.
+
+**What changes for you**
+
+- **Other calls.** Functions, arguments and columns stay the same, but the list of places differs. With all reads it is longer: 49,653 places instead of 36,367 in K562, 119,498 instead of 90,134 in PBMC 10k.
+- **Wider places with few reads.** With 10% of the reads they are 1,135 bp wide on average (679 in v0.14.9), and 83% of their base pairs lie in a peak (98%). About half of the gain in F1 comes from the width: with every place drawn 600 bp wide, F1 is 0.406 (0.284 in v0.14.9, 0.307 with MACS3).
+- **Narrower places in the PBMC samples:** 508 bp on average in PBMC 3k (657 in v0.14.9) and 445 bp in PBMC 10k (699). 10x Genomics draws its peaks about 850 bp wide.
+- **Agreement with the lists of 10x Genomics:** F1 goes from 0.651 to 0.662 (3k) and from 0.662 to 0.629 (10k). With all places drawn 860 bp wide, it goes from 0.770 to 0.766 and from 0.764 to 0.773.
+- **Footprints only in called places.** Elsewhere `p_bind` is at most `alpha` and the q-value is 1, so a site in an open place that was missed is not called either. In GM12878 this removes 2% of the footprints with q <= 0.05. Agreement with ChIP-seq stays the same.
+- **A shallow sample without chromatin gives a few more false places:** 15 instead of 8 with 20% of the reads, 6 instead of 2 with 5%.
+- **Comparing footprints between two groups of cells takes longer:** 65 s instead of 46 s for 22 factors on PBMC 3k, because each group gets its own list of open places.
 
 ## What's new in v0.14.9
 
@@ -361,9 +403,9 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 - **Accuracy, memory, seed, and linking tradeoffs:** Mouse purity 0.8365 vs. 0.8519 (32.37 vs. 31.20 GB), Fly ARI 0.132 vs. 0.144, Arabidopsis 5-seed flip 0.0092 vs. 0.0023; default `link_genes()` recovers 349/400 BH and 311/400 `p_link>=0.5` PBMC 3k planted links and 402/402 BH and 394/402 `p_link>=0.5` on BMMC (v0.9.0 `embedding=False`: 397/400 BH and 370/400 `p_link>=0.5` on PBMC 3k; 378/402 on BMMC).
 - **Synthetic batch and stress trades:** On v0.6.1 fixtures, ordinary batch mixing is 0.353 vs. 0.463 (opposite-GC rises 0.0004 -> 0.207) and pure-GC imbalanced types give rank 0 (vs. 0.993); unscaled NB2 repeats give 4/5 FPs, and 11/32 extreme 1 Mb contig rare cases keep 4 axes.
 - **Raw-count paired DA can reverse broad contrasts (also in v0.7.1):** On BMMC monocytes vs. rest, raw counts call all 10 markers down (605 calls); 0/1 counts give 9 up, 0 down without GC (8,153 calls; with GC, 5 up and 3 down). Binary/capped paired DA with GC takes 2.6x–3.4x longer at flat peak RAM (-3 MB on 2.31M bins).
-- **Overdispersed NB2 elements, uneven nulls & TF panels:** Uniform 2 Mb Poisson gives 0 FPs; NB2 (phi=5) gives 116 at 6k frags and up to 610 at 60k. Uneven nulls reached 9.7% (130 bp) and 5.9% (two-peak) on the v0.13.1 set, vs 0.86% (130 bp), 1.67% (165 bp), 0.75% (210 bp, spread-dependent), and 0.46% (two-peak, unchanged 16->16) on this distinct 12-seed set; ENCODE scores 19/19/24 TFs.
-- **CPU execution, replay, and constants:** `fit_embedding()` runs on CPU, `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 15 open entries remain (3 periodicity thresholds retired as 1 grouped entry, plus #16; 290-bp upper bound, #13 `R_nfr` mult 4, #14 `k` mult [v0.14.1 8/40/81, 36 now], and #15 element 7-mer tracked openly).
-- **Short tandem repeats & deep naked `fp_significant`:** `M_eff` suppresses peaks on >=100 bp `(GGAA)_n` repeats (0/16 vs 16/16 in v0.13.1; real K562 planted recovery is 300/300 at full proper-pair depth, 286/300 on half-depth forward-R1 chr19–22). On 5x deep naked DNA, `fp_significant` stays 13,331 (filter on `p_bind >= 0.5`: 185 -> 90).
+- **Uneven nulls & TF panels:** Uneven nulls reached 9.7% (130 bp) and 5.9% (two-peak) on the v0.13.1 set, vs 0.86% (130 bp), 1.67% (165 bp), 0.75% (210 bp, spread-dependent), and 0.46% (two-peak, unchanged 16->16) on this distinct 12-seed set; ENCODE scores 19/19/24 TFs.
+- **Execution, replay, and constants:** `fit_embedding()` runs on CPU by default (`device="auto"` / `"cuda"` GPU acceleration since v0.14.8), `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 14 open entries remain tracked openly.
+- **Short tandem repeats & deep naked `fp_significant`:** `M_eff` suppresses peaks on >=100 bp `(GGAA)_n` repeats (0/16 vs 16/16 in v0.13.1; real K562 planted recovery is 300/300 at full proper-pair depth, 286/300 on half-depth forward-R1 chr19–22). Until v0.14.9, 5x deep naked DNA gave 13,331 `fp_significant` sites; since v0.15.0 sites are called only in open places.
 - **Focal tumor amplicons:** On narrow focal 4 Mb tumor amplicons where one subclone spans >1 Mb without distal contrast, copy-number-correlated cis pairs can stay elevated because only trans and >1 Mb distal chromatin serve as null controls.
 
 ## What's new in v0.7.0
@@ -622,13 +664,17 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 
 1. **Tn5 and GC physics:** detects the cut-site convention, fits a leave-one-chromosome-out 9-bp k-mer and dinucleotide Tn5 bias model with Empirical-Bayes shrinkage, and fits per-cell fragment-GC tilts.
 2. **Conditional spectral embedding:** deduplicates exact copies via Rasch collision probability, removes censoring and GC nuisance structure, selects rank against a genomic-horizon signed hollow Wishart edge, and projects queries via streaming `O(P x D)` `transform()`.
-3. **Peak-free DA and element calling:** a continuous multi-scale Binomial likelihood-ratio scan with donor-aware dispersion, permutation FDR, and a 64-bp local-background fragment mode (falling back to a trimmed-background multiscale scan on tiles).
-4. **Gene activity:** raw sums over promoter and gene body or, after `fit_embedding()`, scores pooled four steps along the 15-nearest-neighbour graph, with each gene's pattern scaled by the share of its variance that is not counting noise. A gene without biological variation comes out flat, and so does every gene when the embedding finds no structure.
-5. **Footprints and regulatory links:** Tn5-deconvolved footprints, two-condition differential footprinting, peak-free motif deviations, and cis-links exported as TF × gene priors for [`nomos-grn`](https://pypi.org/project/nomos-grn/).
+3. **Differential accessibility:** a multi-scale Binomial likelihood-ratio scan that needs no peaks, with donor-aware dispersion and a permutation FDR.
+4. **Open places of one sample:** a window around every 64 bp is compared with closed DNA, which is learned from the quarter of all windows farthest from any place that stands out.
+   - Four things are learned there: how many fragments to expect from the surroundings, where the enzyme likes to cut, how widely counts scatter, and how long fragments are.
+   - A place reaches as far as cuts lie at least twice as densely as around it. The false discovery rate counts every window of the genome.
+   - Tile matrices hold no fragments; there a multi-scale scan over a trimmed background is used.
+5. **Gene activity:** raw sums over promoter and gene body or, after `fit_embedding()`, scores pooled four steps along the 15-nearest-neighbour graph, with each gene's pattern scaled by the share of its variance that is not counting noise. A gene without biological variation comes out flat, and so does every gene when the embedding finds no structure.
+6. **Footprints and regulatory links:** Tn5-deconvolved footprints in open places, two-condition differential footprinting, peak-free motif deviations, and cis-links exported as TF × gene priors for [`nomos-grn`](https://pypi.org/project/nomos-grn/).
 
 ## Limitations
 
-- Element calls are broader than MACS3 or 10x narrow peaks (12.21% vs 3.94% of hg38), and narrowest-first claiming can fragment uniform broad domains.
+- Repeats of which the reference genome holds too few copies can be called open. In human DNA without chromatin, 42 of the 64 false places lie in ENCODE's blacklist; remove these regions where they matter.
 - Legacy v0.4.0 standalone `p_bind` was weak on the sparse scATAC chr19–22 all-site setup (0.5383; accessibility + PWM 0.6473 vs. adding `p_bind` 0.6354; on the separate v0.10.0+ in-peak GM12878 IDR ChIP setup, standalone `p_bind` scores 0.7921 on PBMC 3k and 0.8080 on PBMC 10k).
 - After `fit_embedding()`, `gene_activity()` returns scores in which neighbouring cells share counts. Use them to view markers and to name cells, not to test for differences or to correlate genes; `compute_gene_activity(ds, tss_df)` returns the raw sums for that. In a cell type sequenced ten times shallower than the rest, strong contrasts come out 7% to 15% smaller.
 - `batch_labels` removes additive batch offsets only; don't enable it across compositionally distinct conditions such as tumor vs normal.
@@ -637,7 +683,7 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 
 <details><summary>Full limitations</summary>
 
-- **One-sample element calling (v0.4.0 history):** PBMC 10k coverage fell from 30.82% to 12.21% in v0.4.0 (F1 0.397 vs. Cell Ranger ARC peaks) and was replaced in v0.5.0 by unmasked 10 kb / 100 kb local background (2.14% coverage, F1 0.6835). Use two-sample `differential_accessibility()` for broad marks.
+- **Open places of one sample:** `call_elements()` compares each place with the 10 kb around it, so it finds places up to a few kilobases wide. Use `differential_accessibility()` between two samples for broad domains.
 - **Tile-matrix and AnnData column order:** `from_tile_matrix()` and `from_anndata()` drop low-count tiles (`min_leaf_count`) and sort columns into genomic `(chrom, start)` order; pass `X_new` in the exact leaf order of `dataset.X_leaf`.
 - **Standalone `p_bind` on sparse scATAC:** On 12× enhancer domes, steric filtering reaches AUROC >= 0.95 with 0.0% naked-DNA FPs. On the legacy v0.4.0 sparse PBMC 10k chr19–22 all-site setup, `p_bind` scored 0.5383 (`acc+PWM+p_bind` 0.6354 vs. `acc+PWM` 0.6473); on the different v0.10.0+ in-peak GM12878 IDR ChIP setup, standalone `p_bind` scores 0.8080 (true per-base steric cuts still benefit from deeper pseudobulk).
 - **Motif comparator and GC skew:** the comparator is a Python chromVAR-style implementation, not the R package. Under extreme 16× GC skew, residual motif-group shifts fall from >1.1 (v0.1.0) to ~0.3 z; on a two-group ×3 promoter-class contrast, z std is 1.43 (3.3–4.5 in v0.1.0).
@@ -657,9 +703,9 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
 | Exact-copy Rasch gate & censoring survival | `log P(X_i | nnz_i) < -2 ln(N)` lazy Rasch gate; per-margin vacancy `(h+d)/(p+1)`, DOF `n_zeros > n+p`, top-128 Poisson extreme check `E_above < ln(np)` | Eliminates exact copies and count censoring without collapsing homogeneous types or saturated Poisson |
 | Spectral GC projection & depth prior | Empirical GC bins (`round(g * mean_w)`) with depth-slope interaction; within-batch log-depth prior amplitude `1.0 * (E/(E+noise))/t` | Removes non-parametric GC bias and guides depth-confounded power without fitting depth as a signal |
 | Motif-deviation quadrature | 8 log-accessibility strata × 16 GC bins, degree 3 | Per-cell conditioning (`lam_eb = 0.25`, logits ±12, step ±1.5, decoy target ≥ 16, chunk 16,384 cells) |
-| Genomic-horizon signed null, TW pad & Lanczos | 4 random-phase draws (`H_bp = max(32768, 32*w)`, `rho <= 1.0`, unit mass `1.0`); `edge + sqrt(2)*3.5*tw`; dense `eigvalsh` for `n <= 256`, `min_steps = 24` + 2-step convergence | Uncapped rank (`max_rank = None`), polar `D = 2*K*` unit-sphere readout (`2.0 * sqrt(k_eff)`) |
+| Genomic-horizon Block-QVE & Lanczos | Deterministic 2-grid Residual-Congruence Block-QVE (`H_bp = max(32768, 32*w)`, two half-shifted Bayes-odds grids `0.0 / 0.5`, Jacobi `<= 32` + LAPACK above); dense `eigvalsh` for `n <= 256`, `min_steps = 24` + 2-step convergence | Uncapped rank (`max_rank = None`), polar `D = 2*K*` unit-sphere readout (`2.0 * sqrt(k_eff)`); `n_signed_draws` and `tw_pad` retired in v0.14.9 |
 | DA mirrors, widths and capped-count expectation | `n_mirrors = max(20, ceil(1 / alpha) - 1)`; `max_width_bp = None`; 32 depth bins, self-stopping Newton (`tol = 1e-10`), `P(Pois(mu_top) > C) > 1e-3` trigger | Mirror count scales with α; exact censored-Poisson expectation in cell, paired-donor, and nested-donor designs |
-| One-sample element background | Fragment path: 64-bp sub-bins, 96-bit dedup, `2*nfr_upper` window, 10/100 kb + global bg, `f_pair`, BY FDR; FASTA seq step: bg-only LOCO 7-mer (sensitive #15; canonical-pair scaled Gamma-Poisson EB MLE `0.5*alpha` (`5.0` fallback if <4 k-mers/<10 counts, stride-1 valid-kmer bg), up to `799,999` strided rows/chr, `>=200` frags, `+/-2`-bin exclusion pad, `10 kb` flank, `+/-6` log clip, 16-Mb chunks) x linear `M_eff` (`k=clip(ceil(log4(L_chrom)),8,31)`); tile fallback: `mu+4*sqrt(mu)` trim, `C_pois=1000` | Peak-free element calling with sequence-aware background & BY FDR |
+| One-sample element calling | Fragments: windows every 64 bp, two nucleosome-free lengths wide; surroundings of 10 kb, 100 kb and the genome; closed DNA from the farthest quarter of all windows; 7-mers; 8 length classes per doubling; density smoothed over blocks of 64 bp to 8 kb; edges at twice the density of the surroundings. Tile matrices: `mu + 4*sqrt(mu)` trim, `C_pois = 1000` | Five of them matter, tracked openly. Change of the mean F1 of 12 tests in points: surroundings of 5 kb −5.6, of 20 kb −0.3; least expected number at half the genome's mean −1.2, at twice −2.5; edges at 1.5 times the density +0.1, at 2.5 times −2.5, at 3 times −5.8; density not averaged over a nucleosome-free length −1.1. Words half or twice as long for counting repeats give 21 or 117 instead of 64 false places in human DNA without chromatin |
 | Differential footprinting variance | Paired-end factor 2.0; `d0 = 10`; `df = max(2, 0.5*(TA+TB) - 2)` | Two-cuts-per-fragment bound, dispersion floor and fragment-df Student-t |
 | Footprinting centering and `p_bind` | Closed-chromatin `rho_m` (`T_m >= 1`, >=30 controls, median-T weights, 50 pseudo-count), tested `T_m >= 5`, per-motif BY `fp_qvalue`, SBB `B(q)`, decoupled `P(open)` (`pi/sqrt(3)` normal-logistic scale, `z_open=min(z_rel, z_abs)`), 1D-DP mean-field NFR Boltzmann `P(occ)` (`occ_temp=1.0`, `kl_mult=2.0`, `jeffreys=0.5`), pure multiplicative Noisy-OR prior `alpha * P(occ)` | Strictly per-motif calibration; zero cross-motif pooling; `p_bind <= alpha` when `q >= 1/e` |
 | Nucleosome periodicity | 10-bp B-DNA helical-pitch bins on `[20, 290)` bp (`M=27`; `290 bp` upper bound sensitive); exact unimodal vs tight upper-bound bimodal PAVA Quasi-BIC (`dk=max(3, p1-p0+2)`, `phi1=max(1, D1/(M-p1))`) | Retires `1.15x`, `z=5.0`, `0.05x`; `290 bp` dinucleosome ceiling tracked openly |
@@ -680,7 +726,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.14.9},
+  version = {0.15.0},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

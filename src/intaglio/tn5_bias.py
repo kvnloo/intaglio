@@ -312,12 +312,15 @@ def _detect_tn5_cut_shifts(
     dataset: ChromatinDataset,
     fa,
     max_shift: int = 6,
+    unique: Optional[list] = None,
 ) -> Tuple[int, int]:
     """Auto-detect arbitrary Tn5 cut-site shift convention (sL, sR) via palindromic KL + reverse-complement symmetry.
 
     Scans offsets in [-max_shift, +max_shift] independently on left and right fragment ends across up to
     4 chromosomes, finding the exact pair where the 9-bp central Tn5 homodimer motif is centered and
     left-cut base composition matches reverse-complemented right-cut composition.
+
+    ``unique`` may hold the fragments of each chromosome (``start``, ``end``) without their duplicates, in order; else they are read.
     """
     n_chroms = len(dataset.chroms)
     # Accumulate base counts around raw start (L) and raw end (R) at offsets [-15..+15]
@@ -330,10 +333,15 @@ def _detect_tn5_cut_shifts(
     for cid, cname in enumerate(dataset.chroms):
         if cname not in fa:
             continue
-        frags = read_chrom_shard(dataset.shard_dir, cid, n_chroms, memmap=True)
-        if frags.shape[0] < 200:
-            continue
-        f_sub_i32, n_uniq_chr = _dedup_shard_subsample_streaming(frags, get_native_lib(), max_keep=50_000)
+        if unique is None:
+            frags = read_chrom_shard(dataset.shard_dir, cid, n_chroms, memmap=True)
+            if frags.shape[0] < 200:
+                continue
+            f_sub_i32, n_uniq_chr = _dedup_shard_subsample_streaming(frags, get_native_lib(), max_keep=50_000)
+        else:
+            n_uniq_chr = unique[cid].start.size
+            step = max(1, n_uniq_chr // 50_000)
+            f_sub_i32 = np.stack([unique[cid].start[::step], unique[cid].end[::step]], axis=1)
         if n_uniq_chr < 200:
             continue
         fa_chr = fa[cname]
@@ -361,11 +369,11 @@ def _detect_tn5_cut_shifts(
                 continue
             w0 = max(0, c0 - pad_bp)
             w1 = min(clen, c1 + pad_bp)
-            seq_b = _BASE_LUT[np.frombuffer(str(fa_chr[w0:w1]).encode("ascii"), dtype=np.uint8)]
+            seq_b = np.frombuffer(str(fa_chr[w0:w1]).encode("ascii"), dtype=np.uint8)
             for c_c, acc in ((cL_c, cnt_L), (cR_c, cnt_R)):
                 if c_c.size == 0:
                     continue
-                B = seq_b[(c_c - w0)[:, None] + offs[None, :]]
+                B = _BASE_LUT[seq_b[(c_c - w0)[:, None] + offs[None, :]]]
                 for j in range(W_ext):
                     col = B[:, j]
                     col = col[col >= 0]
@@ -425,6 +433,14 @@ def _detect_tn5_cut_shifts(
     return best_pair
 
 
+def tn5_cut_shifts(dataset: ChromatinDataset, fa, unique: Optional[list] = None) -> Tuple[int, int]:
+    """``_detect_tn5_cut_shifts``, once for each set of fragments and genome."""
+    asked = str(dataset.shard_dir), str(fa.filename)
+    if getattr(dataset, "_cut_shifts", (None,))[0] != asked:
+        dataset._cut_shifts = asked, _detect_tn5_cut_shifts(dataset, fa, unique=unique)
+    return dataset._cut_shifts[1]
+
+
 def fit_tn5_bias_model(
     dataset: ChromatinDataset,
     fasta_path: Optional[str | Path] = None,
@@ -451,7 +467,7 @@ def fit_tn5_bias_model(
         for fu_h in _iter_dedup_shard_chunks(fm_h, lib):
             dedup_len_hist += np.bincount(np.clip(fu_h[:, 1] - fu_h[:, 0], 0, 1023), minlength=1024)[:1024]
     block_bp = int(_infer_phys_tn5(dedup_len_hist).nuc_repeat_bp) if int(dedup_len_hist.sum()) > 0 else int(dataset.physics.nuc_repeat_bp)
-    shift_L, shift_R = _detect_tn5_cut_shifts(dataset, fa)
+    shift_L, shift_R = tn5_cut_shifts(dataset, fa)
 
     k_max = max(k_candidates)
     n_kmax = 1 << (2 * k_max)

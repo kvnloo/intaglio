@@ -36,6 +36,9 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace {
 
@@ -79,6 +82,12 @@ inline int base_to_2bit(uint8_t c) {
         case 'T': case 't': return 3;
         default: return -1;
     }
+}
+
+inline std::array<int8_t, 256> letters_to_2bit() {
+    std::array<int8_t, 256> code;
+    for (int c = 0; c < 256; ++c) code[static_cast<size_t>(c)] = static_cast<int8_t>(base_to_2bit(static_cast<uint8_t>(c)));
+    return code;
 }
 
 inline uint32_t revcomp_kmer(uint32_t code, int k) {
@@ -1158,6 +1167,86 @@ int64_t intaglio_shard_gc_and_bin_counts(
 
     }
     return n_frags;
+}
+
+// ---------------------------------------------------------------------------
+// 2b. k-mers around every base of a piece of a chromosome, bin by bin (openness.py)
+// ---------------------------------------------------------------------------
+// seq holds k / 2 letters more than n_bases on either side; a k-mer with an unknown letter is left out. All sums are taken
+// in integers, so they do not depend on the number of threads.
+
+// For each k-mer: how many of these cuts it got (cuts are bases of the piece), and the sum of the weights of its bases; both
+// only in bins with a weight above 0. This one and the next are called from several threads, each with a chromosome of its own.
+void intaglio_count_kmers(const uint8_t* seq, const int64_t* weight, const int32_t* cuts, int64_t* got, int64_t* due,
+                          int64_t n_cuts, int64_t n_bases, int32_t k, int32_t bin_bp) {
+    if (!seq || !weight || !got || !due || n_bases <= 0 || k <= 0 || k > 15 || bin_bp <= 0) return;
+    const uint32_t mask = (1u << (2 * k)) - 1u;
+    const std::array<int8_t, 256> letter = letters_to_2bit();
+    for (int64_t c = 0; c < n_cuts; ++c) {
+        if (!cuts || cuts[c] < 0 || cuts[c] >= n_bases) continue;
+        if (weight[cuts[c] / bin_bp] <= 0) continue;
+        uint32_t code = 0;
+        bool known = true;
+        for (int32_t j = 0; j < k; ++j) {                        // the k-mer around base b begins at seq[b]
+            const int base = letter[seq[cuts[c] + j]];
+            known = known && base >= 0;
+            code = (code << 2) | static_cast<uint32_t>(base & 3);
+        }
+        if (known) ++got[code];
+    }
+    for (int64_t b = 0; b * bin_bp < n_bases; ++b) {
+        if (weight[b] <= 0) continue;
+        const int64_t begin = b * bin_bp, end = std::min<int64_t>(begin + bin_bp, n_bases);
+        uint32_t code = 0;
+        int32_t known = 0;                                       // letters in a row that are known
+        for (int64_t i = begin; i < end + k - 1; ++i) {
+            const int base = letter[seq[i]];
+            known = base < 0 ? 0 : known + 1;
+            code = ((code << 2) | static_cast<uint32_t>(base & 3)) & mask;
+            if (i >= begin + k - 1 && known >= k) due[code] += weight[b];
+        }
+    }
+}
+
+// For each bin: the sum of the values of the k-mers around its bases, and how many are known.
+void intaglio_sum_kmers(const uint8_t* seq, const int64_t* value, int64_t* total, int64_t* known_in, int64_t n_bases, int32_t k, int32_t bin_bp) {
+    if (!seq || !value || !total || !known_in || n_bases <= 0 || k <= 0 || k > 15 || bin_bp <= 0) return;
+    const uint32_t mask = (1u << (2 * k)) - 1u;
+    const std::array<int8_t, 256> letter = letters_to_2bit();
+    uint32_t code = 0;
+    int32_t known = 0;                                           // letters in a row that are known
+    for (int64_t b = 0, i = 0; b * bin_bp < n_bases; ++b) {
+        const int64_t end = std::min<int64_t>((b + 1) * bin_bp, n_bases) + k - 1;
+        int64_t sum = 0, count = 0;
+        for (; i < end; ++i) {
+            const int base = letter[seq[i]];
+            known = base < 0 ? 0 : known + 1;
+            code = ((code << 2) | static_cast<uint32_t>(base & 3)) & mask;
+            if (known >= k) {
+                sum += value[code];
+                ++count;
+            }
+        }
+        total[b] = sum;
+        known_in[b] = count;
+    }
+}
+
+// Counts the fragments of each class of length that have a cut in a window, once for each window. row[c] is the row of the table
+// for the window of all bins within reach of bin c, -1 if there is none; class_of gives the class of each length up to longest.
+void intaglio_count_lengths(const int32_t* start, const int32_t* end, const int32_t* row, const uint8_t* class_of, int64_t* table,
+                            int64_t n_frags, int64_t n_bins, int32_t longest, int32_t n_classes, int32_t reach, int32_t bin_bp) {
+    if (!start || !end || !row || !class_of || !table || n_frags <= 0 || n_bins <= 0 || bin_bp <= 0 || n_classes <= 0 || longest < 0 || reach < 0) return;
+    for (int64_t i = 0; i < n_frags; ++i) {
+        const int64_t first = std::clamp<int64_t>(start[i] / bin_bp, 0, n_bins - 1), last = std::clamp<int64_t>((end[i] - 1) / bin_bp, first, n_bins - 1);
+        const int64_t kind = class_of[std::clamp(end[i] - start[i], 0, longest)];
+        const auto count = [&](int64_t from, int64_t to) {
+            for (int64_t c = std::max<int64_t>(from, 0); c <= std::min(to, n_bins - 1); ++c)
+                if (row[c] >= 0) ++table[row[c] * static_cast<int64_t>(n_classes) + kind];
+        };
+        count(first - reach, first + reach);
+        count(std::max(last - reach, first + reach + 1), last + reach);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2517,259 +2606,37 @@ int64_t intaglio_dedup_frags_inplace(int32_t* frags, int64_t n_frags) {
     return n_uniq;
 }
 
-void intaglio_score_element_cands_chrom(
-    const uint8_t* span_buf,
-    int64_t total_buf_len,
-    const int64_t* span_gen_starts,
-    const int64_t* span_buf_offs,
-    const int64_t* span_lens,
-    int32_t n_spans,
-    const int32_t* cand_span_idx,
-    const int64_t* cand_el_s,
-    const int64_t* cand_el_e,
-    const int64_t* cand_sum_s,
-    const int64_t* cand_sum_e,
-    const int64_t* cand_fl_s,
-    const int64_t* cand_fl_e,
-    int32_t n_cands,
-    const double* log_kmer,
-    int32_t k_core,
-    int32_t k_meff,
-    double* out_b_rat,
-    double* out_meff
-) {
-    if (n_cands <= 0 || !out_b_rat || !out_meff) return;
-    const bool use_bias = (log_kmer != nullptr && k_core >= 1 && k_core <= 11);
-    const int32_t half_k = k_core / 2;
-    const int32_t right_k = k_core - half_k;
-    const int32_t km = (k_meff >= 1 && k_meff <= 31) ? k_meff : 0;
-    const uint64_t km_mask = (km > 0) ? ((uint64_t{1} << (2 * km)) - uint64_t{1}) : uint64_t{0};
-    constexpr int64_t MAX_TILE_BP = 1048576; // 1 MiB tile cap -> <= 12 MiB prefix-sum RAM/thread even on 250-Mb spans
-
-    std::vector<double> exp_sym;
-    uint32_t kc_mask = 0u;
-    if (use_bias) {
-        const size_t n_kc = size_t{1} << (2 * k_core);
-        kc_mask = static_cast<uint32_t>(n_kc - 1u);
-        exp_sym.resize(n_kc);
-        for (size_t c = 0; c < n_kc; ++c) {
-            size_t rc = 0;
-            size_t tmp = c;
-            for (int32_t j = 0; j < k_core; ++j) {
-                rc = (rc << 2) | (3u - (tmp & 3u));
-                tmp >>= 2;
-            }
-            double lf = log_kmer[c];
-            double lr = log_kmer[rc];
-            if (lf < -6.0) lf = -6.0;
-            if (lf > 6.0) lf = 6.0;
-            if (lr < -6.0) lr = -6.0;
-            if (lr > 6.0) lr = 6.0;
-            exp_sym[c] = 0.5 * (std::exp(lf) + std::exp(lr));
-        }
-    }
-
-    std::vector<int32_t> sp_head(static_cast<size_t>(std::max<int32_t>(n_spans, 0)), -1);
-    std::vector<int32_t> cand_next(static_cast<size_t>(n_cands), -1);
-    for (int32_t i = n_cands - 1; i >= 0; --i) {
-        out_b_rat[i] = 1.0;
-        out_meff[i] = 1.0;
-        const int32_t si = cand_span_idx[i];
-        if (si >= 0 && si < n_spans) {
-            cand_next[static_cast<size_t>(i)] = sp_head[static_cast<size_t>(si)];
-            sp_head[static_cast<size_t>(si)] = i;
-        }
-    }
-
-    // Helper: fill tiled prefix arrays for span sub-range [t0, t1) using context [ctx0, ctx1)
-    auto build_tile_prefix = [&](const uint8_t* sp, int64_t sp_len, int64_t t0, int64_t t1,
-                                 std::vector<double>& pref_b, std::vector<int32_t>& pref_n) {
-        const int64_t t_len = t1 - t0;
-        pref_b.assign(static_cast<size_t>(t_len + 1), 0.0);
-        pref_n.assign(static_cast<size_t>(t_len + 1), 0);
-        if (t_len <= 0 || sp_len < k_core) return;
-        const int64_t scan0 = std::max<int64_t>(0, t0 - half_k);
-        const int64_t scan1 = std::min<int64_t>(sp_len, t1 + right_k - 1);
-        uint32_t code = 0u;
-        int32_t run = 0;
-        for (int64_t p = scan0; p < scan1; ++p) {
-            int b = base_to_2bit(sp[p]);
-            if (b < 0) {
-                code = 0u;
-                run = 0;
-            } else {
-                code = ((code << 2) | static_cast<uint32_t>(b)) & kc_mask;
-                ++run;
-                if (run >= k_core) {
-                    const int64_t x = p - (right_k - 1);
-                    if (x >= t0 && x < t1) {
-                        pref_b[static_cast<size_t>(x - t0 + 1)] = exp_sym[code];
-                        pref_n[static_cast<size_t>(x - t0 + 1)] = 1;
-                    }
-                }
-            }
-        }
-        for (int64_t x = 1; x <= t_len; ++x) {
-            pref_b[static_cast<size_t>(x)] += pref_b[static_cast<size_t>(x - 1)];
-            pref_n[static_cast<size_t>(x)] += pref_n[static_cast<size_t>(x - 1)];
-        }
-    };
-
-    // Helper: O(1)-RAM direct scan for any single candidate whose flank window exceeds MAX_TILE_BP
-    auto score_cand_direct = [&](const uint8_t* sp, int64_t sp_len, int64_t s0, int64_t s1, int64_t f0, int64_t f1) -> double {
-        const int64_t scan0 = std::max<int64_t>(0, f0 - half_k);
-        const int64_t scan1 = std::min<int64_t>(sp_len, f1 + right_k - 1);
-        uint32_t code = 0u;
-        int32_t run = 0;
-        double acc_in = 0.0, acc_fl = 0.0;
-        int32_t n_in = 0, n_fl = 0;
-        for (int64_t p = scan0; p < scan1; ++p) {
-            int b = base_to_2bit(sp[p]);
-            if (b < 0) { code = 0u; run = 0; continue; }
-            code = ((code << 2) | static_cast<uint32_t>(b)) & kc_mask;
-            ++run;
-            if (run >= k_core) {
-                const int64_t x = p - (right_k - 1);
-                if (x >= s0 && x < s1) { acc_in += exp_sym[code]; ++n_in; }
-                else if (x >= f0 && x < f1) { acc_fl += exp_sym[code]; ++n_fl; }
-            }
-        }
-        if (n_in > 0 && n_fl > 0) {
-            return std::max(1e-3, (acc_in / static_cast<double>(n_in)) / std::max(acc_fl / static_cast<double>(n_fl), 1e-6));
-        }
-        return 1.0;
-    };
-
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 16)
+// Hands memory that is no longer in use back to the system, where the C library would keep it for itself.
+void intaglio_give_back_memory() {
+#ifdef __GLIBC__
+    malloc_trim(0);
 #endif
-    for (int32_t si = 0; si < n_spans; ++si) {
-        const int32_t ci0 = sp_head[static_cast<size_t>(si)];
-        if (ci0 < 0 || !span_buf) continue;
-        const int64_t sp_off = span_buf_offs[si];
-        const int64_t sp_len = span_lens[si];
-        if (sp_off < 0 || sp_len <= 0 || sp_off + sp_len > total_buf_len) continue;
-        const uint8_t* sp = span_buf + sp_off;
-        const int64_t sp_gs = span_gen_starts[si];
+}
 
-        std::vector<double> pref_b;
-        std::vector<int32_t> pref_n;
-        std::vector<uint64_t> codes;
-
-        auto eval_meff = [&](int32_t i) {
-            if (km <= 0) return;
-            const int64_t e0 = std::max<int64_t>(0, cand_el_s[i] - sp_gs);
-            const int64_t e1 = std::min<int64_t>(sp_len, cand_el_e[i] - sp_gs);
-            const int64_t el_n = e1 - e0;
-            if (el_n < km) return;
-            codes.clear();
-            codes.reserve(static_cast<size_t>(el_n - km + 1));
-            uint64_t cur = 0u;
-            int32_t run = 0;
-            for (int64_t x = e0; x < e1; ++x) {
-                int b = base_to_2bit(sp[x]);
-                if (b < 0) { cur = 0u; run = 0; }
-                else {
-                    cur = ((cur << 2) | static_cast<uint64_t>(b)) & km_mask;
-                    ++run;
-                    if (run >= km) codes.push_back(cur);
-                }
-            }
-            const size_t n_v = codes.size();
-            if (n_v > 0) {
-                std::sort(codes.begin(), codes.end());
-                double sum_sq = 0.0;
-                for (size_t a = 0; a < n_v;) {
-                    size_t b_i = a + 1;
-                    while (b_i < n_v && codes[b_i] == codes[a]) ++b_i;
-                    const double cnt = static_cast<double>(b_i - a);
-                    sum_sq += cnt * cnt;
-                    a = b_i;
-                }
-                out_meff[i] = std::max(1.0, sum_sq / static_cast<double>(n_v));
-            }
-        };
-
-        if (!use_bias || sp_len < k_core) {
-            for (int32_t i = ci0; i >= 0; i = cand_next[static_cast<size_t>(i)]) {
-                eval_meff(i);
-            }
-            continue;
+// For each stretch of seq from begin[i] to end[i]: the mean number of times that its k-mers occur within it, 1 if it has none.
+void intaglio_copies_within(const uint8_t* seq, const int64_t* begin, const int64_t* end, double* copies, int64_t n, int32_t k) {
+    if (!seq || !begin || !end || !copies || n <= 0 || k <= 0 || k > 31) return;
+    const std::array<int8_t, 256> letter = letters_to_2bit();
+    const uint64_t mask = (uint64_t{1} << (2 * k)) - 1;
+    std::vector<uint64_t> kmers;
+    for (int64_t i = 0; i < n; ++i) {
+        if (begin[i] < 0 || end[i] <= begin[i]) { copies[i] = 1.0; continue; }
+        kmers.clear();
+        uint64_t code = 0;
+        int32_t known = 0;                                       // letters in a row that are known
+        for (int64_t x = begin[i]; x < end[i]; ++x) {
+            const int base = letter[seq[x]];
+            known = base < 0 ? 0 : known + 1;
+            code = ((code << 2) | static_cast<uint64_t>(base & 3)) & mask;
+            if (known >= k) kmers.push_back(code);
         }
-
-        if (sp_len <= MAX_TILE_BP) {
-            build_tile_prefix(sp, sp_len, 0, sp_len, pref_b, pref_n);
-            for (int32_t i = ci0; i >= 0; i = cand_next[static_cast<size_t>(i)]) {
-                const int64_t s0 = std::max<int64_t>(0, std::min<int64_t>(sp_len, cand_sum_s[i] - sp_gs));
-                const int64_t s1 = std::max<int64_t>(s0, std::min<int64_t>(sp_len, cand_sum_e[i] - sp_gs));
-                const int64_t f0 = std::max<int64_t>(0, std::min<int64_t>(s0, cand_fl_s[i] - sp_gs));
-                const int64_t f1 = std::max<int64_t>(s1, std::min<int64_t>(sp_len, cand_fl_e[i] - sp_gs));
-                const int32_t n_in = pref_n[static_cast<size_t>(s1)] - pref_n[static_cast<size_t>(s0)];
-                const int32_t n_fl = (pref_n[static_cast<size_t>(s0)] - pref_n[static_cast<size_t>(f0)])
-                                   + (pref_n[static_cast<size_t>(f1)] - pref_n[static_cast<size_t>(s1)]);
-                if (n_in > 0 && n_fl > 0) {
-                    const double acc_in = pref_b[static_cast<size_t>(s1)] - pref_b[static_cast<size_t>(s0)];
-                    const double acc_fl = (pref_b[static_cast<size_t>(s0)] - pref_b[static_cast<size_t>(f0)])
-                                        + (pref_b[static_cast<size_t>(f1)] - pref_b[static_cast<size_t>(s1)]);
-                    out_b_rat[i] = std::max(1e-3, (acc_in / static_cast<double>(n_in)) / std::max(acc_fl / static_cast<double>(n_fl), 1e-6));
-                }
-                eval_meff(i);
-            }
-        } else {
-            // Giant span (> 1 MiB): group sorted candidates into <= 1 MiB tiles (strict <= 12 MiB prefix-sum RAM!)
-            std::vector<int32_t> sp_cands;
-            for (int32_t i = ci0; i >= 0; i = cand_next[static_cast<size_t>(i)]) sp_cands.push_back(i);
-            std::sort(sp_cands.begin(), sp_cands.end(), [&](int32_t a, int32_t b) {
-                return cand_fl_s[a] < cand_fl_s[b];
-            });
-            size_t idx = 0;
-            while (idx < sp_cands.size()) {
-                const int32_t i0 = sp_cands[idx];
-                const int64_t s0_0 = std::max<int64_t>(0, std::min<int64_t>(sp_len, cand_sum_s[i0] - sp_gs));
-                const int64_t s1_0 = std::max<int64_t>(s0_0, std::min<int64_t>(sp_len, cand_sum_e[i0] - sp_gs));
-                const int64_t f0_0 = std::max<int64_t>(0, std::min<int64_t>(s0_0, cand_fl_s[i0] - sp_gs));
-                const int64_t f1_0 = std::max<int64_t>(s1_0, std::min<int64_t>(sp_len, cand_fl_e[i0] - sp_gs));
-                if ((f1_0 - f0_0) > MAX_TILE_BP) {
-                    out_b_rat[i0] = score_cand_direct(sp, sp_len, s0_0, s1_0, f0_0, f1_0);
-                    eval_meff(i0);
-                    ++idx;
-                    continue;
-                }
-                const int64_t t0 = f0_0;
-                int64_t t1 = f1_0;
-                size_t j = idx + 1;
-                while (j < sp_cands.size()) {
-                    const int32_t ij = sp_cands[j];
-                    const int64_t sj0 = std::max<int64_t>(0, std::min<int64_t>(sp_len, cand_sum_s[ij] - sp_gs));
-                    const int64_t sj1 = std::max<int64_t>(sj0, std::min<int64_t>(sp_len, cand_sum_e[ij] - sp_gs));
-                    const int64_t fj0 = std::max<int64_t>(0, std::min<int64_t>(sj0, cand_fl_s[ij] - sp_gs));
-                    const int64_t fj1 = std::max<int64_t>(sj1, std::min<int64_t>(sp_len, cand_fl_e[ij] - sp_gs));
-                    const int64_t nt1 = std::max(t1, fj1);
-                    if (fj0 < t0 || (nt1 - t0) > MAX_TILE_BP) break;
-                    t1 = nt1;
-                    ++j;
-                }
-                build_tile_prefix(sp, sp_len, t0, t1, pref_b, pref_n);
-                for (size_t u = idx; u < j; ++u) {
-                    const int32_t i = sp_cands[u];
-                    const int64_t s0 = std::max<int64_t>(t0, std::min<int64_t>(t1, cand_sum_s[i] - sp_gs)) - t0;
-                    const int64_t s1 = std::max<int64_t>(s0, std::min<int64_t>(t1 - t0, cand_sum_e[i] - sp_gs - t0));
-                    const int64_t f0 = std::max<int64_t>(0, std::min<int64_t>(s0, cand_fl_s[i] - sp_gs - t0));
-                    const int64_t f1 = std::max<int64_t>(s1, std::min<int64_t>(t1 - t0, cand_fl_e[i] - sp_gs - t0));
-                    const int32_t n_in = pref_n[static_cast<size_t>(s1)] - pref_n[static_cast<size_t>(s0)];
-                    const int32_t n_fl = (pref_n[static_cast<size_t>(s0)] - pref_n[static_cast<size_t>(f0)])
-                                       + (pref_n[static_cast<size_t>(f1)] - pref_n[static_cast<size_t>(s1)]);
-                    if (n_in > 0 && n_fl > 0) {
-                        const double acc_in = pref_b[static_cast<size_t>(s1)] - pref_b[static_cast<size_t>(s0)];
-                        const double acc_fl = (pref_b[static_cast<size_t>(s0)] - pref_b[static_cast<size_t>(f0)])
-                                            + (pref_b[static_cast<size_t>(f1)] - pref_b[static_cast<size_t>(s1)]);
-                        out_b_rat[i] = std::max(1e-3, (acc_in / static_cast<double>(n_in)) / std::max(acc_fl / static_cast<double>(n_fl), 1e-6));
-                    }
-                    eval_meff(i);
-                }
-                idx = j;
-            }
+        std::sort(kmers.begin(), kmers.end());
+        double squares = 0.0;
+        for (size_t a = 0, b = 0; a < kmers.size(); a = b) {
+            while (b < kmers.size() && kmers[b] == kmers[a]) ++b;
+            squares += static_cast<double>(b - a) * static_cast<double>(b - a);
         }
+        copies[i] = kmers.empty() ? 1.0 : squares / static_cast<double>(kmers.size());
     }
 }
 
