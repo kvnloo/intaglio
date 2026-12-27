@@ -1395,27 +1395,42 @@ def _deterministic_block_qve_edge(
                 H_c, K_c, HJ_c, atoms_c, d_pair, jacobi_cut=jacobi_cut,
             )
         else:
-            large_idx = np.flatnonzero(counts > jacobi_cut)
-            large_off = np.zeros(n_blks, dtype=np.int64)
-            tot_large = 0
-            for b_i in large_idx:
-                large_off[b_i] = tot_large
-                tot_large += int(counts[b_i]) * int(counts[b_i])
-            large_mats = np.empty(max(1, tot_large), dtype=np.float64)
+            # Stream large (k_b > jacobi_cut) dense block eigensolves in <= 64 MiB chunks
+            # so dense 256-bp raw-tile genomes never allocate a multi-GiB monolithic large_mats array.
             out_eigs = np.empty(f, dtype=np.float64)
-            rc = int(lib.intaglio_aj2_block_eigs(
-                n_blks, int(H_c.shape[1]), jacobi_cut,
-                *_ptr(blk_ptr, ord_b), *_csr_ptrs(base.C),
-                *_ptr(H_c, K_c, HJ_c, atoms_c, d_pair, out_eigs, large_off, large_mats),
-            ))
-            if rc != 0:
-                raise RuntimeError(f"intaglio_aj2_block_eigs failed with code {rc}.")
-            for b_i in large_idx:
-                k_b = int(counts[b_i])
-                o0 = int(large_off[b_i])
-                p0 = int(blk_ptr[b_i])
-                M = large_mats[o0 : o0 + k_b * k_b].reshape(k_b, k_b)
-                out_eigs[p0 : p0 + k_b] = la.eigvalsh(M)
+            max_large_elems = 8 * 1024 * 1024  # 64 MiB of float64
+            c64 = counts.astype(np.int64)
+            l_sz = np.where(c64 > jacobi_cut, c64 * c64, 0)
+            l_cum = np.r_[0, np.cumsum(l_sz, dtype=np.int64)]
+            b0 = 0
+            while b0 < n_blks:
+                b1 = int(np.searchsorted(l_cum, int(l_cum[b0]) + max_large_elems, side="right") - 1)
+                b1 = max(b0 + 1, min(n_blks, b1))
+                c_sub = counts[b0:b1]
+                large_sub = np.flatnonzero(c_sub > jacobi_cut)
+                n_sub = b1 - b0
+                large_off = np.zeros(n_sub, dtype=np.int64)
+                tot_large = 0
+                for li in large_sub:
+                    large_off[li] = tot_large
+                    kb = int(c_sub[li])
+                    tot_large += kb * kb
+                large_mats = np.empty(max(1, tot_large), dtype=np.float64)
+                blk_sub = blk_ptr[b0 : b1 + 1]
+                rc = int(lib.intaglio_aj2_block_eigs(
+                    n_sub, int(H_c.shape[1]), jacobi_cut,
+                    *_ptr(blk_sub, ord_b), *_csr_ptrs(base.C),
+                    *_ptr(H_c, K_c, HJ_c, atoms_c, d_pair, out_eigs, large_off, large_mats),
+                ))
+                if rc != 0:
+                    raise RuntimeError(f"intaglio_aj2_block_eigs failed with code {rc}.")
+                for li in large_sub:
+                    kb = int(c_sub[li])
+                    o0 = int(large_off[li])
+                    p0 = int(blk_sub[li])
+                    M = large_mats[o0 : o0 + kb * kb].reshape(kb, kb)
+                    out_eigs[p0 : p0 + kb] = la.eigvalsh(M)
+                b0 = b1
         ev = out_eigs * t_scale
         ev = ev[ev > 0.0]
         row_w = np.where(base.s > 0.0, np.maximum(0.0, 1.0 - _norm_rows(base.Q)), 0.0)
@@ -1515,56 +1530,60 @@ def _fit_component(
     if Y.shape[0] < 3 or Y.shape[1] < 2:
         return np.empty((Y.shape[0], 0), dtype=np.float64), {"degenerate": True, "rank": 0, "columns": 0, "eigen": np.empty(0), "threshold": 0.0}
     base = _SpectralBase(lib, X, Y, C, cov)
-    if base.info.get("degenerate") or (Y.shape[0] - base.Q.shape[1]) <= 1:
-        return np.empty((Y.shape[0], 0), dtype=np.float64), {**base.info, "rank": 0, "columns": 0, "eigen": np.empty(0), "threshold": 0.0}
-    op = _BalancedPriorOp(lib, base, cov, X)
-    if float(op.info.get("tw", 0.0)) <= 0.0 or not math.isfinite(float(op.info.get("edge", 0.0))):
-        return np.empty((Y.shape[0], 0), dtype=np.float64), {**op.info, "rank": 0, "columns": 0, "eigen": np.empty(0), "threshold": 0.0}
-    _deterministic_block_qve_edge(lib, op, cov, horizon_bp=horizon_bp)
-    roots, U, cert = _lanczos_above_edge(op, seed)
-    if max_rank is not None and max_rank >= 0 and len(roots) > int(max_rank):
-        roots = roots[: int(max_rank)]
-        U = U[:, : int(max_rank)]
-    if len(roots) == 0:
-        return np.empty((Y.shape[0], 0), dtype=np.float64), {
-            **op.info, "rank": 0, "columns": 0, "eigen": np.empty(0), "certificate": cert,
+    try:
+        if base.info.get("degenerate") or (Y.shape[0] - base.Q.shape[1]) <= 1:
+            return np.empty((Y.shape[0], 0), dtype=np.float64), {**base.info, "rank": 0, "columns": 0, "eigen": np.empty(0), "threshold": 0.0}
+        op = _BalancedPriorOp(lib, base, cov, X)
+        if float(op.info.get("tw", 0.0)) <= 0.0 or not math.isfinite(float(op.info.get("edge", 0.0))):
+            return np.empty((Y.shape[0], 0), dtype=np.float64), {**op.info, "rank": 0, "columns": 0, "eigen": np.empty(0), "threshold": 0.0}
+        _deterministic_block_qve_edge(lib, op, cov, horizon_bp=horizon_bp)
+        roots, U, cert = _lanczos_above_edge(op, seed)
+        if max_rank is not None and max_rank >= 0 and len(roots) > int(max_rank):
+            roots = roots[: int(max_rank)]
+            U = U[:, : int(max_rank)]
+        if len(roots) == 0:
+            return np.empty((Y.shape[0], 0), dtype=np.float64), {
+                **op.info, "rank": 0, "columns": 0, "eigen": np.empty(0), "certificate": cert,
+            }
+        t_thr = float(op.info["threshold"])
+        mu = float(np.mean((op.T * op.T) * base.diag))
+        var = float((op.atoms @ op.atoms) / op.ne)
+        b_sig = roots - (t_thr * t_thr) / roots
+        null_sc = (mu ** 3) / max(var, 1e-30)
+        quantum = float(b_sig @ b_sig) / max(float(b_sig.sum()), 1e-30)
+        scale = null_sc + quantum
+        weight = scale * np.log1p(b_sig / max(scale, 1e-30))
+        k_eff = float((weight.sum() ** 2) / max(float(weight @ weight), 1e-30))
+        gain = np.sqrt(weight) / roots
+        X_resp = op.response(U) * gain
+        a_exp = op.d * op.s
+        aa = float(a_exp @ a_exp)
+        if aa > 0.0:
+            a_exp = a_exp * math.sqrt(float(len(a_exp)) / aa)
+        groups = cov.get("batch")
+        if groups is not None and len(np.unique(groups)) > 1:
+            V = op.T[:, None] * _subtract_Q(op.Q, U)
+            q_dim = base.Q.shape[1]
+            M_b = base.YH[:, :q_dim].T @ V - base.HH[:q_dim, :] @ (base.J.T @ V)
+            R_b = op.T[:, None] * (base.Q @ M_b)
+            if float(a_exp @ a_exp) > 0.0:
+                R_b -= np.outer(a_exp, (a_exp @ R_b) / float(a_exp @ a_exp))
+            # Restore raw batch intercept (preserving within-batch geometry without covariance distortion)
+            X_resp = X_resp + (R_b * gain)
+        Z = _polar_geometry(X_resp, a_exp, k_eff)
+        return Z, {
+            **op.info,
+            "rank": int(len(roots)),
+            "columns": int(Z.shape[1]),
+            "eigen": roots,
+            "raw_response": X_resp,
+            "sigma_bio": b_sig,
+            "k_eff": k_eff,
+            "certificate": cert,
         }
-    t_thr = float(op.info["threshold"])
-    mu = float(np.mean((op.T * op.T) * base.diag))
-    var = float((op.atoms @ op.atoms) / op.ne)
-    b_sig = roots - (t_thr * t_thr) / roots
-    null_sc = (mu ** 3) / max(var, 1e-30)
-    quantum = float(b_sig @ b_sig) / max(float(b_sig.sum()), 1e-30)
-    scale = null_sc + quantum
-    weight = scale * np.log1p(b_sig / max(scale, 1e-30))
-    k_eff = float((weight.sum() ** 2) / max(float(weight @ weight), 1e-30))
-    gain = np.sqrt(weight) / roots
-    X_resp = op.response(U) * gain
-    a_exp = op.d * op.s
-    aa = float(a_exp @ a_exp)
-    if aa > 0.0:
-        a_exp = a_exp * math.sqrt(float(len(a_exp)) / aa)
-    groups = cov.get("batch")
-    if groups is not None and len(np.unique(groups)) > 1:
-        V = op.T[:, None] * _subtract_Q(op.Q, U)
-        q_dim = base.Q.shape[1]
-        M_b = base.YH[:, :q_dim].T @ V - base.HH[:q_dim, :] @ (base.J.T @ V)
-        R_b = op.T[:, None] * (base.Q @ M_b)
-        if float(a_exp @ a_exp) > 0.0:
-            R_b -= np.outer(a_exp, (a_exp @ R_b) / float(a_exp @ a_exp))
-        # Restore raw batch intercept (preserving within-batch geometry without covariance distortion)
-        X_resp = X_resp + (R_b * gain)
-    Z = _polar_geometry(X_resp, a_exp, k_eff)
-    return Z, {
-        **op.info,
-        "rank": int(len(roots)),
-        "columns": int(Z.shape[1]),
-        "eigen": roots,
-        "raw_response": X_resp,
-        "sigma_bio": b_sig,
-        "k_eff": k_eff,
-        "certificate": cert,
-    }
+    finally:
+        if hasattr(base.pk, "close"):
+            base.pk.close()
 
 
 def fit_aj2_embedding(

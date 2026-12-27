@@ -1,4 +1,4 @@
-# INTAGLIO v0.15.1
+# INTAGLIO v0.15.2
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,24 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.15.2
+
+**2.6x to 6.0x lower peak RAM on dense 256-bp raw-tile genomes and ultra-high-rank atlases at exact 0.0 embedding bit parity.** Streams large block eigensolves (`k_b > 32`) inside `_deterministic_block_qve_edge()` and `block_eigs_gpu()` in bounded 64 MiB chunks, replaces the monolithic `O(P x D)` `float64` OPK buffer with streaming `W_buf`-free C++20/OpenMP kernels (`Z_A = Z_eff @ A_mat` projection directly into compact per-row symmetric `int16`), stores `IntaglioEmbedding` OPK weights compactly in `int16` (preserving full backward compatibility for `emb.opk_W` and legacy `.npz` files), streams `save(opk_precision="int8")` and `compute_same_state_log_bf_knn()` in bounded row chunks, executes `transform()` directly on compact `int16` weights without allocating a `float64` weight copy, and advises the OS (`MADV_DONTNEED`) to retire read-once chromosome shard memmaps.
+
+| Paired Google Spot CPU benchmark (3-run mean, fresh OS subprocesses, 8 threads) | v0.15.1 | v0.15.2 | Delta / Parity |
+|---|---:|---:|---|
+| PBMC 10k dense 256-bp peak RSS (MB) | 27292.6 | **10331.3** | -16961.4 MB (2.64x lower RAM; exact 0.0 Z diff) |
+| PBMC 3k dense 256-bp peak RSS (MB) | 8877.2 | **3299.1** | -5578.1 MB (2.69x lower RAM; exact 0.0 Z diff) |
+| PBMC 3k dense 256-bp end-to-end wall (s) | 58.15 | **57.03** | -1.11 s faster |
+| High-rank OPK stress (1M x 1,200) OPK peak RSS (MB) | 18082.8 | **3020.0** | 5.99x lower OPK RAM (save int8 total 3960.6 MB, 4.57x lower) |
+| High-rank OPK stress (1M x 1,200) OPK wall (s) | 75.78 | **9.69** | 7.82x faster OPK |
+| High-rank OPK stress (1M x 1,200) transform wall (s) | 1.577 | **0.081** | 19.5x faster transform |
+| Buenrostro peak RSS (MB) | 1152.0 | **939.1** | -212.9 MB lower RAM (exact 0.0 Z diff) |
+| BMMC 69k end-to-end CPU wall (s) | 54.74 | **54.72** | -0.02 s (exact 0.0 Z & transform diff) |
+| Cusanovich 45k end-to-end CPU wall (s) | 187.43 | **187.17** | -0.26 s (exact 0.0 Z & transform diff) |
+
+- **Exact 0.0 parity & lifecycle hardening:** Matches v0.15.1 bit-for-bit on `fit_embedding()` (`max |dZ| = 0.0` across PBMC 10k, PBMC 3k, Buenrostro, BMMC 69k CPU & L4 GPU, and Cusanovich 45k), bulk K562 elements (`0.0`), and gene activity (`0.0`); keeps 0 false calls across all 5 null classes on both CPU and zero-CuPy NVIDIA L4 GPU; adds deterministic `base.pk.close()` cleanup in `_fit_component`, PID fork guard in `_CudaDriver.free()`, and 64-bit `(end[i] - 1)` widening in `intaglio_count_lengths` (14 open constants unchanged).
 
 ## What's new in v0.15.1
 
@@ -100,7 +118,7 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 ## What's new in v0.14.8
 
 - **Single-pass C++20/OpenMP CSR admission (`src/intaglio/csrc/intaglio_aj2.hpp`, `fragments.py`):** Validates canonical integer-count CSR matrices and computes exact row/column count moments in one C++20 pass (`intaglio_aj2_admit_moments` + `intaglio_aj2_admit_assign`, zero caller mutation, portable baseline flags, capped scratch memory, full 64-bit `indptr`), cutting `from_tile_matrix()` wall time 8.6x on BMMC 69k (6.07 -> 0.70 s, -1934 MB admission RAM) and 3.6x on Cusanovich 45k (9.21 -> 2.54 s, -3593 MB admission RAM) with bit-exact 0.0 CPU drift.
-- **Optional CUDA GPU acceleration (`device="auto"|"cpu"|"cuda"`, `src/intaglio/_cuda_backend.py`, `src/intaglio/csrc/intaglio_cuda.cu`):** Fulfills `device` on `Intaglio` and `fit_embedding()` with an optional CuPy/NVRTC bit-packed 64-bit-pointer GPU tape (`--fmad=false`) plugged directly beneath INTAGLIO's unchanged conditional spectral eigensolver and OPK projection (installable via `pip install intaglio-atac[cuda]`, zero build-time CUDA or mandatory GPU dependency). On a single NVIDIA L4 GPU, cuts end-to-end `from_tile_matrix() + fit_embedding()` wall 4.03x on BMMC 69k (284.44 -> 70.61 s, -1817 MB host RAM) and 4.48x on Cusanovich 45k (353.30 -> 78.80 s, -3858 MB host RAM) at 1.000000 15-NN Jaccard parity, 0.0 fixed-GPU repeat bit difference, and 0.0 MB retained CuPy pool memory after return.
+- **Optional CUDA GPU acceleration (`device="auto"|"cpu"|"cuda"`, `src/intaglio/_cuda_backend.py`, `src/intaglio/csrc/intaglio_cuda.cu`):** Fulfills `device` on `Intaglio` and `fit_embedding()` with an optional CuPy/NVRTC bit-packed 64-bit-pointer GPU tape (`--fmad=false`) plugged directly beneath INTAGLIO's unchanged conditional spectral eigensolver and OPK projection (originally via `cupy-cuda12x` in v0.14.8; replaced in v0.15.1 by the bundled zero-dependency `ctypes` CUDA Driver fatbin so plain `pip install intaglio-atac` runs on NVIDIA GPUs out of the box). On a single NVIDIA L4 GPU, cuts end-to-end `from_tile_matrix() + fit_embedding()` wall 4.03x on BMMC 69k (284.44 -> 70.61 s, -1817 MB host RAM) and 4.48x on Cusanovich 45k (353.30 -> 78.80 s, -3858 MB host RAM) at 1.000000 15-NN Jaccard parity, 0.0 fixed-GPU repeat bit difference, and 0.0 MB retained CuPy pool memory after return.
 - **Zero new open constants & full null calibration on CPU and GPU:** Preserves 16 open audited constants unchanged, 0 false calls across all 5 null classes on both CPU and NVIDIA L4 GPU (including 2,000, 16,000, and 70,000-cell structureless nulls), silent CPU fallback under `device="auto"` when CuPy, a GPU, VRAM, or the 2^24 count envelope is unavailable, and explicit `RuntimeError` when `device="cuda"` cannot run on GPU.
 
 | Paired benchmark (3-run mean, fresh OS subprocesses) | v0.14.7 | v0.14.8 | Change |
@@ -423,7 +441,7 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 - **Synthetic batch and stress trades:** On v0.6.1 fixtures, ordinary batch mixing is 0.353 vs. 0.463 (opposite-GC rises 0.0004 -> 0.207) and pure-GC imbalanced types give rank 0 (vs. 0.993); unscaled NB2 repeats give 4/5 FPs, and 11/32 extreme 1 Mb contig rare cases keep 4 axes.
 - **Raw-count paired DA can reverse broad contrasts (also in v0.7.1):** On BMMC monocytes vs. rest, raw counts call all 10 markers down (605 calls); 0/1 counts give 9 up, 0 down without GC (8,153 calls; with GC, 5 up and 3 down). Binary/capped paired DA with GC takes 2.6x–3.4x longer at flat peak RAM (-3 MB on 2.31M bins).
 - **Uneven nulls & TF panels:** Uneven nulls reached 9.7% (130 bp) and 5.9% (two-peak) on the v0.13.1 set, vs 0.86% (130 bp), 1.67% (165 bp), 0.75% (210 bp, spread-dependent), and 0.46% (two-peak, unchanged 16->16) on this distinct 12-seed set; ENCODE scores 19/19/24 TFs.
-- **Execution, replay, and constants:** `fit_embedding()` runs on CPU by default (`device="auto"` / `"cuda"` GPU acceleration since v0.14.8), `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 14 open entries remain tracked openly.
+- **Execution, replay, and constants:** `fit_embedding()` defaults to `device="auto"` (using NVIDIA GPUs automatically via the bundled zero-dependency `ctypes` driver backend when available, or falling back cleanly to multi-threaded CPU), `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 14 open entries remain tracked openly.
 - **Short tandem repeats & deep naked `fp_significant`:** `M_eff` suppresses peaks on >=100 bp `(GGAA)_n` repeats (0/16 vs 16/16 in v0.13.1; real K562 planted recovery is 300/300 at full proper-pair depth, 286/300 on half-depth forward-R1 chr19–22). Until v0.14.9, 5x deep naked DNA gave 13,331 `fp_significant` sites; since v0.15.0 sites are called only in open places.
 - **Focal tumor amplicons:** On narrow focal 4 Mb tumor amplicons where one subclone spans >1 Mb without distal contrast, copy-number-correlated cis pairs can stay elevated because only trans and >1 Mb distal chromatin serve as null controls.
 
@@ -745,7 +763,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.15.1},
+  version = {0.15.2},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

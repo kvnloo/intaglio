@@ -1238,7 +1238,7 @@ void intaglio_count_lengths(const int32_t* start, const int32_t* end, const int3
                             int64_t n_frags, int64_t n_bins, int32_t longest, int32_t n_classes, int32_t reach, int32_t bin_bp) {
     if (!start || !end || !row || !class_of || !table || n_frags <= 0 || n_bins <= 0 || bin_bp <= 0 || n_classes <= 0 || longest < 0 || reach < 0) return;
     for (int64_t i = 0; i < n_frags; ++i) {
-        const int64_t first = std::clamp<int64_t>(start[i] / bin_bp, 0, n_bins - 1), last = std::clamp<int64_t>((end[i] - 1) / bin_bp, first, n_bins - 1);
+        const int64_t first = std::clamp<int64_t>(static_cast<int64_t>(start[i]) / bin_bp, 0, n_bins - 1), last = std::clamp<int64_t>((static_cast<int64_t>(end[i]) - 1) / bin_bp, first, n_bins - 1);
         const int64_t kind = class_of[std::clamp<int64_t>(static_cast<int64_t>(end[i]) - static_cast<int64_t>(start[i]), 0, static_cast<int64_t>(longest))];
         const auto count = [&](int64_t from, int64_t to) {
             for (int64_t c = std::max<int64_t>(from, 0); c <= std::min(to, n_bins - 1); ++c)

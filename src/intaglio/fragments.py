@@ -91,6 +91,23 @@ class ChromatinDataset:
         return self
 
 
+def _release_shard_memmap(arr: Any) -> None:
+    """Advise the kernel to retire read-once memmapped shard pages and close the mapping cleanly."""
+    if isinstance(arr, np.memmap):
+        mm = getattr(arr, "_mmap", None)
+        if mm is not None:
+            try:
+                import mmap as _mmap
+                if hasattr(_mmap, "MADV_DONTNEED"):
+                    mm.madvise(_mmap.MADV_DONTNEED)
+            except Exception:
+                pass
+            try:
+                mm.close()
+            except Exception:
+                pass
+
+
 def read_chrom_shard(shard_dir: str | Path, cid: int, n_chroms: int, memmap: bool = True) -> np.ndarray:
     """Read (n_frags, 3) int32 (start, end, cell_id) for chromosome `cid` (handles pooled scaffolds >255)."""
     sdir = Path(shard_dir)
@@ -611,53 +628,56 @@ def ingest_fragments(
 
     for cid, cname in enumerate(chroms):
         frags = read_chrom_shard(shard_dir_str, cid, n_chroms, memmap=True)
-        n_f = frags.shape[0]
-        if n_f == 0:
-            continue
-        clen = int(chrom_lens[cid])
-        n_bins = int((clen + actual_leaf_bp - 1) // actual_leaf_bp)
-        bin_totals = np.zeros(n_bins, dtype=np.int64)
+        try:
+            n_f = frags.shape[0]
+            if n_f == 0:
+                continue
+            clen = int(chrom_lens[cid])
+            n_bins = int((clen + actual_leaf_bp - 1) // actual_leaf_bp)
+            bin_totals = np.zeros(n_bins, dtype=np.int64)
 
-        seq_bytes = None
-        seq_ptr = ctypes.POINTER(ctypes.c_uint8)()
-        if fa is not None and cname in fa:
-            seq_bytes = read_chrom_sequence(fa, cname, clen)
-            seq_arr = np.frombuffer(seq_bytes, dtype=np.uint8)
-            seq_ptr = seq_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            seq_bytes = None
+            seq_ptr = ctypes.POINTER(ctypes.c_uint8)()
+            if fa is not None and cname in fa:
+                seq_bytes = read_chrom_sequence(fa, cname, clen)
+                seq_arr = np.frombuffer(seq_bytes, dtype=np.uint8)
+                seq_ptr = seq_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
-        gc_ptr = (
-            cell_gc_sums.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-            if cell_gc_sums is not None
-            else ctypes.POINTER(ctypes.c_double)()
-        )
-        # Process memmapped shard in bounded chunks (<= 20M frags = 240 MB)
-        for f0 in range(0, n_f, 20_000_000):
-            f1 = min(n_f, f0 + 20_000_000)
-            fb = np.ascontiguousarray(frags[f0:f1], dtype=np.int32)
-            lib.intaglio_shard_gc_and_bin_counts(
-                fb.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                ctypes.c_int64(fb.shape[0]),
-                seq_ptr,
-                ctypes.c_int64(len(seq_bytes) if seq_bytes is not None else 0),
-                ctypes.c_int32(actual_leaf_bp),
-                ctypes.c_int32(n_bins),
-                ctypes.c_int32(n_cells),
-                bin_totals.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-                gc_ptr,
+            gc_ptr = (
+                cell_gc_sums.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                if cell_gc_sums is not None
+                else ctypes.POINTER(ctypes.c_double)()
             )
+            # Process memmapped shard in bounded chunks (<= 20M frags = 240 MB)
+            for f0 in range(0, n_f, 20_000_000):
+                f1 = min(n_f, f0 + 20_000_000)
+                fb = np.ascontiguousarray(frags[f0:f1], dtype=np.int32)
+                lib.intaglio_shard_gc_and_bin_counts(
+                    fb.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_int64(fb.shape[0]),
+                    seq_ptr,
+                    ctypes.c_int64(len(seq_bytes) if seq_bytes is not None else 0),
+                    ctypes.c_int32(actual_leaf_bp),
+                    ctypes.c_int32(n_bins),
+                    ctypes.c_int32(n_cells),
+                    bin_totals.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                    gc_ptr,
+                )
 
-        mat_c, active_bins = _build_chrom_csr_streaming(
-            frags, n_cells, n_bins, actual_leaf_bp, min_leaf_count, bin_totals
-        )
-        if mat_c is None or active_bins.size == 0:
-            continue
-        csr_blocks.append(mat_c)
-        leaf_chrom_list.append(np.full(active_bins.size, cid, dtype=np.int32))
-        leaf_start_list.append((active_bins.astype(np.int64) * actual_leaf_bp).astype(np.int64))
-        if seq_bytes is not None:
-            leaf_gc_list.append(_compute_leaf_gc_from_seq(seq_bytes, active_bins, actual_leaf_bp))
-        else:
-            leaf_gc_list.append(np.full(active_bins.size, 0.5, dtype=np.float32))
+            mat_c, active_bins = _build_chrom_csr_streaming(
+                frags, n_cells, n_bins, actual_leaf_bp, min_leaf_count, bin_totals
+            )
+            if mat_c is None or active_bins.size == 0:
+                continue
+            csr_blocks.append(mat_c)
+            leaf_chrom_list.append(np.full(active_bins.size, cid, dtype=np.int32))
+            leaf_start_list.append((active_bins.astype(np.int64) * actual_leaf_bp).astype(np.int64))
+            if seq_bytes is not None:
+                leaf_gc_list.append(_compute_leaf_gc_from_seq(seq_bytes, active_bins, actual_leaf_bp))
+            else:
+                leaf_gc_list.append(np.full(active_bins.size, 0.5, dtype=np.float32))
+        finally:
+            _release_shard_memmap(frags)
 
     if not csr_blocks:
         if temp_shard_owned:

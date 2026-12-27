@@ -752,6 +752,315 @@ extern "C" void intaglio_aj2_opk_pass2(
     }
 }
 
+
+// Streaming W_buf-free OPK kernels (exact same algebra, zero O(P x D) float64 allocation).
+extern "C" void intaglio_aj2_opk_stats(
+    int n, int p, int n_b,
+    const L *cp, const int *ci, const float *cx,
+    const double *inv_d, const int *b_ids,
+    double *col_sum_r, double *col_sum_r2, int64_t *col_nnz,
+    double *b_r_sum
+) {
+    (void)n;
+    if (p <= 0 || !cp || !col_sum_r || !col_sum_r2 || !col_nnz) return;
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        int t = aj2_omp_thread_num(), nt = aj2_omp_num_threads();
+        int lo = aj2_boundary64(p, cp, t, nt), hi = aj2_boundary64(p, cp, t + 1, nt);
+        for (int j = lo; j < hi; ++j) {
+            double sr = 0., sr2 = 0.;
+            int64_t nz = 0;
+            if (n_b > 1 && b_r_sum != nullptr) {
+                for (int b = 0; b < n_b; ++b) b_r_sum[L(b) * p + j] = 0.;
+            }
+            for (L k = cp[j]; k < cp[j + 1]; ++k) {
+                double xv = double(cx[k]);
+                if (xv <= 0.) continue;
+                int row = ci[k];
+                double r = xv * inv_d[row];
+                sr += r;
+                sr2 += r * r;
+                ++nz;
+                if (n_b > 1 && b_r_sum != nullptr) {
+                    b_r_sum[L(b_ids[row]) * p + j] += r;
+                }
+            }
+            col_sum_r[j] = sr;
+            col_sum_r2[j] = sr2;
+            col_nnz[j] = nz;
+        }
+    }
+}
+
+extern "C" int intaglio_aj2_opk_loo_stream(
+    int n, int p, int d,
+    const L *rp, const int *ri, const float *rx,
+    const L *cp, const int *ci, const float *cx,
+    const double *inv_d, const double *scale_f, const double *mu_rate,
+    const double *Z_eff, double *w_mean, double *Z_loo
+) {
+    if (n <= 0 || p <= 0 || d <= 0) return 0;
+    std::vector<double> self_h;
+    try {
+        self_h.assign(static_cast<size_t>(n), 0.0);
+    } catch (const std::bad_alloc &) {
+        return -1;
+    }
+    // 1. Exact self-leverage self_h[i] = sum_j r_{ij}^2 * scale_f[j] from CSR
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        int t = aj2_omp_thread_num(), nt = aj2_omp_num_threads();
+        int lo = aj2_boundary64(n, rp, t, nt), hi = aj2_boundary64(n, rp, t + 1, nt);
+        for (int i = lo; i < hi; ++i) {
+            double sh = 0.0;
+            double idv = inv_d[i];
+            for (L k = rp[i]; k < rp[i + 1]; ++k) {
+                double r = double(rx[k]) * idv;
+                sh += (r * r) * scale_f[ri[k]];
+            }
+            self_h[i] = sh;
+        }
+    }
+    // 2. Column-partitioned streaming R @ (diag(scale_f) R^T Z_eff) -> Z_loo, ZERO W_buf, ZERO atomics!
+    int err = 0;
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        try {
+            int t = aj2_omp_thread_num(), nt = aj2_omp_num_threads();
+            int q0 = static_cast<int>((L(d) * t) / nt);
+            int q1 = static_cast<int>((L(d) * (t + 1)) / nt);
+            int dq = q1 - q0;
+            if (dq > 0) {
+                // Thread-private contiguous (n x dq) panels eliminate 100% of 64-byte cache-line false sharing
+                // across threads while keeping total memory across all threads equal to 1x Z_eff + 1x Z_loo.
+                std::vector<double> ze_loc(static_cast<size_t>(n) * static_cast<size_t>(dq));
+                std::vector<double> zl_loc(static_cast<size_t>(n) * static_cast<size_t>(dq), 0.0);
+                std::vector<double> wj(static_cast<size_t>(dq), 0.0);
+                std::vector<double> wm(static_cast<size_t>(dq), 0.0);
+                double *ze_p = ze_loc.data();
+                double *zl_p = zl_loc.data();
+                double *wp = wj.data();
+                double *wmp = wm.data();
+                for (int i = 0; i < n; ++i) {
+                    std::copy_n(Z_eff + L(i) * d + q0, dq, ze_p + L(i) * dq);
+                }
+                for (int j = 0; j < p; ++j) {
+                    double sc = scale_f[j];
+                    if (sc == 0.0) continue;
+                    L k0 = cp[j], k1 = cp[j + 1];
+                    if (k0 >= k1) continue;
+                    std::fill(wp, wp + dq, 0.0);
+                    for (L k = k0; k < k1; ++k) {
+                        double xv = double(cx[k]);
+                        if (xv <= 0.0) continue;
+                        int row = ci[k];
+                        double r = xv * inv_d[row];
+                        const double *zr = ze_p + L(row) * dq;
+#ifdef _OPENMP
+                        #pragma omp simd
+#endif
+                        for (int q = 0; q < dq; ++q) wp[q] += r * zr[q];
+                    }
+                    double mr = mu_rate[j];
+#ifdef _OPENMP
+                    #pragma omp simd
+#endif
+                    for (int q = 0; q < dq; ++q) {
+                        double v = wp[q] * sc;
+                        wp[q] = v;
+                        wmp[q] += mr * v;
+                    }
+                    for (L k = k0; k < k1; ++k) {
+                        double xv = double(cx[k]);
+                        if (xv <= 0.0) continue;
+                        int row = ci[k];
+                        double r = xv * inv_d[row];
+                        double *zl = zl_p + L(row) * dq;
+#ifdef _OPENMP
+                        #pragma omp simd
+#endif
+                        for (int q = 0; q < dq; ++q) zl[q] += r * wp[q];
+                    }
+                }
+                for (int q = 0; q < dq; ++q) w_mean[q0 + q] = wmp[q];
+                for (int i = 0; i < n; ++i) {
+                    double sh = self_h[i];
+                    double *dst = Z_loo + L(i) * d + q0;
+                    const double *zl = zl_p + L(i) * dq;
+                    const double *ze = ze_p + L(i) * dq;
+#ifdef _OPENMP
+                    #pragma omp simd
+#endif
+                    for (int q = 0; q < dq; ++q) dst[q] = (zl[q] - wmp[q]) - sh * ze[q];
+                }
+            }
+        } catch (const std::bad_alloc &) {
+#ifdef _OPENMP
+            #pragma omp atomic write
+#endif
+            err = -1;
+        }
+    }
+    return err;
+}
+
+extern "C" int intaglio_aj2_opk_proj_q16(
+    int n, int p, int d,
+    const L *cp, const int *ci, const float *cx,
+    const double *inv_d, const double *scale_f, const double *mu_rate,
+    const double *Z_A, int16_t *W_q16, float *W_scale, double *b_acc
+) {
+    (void)n;
+    if (p <= 0 || d <= 0) return 0;
+    if (!cp || !scale_f || !mu_rate || !W_q16 || !W_scale || !b_acc) return -1;
+    std::fill(b_acc, b_acc + d, 0.0);
+    int max_nt = 1;
+#ifdef _OPENMP
+    max_nt = std::max(1, omp_get_max_threads());
+#endif
+    std::vector<double> b_all;
+    try {
+        b_all.assign(static_cast<size_t>(max_nt) * static_cast<size_t>(d), 0.0);
+    } catch (const std::bad_alloc &) {
+        return -1;
+    }
+    int used_nt = 1;
+    int err = 0;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(max_nt)
+#endif
+    {
+        try {
+            int t = aj2_omp_thread_num(), nt = aj2_omp_num_threads();
+            if (t == 0) used_nt = nt;
+            int lo = aj2_boundary64(p, cp, t, nt), hi = aj2_boundary64(p, cp, t + 1, nt);
+            std::vector<double> wj(static_cast<size_t>(d));
+            std::vector<float> wf(static_cast<size_t>(d));
+            double *wp = wj.data();
+            float *fp = wf.data();
+            double *bp = b_all.data() + L(t) * d;
+            for (int j = lo; j < hi; ++j) {
+                int16_t *qrow = W_q16 + L(j) * d;
+                double sc = scale_f[j];
+                L k0 = cp[j], k1 = cp[j + 1];
+                if (sc == 0.0 || k0 >= k1) {
+                    std::fill(qrow, qrow + d, int16_t(0));
+                    W_scale[j] = 1e-30f;
+                    continue;
+                }
+                std::fill(wp, wp + d, 0.0);
+                for (L k = k0; k < k1; ++k) {
+                    double xv = double(cx[k]);
+                    if (xv <= 0.0) continue;
+                    int row = ci[k];
+                    double r = xv * inv_d[row];
+                    const double *za = Z_A + L(row) * d;
+#ifdef _OPENMP
+                    #pragma omp simd
+#endif
+                    for (int q = 0; q < d; ++q) wp[q] += r * za[q];
+                }
+                float max_abs = 0.0f;
+                for (int q = 0; q < d; ++q) {
+                    float fv = static_cast<float>(wp[q] * sc);
+                    if (!std::isfinite(fv)) fv = 0.0f;
+                    fp[q] = fv;
+                    float af = std::fabs(fv);
+                    if (af > max_abs) max_abs = af;
+                }
+                double sc_d = double(max_abs) / 32767.0;
+                float sc_r = static_cast<float>(sc_d > 1e-30 ? sc_d : 1e-30);
+                W_scale[j] = sc_r;
+                double mr = mu_rate[j];
+                for (int q = 0; q < d; ++q) {
+                    float scaled = fp[q] / sc_r;
+                    float rounded = std::nearbyintf(scaled);
+                    if (rounded > 32767.0f) rounded = 32767.0f;
+                    else if (rounded < -32767.0f) rounded = -32767.0f;
+                    int16_t qv = static_cast<int16_t>(rounded);
+                    qrow[q] = qv;
+                    float deq = static_cast<float>(qv) * sc_r;
+                    bp[q] += mr * double(deq);
+                }
+            }
+        } catch (const std::bad_alloc &) {
+#ifdef _OPENMP
+            #pragma omp atomic write
+#endif
+            err = -1;
+        }
+    }
+    if (err != 0) return err;
+    for (int t = 0; t < used_nt; ++t) {
+        const double *bp = b_all.data() + L(t) * d;
+        for (int q = 0; q < d; ++q) b_acc[q] += bp[q];
+    }
+    return 0;
+}
+
+extern "C" int intaglio_aj2_opk_transform_q16(
+    int n, int p, int d,
+    const L *rp, const int *ri, const float *rx,
+    const int16_t *W_q16, const float *W_scale, const double *b64,
+    float *out
+) {
+    (void)p;
+    if (n <= 0 || p <= 0 || d <= 0) return 0;
+    if (!rp || !W_q16 || !W_scale || !b64 || !out) return -1;
+    int err = 0;
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        try {
+            int t = aj2_omp_thread_num(), nt = aj2_omp_num_threads();
+            int lo = aj2_boundary64(n, rp, t, nt), hi = aj2_boundary64(n, rp, t + 1, nt);
+            std::vector<double> acc(static_cast<size_t>(d));
+            double *ap = acc.data();
+            for (int i = lo; i < hi; ++i) {
+                float *dst = out + L(i) * d;
+                double dc = 0.0;
+                for (L k = rp[i]; k < rp[i + 1]; ++k) dc += double(rx[k]);
+                if (dc < 2.0) {
+                    std::fill(dst, dst + d, 0.0f);
+                    continue;
+                }
+                std::fill(ap, ap + d, 0.0);
+                for (L k = rp[i]; k < rp[i + 1]; ++k) {
+                    double xv = double(rx[k]);
+                    if (xv == 0.0) continue;
+                    int col = ri[k];
+                    if (col < 0 || col >= p) continue;
+                    float sc = W_scale[col];
+                    const int16_t *qrow = W_q16 + L(col) * d;
+#ifdef _OPENMP
+                    #pragma omp simd
+#endif
+                    for (int q = 0; q < d; ++q) {
+                        ap[q] += xv * double(static_cast<float>(qrow[q]) * sc);
+                    }
+                }
+                double inv_dc = 1.0 / dc;
+                for (int q = 0; q < d; ++q) {
+                    dst[q] = static_cast<float>(ap[q] * inv_dc - b64[q]);
+                }
+            }
+        } catch (const std::bad_alloc &) {
+#ifdef _OPENMP
+            #pragma omp atomic write
+#endif
+            err = -1;
+        }
+    }
+    return err;
+}
+
 extern "C" void intaglio_aj2_submatrix_count(
     int n_out, const int *row_sel,
     const L *rp_in, const int *ri_in, const int *col_remap,

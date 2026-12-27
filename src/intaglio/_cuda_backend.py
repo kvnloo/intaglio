@@ -274,7 +274,7 @@ class _CudaDriver:
             return p_int
 
     def free(self, ptr: int, target_ctx: Optional[int] = None) -> None:
-        if not ptr:
+        if not ptr or os.getpid() != self._pid:
             return
         with _CACHE_LOCK:
             nb = self._alloc_bytes.pop(int(ptr), 0)
@@ -1020,26 +1020,38 @@ def block_eigs_gpu(
                     pair_dots[int(pair_off[b0]) : int(pair_off[b1])] = d_out.get()
             b0 = b1
 
-    large_idx = np.flatnonzero(counts > jacobi_cut)
-    large_off = np.zeros(n_blks, dtype=np.int64)
-    tot_large = 0
-    for b in large_idx:
-        large_off[b] = tot_large
-        tot_large += int(counts[b]) * int(counts[b])
-    large_mats = np.empty(max(1, tot_large), dtype=np.float64)
-
-    rc = int(lib.intaglio_aj2_block_eigs_from_dots(
-        n_blks, int(H_c.shape[1]), jacobi_cut,
-        *_ptr(blk_ptr, feat_idx, pair_off, pair_dots, H_c, K_c, HJ_c, atoms_c, d_pair, out_eigs, large_off, large_mats),
-    ))
-    if rc != 0:
-        raise RuntimeError(f"intaglio_aj2_block_eigs_from_dots failed with code {rc}.")
-    for b in large_idx:
-        k = int(counts[b])
-        o0 = int(large_off[b])
-        p0 = int(blk_ptr[b])
-        M = large_mats[o0 : o0 + k * k].reshape(k, k)
-        out_eigs[p0 : p0 + k] = la.eigvalsh(M)
+    max_large_elems = 8 * 1024 * 1024  # 64 MiB of float64
+    l_sz = np.where(c64 > jacobi_cut, c64 * c64, 0)
+    l_cum = np.r_[0, np.cumsum(l_sz, dtype=np.int64)]
+    b0 = 0
+    while b0 < n_blks:
+        b1 = int(np.searchsorted(l_cum, int(l_cum[b0]) + max_large_elems, side="right") - 1)
+        b1 = max(b0 + 1, min(n_blks, b1))
+        c_sub = counts[b0:b1]
+        large_sub = np.flatnonzero(c_sub > jacobi_cut)
+        n_sub = b1 - b0
+        large_off = np.zeros(n_sub, dtype=np.int64)
+        tot_large = 0
+        for li in large_sub:
+            large_off[li] = tot_large
+            kb = int(c_sub[li])
+            tot_large += kb * kb
+        large_mats = np.empty(max(1, tot_large), dtype=np.float64)
+        blk_sub = blk_ptr[b0 : b1 + 1]
+        po_sub = pair_off[b0:b1]
+        rc = int(lib.intaglio_aj2_block_eigs_from_dots(
+            n_sub, int(H_c.shape[1]), jacobi_cut,
+            *_ptr(blk_sub, feat_idx, po_sub, pair_dots, H_c, K_c, HJ_c, atoms_c, d_pair, out_eigs, large_off, large_mats),
+        ))
+        if rc != 0:
+            raise RuntimeError(f"intaglio_aj2_block_eigs_from_dots failed with code {rc}.")
+        for li in large_sub:
+            kb = int(c_sub[li])
+            o0 = int(large_off[li])
+            p0 = int(blk_sub[li])
+            M = large_mats[o0 : o0 + kb * kb].reshape(kb, kb)
+            out_eigs[p0 : p0 + kb] = la.eigvalsh(M)
+        b0 = b1
     return out_eigs
 
 

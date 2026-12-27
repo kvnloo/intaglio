@@ -7,7 +7,7 @@ readout, and compact streaming O(P x D) zero-drift online `transform()`.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence, Tuple, Union
 
@@ -112,35 +112,43 @@ def compute_same_state_log_bf_knn(
     if k == 0 or D == 0:
         return np.zeros((n, 0), dtype=np.int32), np.zeros((n, 0), dtype=np.float32)
     idx = _find_euclidean_candidates(Z, k)
-    Zi = Z[:, None, :].astype(np.float64, copy=False)
-    Zj = Z[idx].astype(np.float64, copy=False)
-    dist2 = np.sum((Zi - Zj) ** 2, axis=2)
-    # Unit-sphere log-similarity score (-0.5 * ||z_i - z_j||^2 = z_i . z_j - 1)
-    log_bf = (-0.5 * dist2).astype(np.float32)
+    log_bf = np.empty((n, k), dtype=np.float32)
+    blk = max(1, min(2048, (32 * 1024 * 1024) // max(k * D * 8, 1)))
+    for s0 in range(0, n, blk):
+        s1 = min(n, s0 + blk)
+        Zi = Z[s0:s1, None, :].astype(np.float64, copy=False)
+        Zj = Z[idx[s0:s1]].astype(np.float64, copy=False)
+        dist2 = np.sum((Zi - Zj) ** 2, axis=2)
+        # Unit-sphere log-similarity score (-0.5 * ||z_i - z_j||^2 = z_i . z_j - 1)
+        log_bf[s0:s1] = (-0.5 * dist2).astype(np.float32)
     return idx.astype(np.int32), log_bf
 
 
 # ---------------------------------------------------------------------------
 # Compact Zero-Constant Streaming O(P x D) Residualized Projection
 # ---------------------------------------------------------------------------
-def _fit_compact_opk_transform(
+def _fit_compact_opk_transform_q16(
     X_leaf: SparseLike,
     Z_ref: np.ndarray,
     batch_labels: Optional[Sequence[str]] = None,
     _gpu_tape: Any = None,
     _gpu_active_idx: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit compact zero-constant O(P x D) residualized query projection onto frozen ``Z_ref``.
 
-    Computes exact column-wise rate-residualized feature weights W_proj in R^{P x D} with
-    zero-constant variance floor v_floor = median(var_f[nnz >= 2]), calibrates exact analytical
-    leave-one-out reference projections Z_ref_loo via OLS (`lstsq`), and streams chunks in-place
-    so peak RAM stays minimal even on multi-million-leaf raw fragment datasets.
+    Computes exact column-wise rate-residualized feature weights stored directly in per-row
+    symmetric int16 (``W_q16``, ``W_scale``) without materializing an ``O(P x D)`` float64
+    intermediate buffer on CPU, keeping peak RAM bounded even on multi-million-tile genomes
+    with thousands of retained dimensions.
     """
     n_c, P = X_leaf.shape
     D = int(Z_ref.shape[1])
     if D == 0 or n_c == 0 or P == 0:
-        return np.zeros((P, D), dtype=np.float32), np.zeros((D,), dtype=np.float64)
+        return (
+            np.zeros((P, D), dtype=np.int16),
+            np.full((P,), 1e-30, dtype=np.float32),
+            np.zeros((D,), dtype=np.float64),
+        )
 
     is_st = isinstance(X_leaf, CompactChromatinStore)
     X_csr = None if is_st else _coerce_to_csr(X_leaf, copy=False)
@@ -169,7 +177,6 @@ def _fit_compact_opk_transform(
     col_sum_r = np.zeros(P, dtype=np.float64)
     col_sum_r2 = np.zeros(P, dtype=np.float64)
     col_nnz = np.zeros(P, dtype=np.int64)
-    W_buf = np.zeros((P, D), dtype=np.float64)
     if n_b > 1:
         b_cnt = np.bincount(b_ids, minlength=n_b).astype(np.float64)
         b_Z_sum = np.zeros((n_b, D), dtype=np.float64)
@@ -191,9 +198,12 @@ def _fit_compact_opk_transform(
         and X_csr.indptr.dtype in (np.int32, np.int64) and X_csr.indptr.flags.c_contiguous
         and X_csr.indices.dtype in (np.int32, np.int64) and X_csr.indices.flags.c_contiguous
         and X_csr.data.dtype == np.float32 and X_csr.data.flags.c_contiguous
-        and hasattr(_lib_opk, "intaglio_aj2_opk_pass1")
+        and hasattr(_lib_opk, "intaglio_aj2_opk_stats")
+        and hasattr(_lib_opk, "intaglio_aj2_opk_loo_stream")
+        and hasattr(_lib_opk, "intaglio_aj2_opk_proj_q16")
         and (X_csr.nnz == 0 or float(X_csr.data.min()) > 0.0)
     )
+    _wbuf_bytes = int(P) * int(D) * 8
     _use_gpu_opk = (
         _use_fast_opk
         and _gpu_tape is not None
@@ -201,9 +211,50 @@ def _fit_compact_opk_transform(
         and _gpu_tape.p == P
         and _gpu_tape.nz == X_csr.nnz
         and (_gpu_tape.n == n_c if _gpu_active_idx is None else _gpu_tape.n == int(len(_gpu_active_idx)))
+        and _wbuf_bytes <= (2 << 30)
     )
     if _use_gpu_opk:
-        from ._cuda_backend import opk_pass1_gpu
+        # Guard against late VRAM OOM on high-k* runs: fall back cleanly to W_buf-free streaming CPU OPK.
+        try:
+            free_vram, _ = _gpu_tape.drv.mem_info(target_ctx=_gpu_tape.ctx_ptr)
+            need_opk = _wbuf_bytes + (int(n_b) * int(P) * 8 if n_b > 1 else 0) + int(n_c) * int(D) * 16 + (128 << 20)
+            if int(free_vram) < need_opk:
+                _use_gpu_opk = False
+        except Exception:
+            _use_gpu_opk = False
+
+    def _solve_ols(Z_loo_mat: np.ndarray) -> np.ndarray:
+        if n_c >= 4 * max(D, 1) and D > 0:
+            import scipy.linalg as _sla
+            Q_zl, R_zl = _sla.qr(Z_loo_mat, mode="economic", check_finite=False)
+            rhs_zl = Q_zl.T @ Z_c
+            del Q_zl
+            A_m, _, _, _ = np.linalg.lstsq(R_zl, rhs_zl, rcond=float(np.finfo(np.float64).eps) * max(n_c, D))
+            return A_m
+        A_m, _, _, _ = np.linalg.lstsq(Z_loo_mat, Z_c, rcond=None)
+        return A_m
+
+    def _compute_scale_f() -> Tuple[np.ndarray, np.ndarray]:
+        mu_r = col_sum_r / max(float(n_c), 1.0)
+        n_dof = max(float(n_c - n_b), 1.0)
+        if b_r_sum is not None:
+            mu_b = b_r_sum / np.maximum(b_cnt[:, None], 1.0)
+            ss_between = np.sum(b_cnt[:, None] * ((mu_b - mu_r[None, :]) ** 2), axis=0)
+            var_f = np.maximum(col_sum_r2 - float(n_c) * (mu_r ** 2) - ss_between, 0.0) / n_dof
+        else:
+            var_f = np.maximum(col_sum_r2 - float(n_c) * (mu_r ** 2), 0.0) / n_dof
+        active = col_nnz >= 2
+        if np.any(active):
+            v_pos = var_f[active & (var_f > 0.0)]
+            v_floor = float(np.median(v_pos)) if v_pos.size > 0 else 1e-12
+        else:
+            v_floor = 1e-12
+        v_floor = max(v_floor, 1e-30)
+        sf = np.where(active, 1.0 / (n_dof * (var_f + v_floor)), 0.0)
+        return mu_r, sf
+
+    if _use_gpu_opk:
+        from ._cuda_backend import opk_pass1_gpu, opk_pass2_gpu
         d_cell.fill(0.0)
         if _gpu_active_idx is None:
             d_cell[:] = _gpu_tape.N
@@ -212,12 +263,36 @@ def _fit_compact_opk_transform(
         inv_d_all = np.ascontiguousarray(np.where(d_cell > 0.0, 1.0 / np.maximum(d_cell, 1.0), 0.0), dtype=np.float64)
         b_i32 = np.ascontiguousarray(b_ids, dtype=np.int32) if b_ids is not None else np.zeros(1, dtype=np.int32)
         z_eff_c = np.ascontiguousarray(Z_eff, dtype=np.float64)
-        col_sum_r[:], col_sum_r2[:], col_nnz[:], W_buf[:], b_r_gpu = opk_pass1_gpu(
+        col_sum_r[:], col_sum_r2[:], col_nnz[:], W_buf, b_r_gpu = opk_pass1_gpu(
             _gpu_tape, n_c, _gpu_active_idx, D, n_b, inv_d_all, b_i32, z_eff_c,
         )
         if b_r_sum is not None and b_r_gpu is not None:
             b_r_sum[:] = b_r_gpu
-    elif _use_fast_opk:
+        mu_rate, scale_f = _compute_scale_f()
+        feat_blk = max(1024, min(262144, (64 << 20) // max(D * 8, 8)))
+        for f0 in range(0, P, feat_blk):
+            f1 = min(P, f0 + feat_blk)
+            W_buf[f0:f1] *= scale_f[f0:f1, None]
+        w_mean = mu_rate @ W_buf
+        Z_loo = opk_pass2_gpu(_gpu_tape, X_csr.indptr, D, inv_d_all, W_buf, w_mean, scale_f, z_eff_c)
+        A_mat = _solve_ols(Z_loo)
+        del Z_loo
+        W_q16 = np.empty((P, D), dtype=np.int16)
+        W_scale = np.empty((P,), dtype=np.float32)
+        b_acc = np.zeros(D, dtype=np.float64)
+        for f0 in range(0, P, feat_blk):
+            f1 = min(P, f0 + feat_blk)
+            blk = (W_buf[f0:f1] @ A_mat).astype(np.float32)
+            sc_r = np.maximum(np.max(np.abs(blk), axis=1).astype(np.float64) / 32767.0, 1e-30).astype(np.float32)
+            q16 = np.rint(blk / sc_r[:, None]).clip(-32767.0, 32767.0).astype(np.int16)
+            W_q16[f0:f1] = q16
+            W_scale[f0:f1] = sc_r
+            deq = (q16.astype(np.float32) * sc_r[:, None]).astype(np.float64)
+            b_acc += mu_rate[f0:f1] @ deq
+        del W_buf
+        return W_q16, W_scale, (b_acc - u_mean).astype(np.float64)
+
+    if _use_fast_opk:
         d_cell.fill(0.0)
         for _r0 in range(0, n_c, 16384):
             _r1 = min(n_c, _r0 + 16384)
@@ -241,6 +316,49 @@ def _fit_compact_opk_transform(
         )
         b_i32 = np.ascontiguousarray(b_ids, dtype=np.int32) if b_ids is not None else np.zeros(1, dtype=np.int32)
         z_eff_c = np.ascontiguousarray(Z_eff, dtype=np.float64)
+        # Runtime/memory layout selection (exact same OPK math): stream W_buf-free whenever
+        # an O(P x D) float64 buffer would exceed the sparse matrix size (12 * nnz) or 1.5 GiB.
+        _stream_wbuf_free = (_wbuf_bytes > 12 * int(X_csr.nnz)) or (_wbuf_bytes > (3 << 29))
+        if _stream_wbuf_free:
+            _lib_opk.intaglio_aj2_opk_stats(
+                n_c, P, n_b,
+                int(cp_t.ctypes.data), int(ci_t.ctypes.data), int(cx_t.ctypes.data),
+                int(inv_d_all.ctypes.data), int(b_i32.ctypes.data),
+                int(col_sum_r.ctypes.data), int(col_sum_r2.ctypes.data), int(col_nnz.ctypes.data),
+                int(b_r_sum.ctypes.data) if b_r_sum is not None else 0,
+            )
+            mu_rate, scale_f = _compute_scale_f()
+            mu_c = np.ascontiguousarray(mu_rate, dtype=np.float64)
+            sf_c = np.ascontiguousarray(scale_f, dtype=np.float64)
+            w_mean = np.empty(D, dtype=np.float64)
+            Z_loo = np.empty((n_c, D), dtype=np.float64)
+            rc_loo = int(_lib_opk.intaglio_aj2_opk_loo_stream(
+                n_c, P, D,
+                int(rp64_opk.ctypes.data), int(ci32_opk.ctypes.data), int(X_csr.data.ctypes.data),
+                int(cp_t.ctypes.data), int(ci_t.ctypes.data), int(cx_t.ctypes.data),
+                int(inv_d_all.ctypes.data), int(sf_c.ctypes.data), int(mu_c.ctypes.data),
+                int(z_eff_c.ctypes.data), int(w_mean.ctypes.data), int(Z_loo.ctypes.data),
+            ))
+            if rc_loo != 0:
+                raise MemoryError("intaglio_aj2_opk_loo_stream allocation failed.")
+            A_mat = _solve_ols(Z_loo)
+            del Z_loo
+            Z_A = np.ascontiguousarray(z_eff_c @ A_mat, dtype=np.float64)
+            W_q16 = np.empty((P, D), dtype=np.int16)
+            W_scale = np.empty((P,), dtype=np.float32)
+            b_acc = np.zeros(D, dtype=np.float64)
+            rc_proj = int(_lib_opk.intaglio_aj2_opk_proj_q16(
+                n_c, P, D,
+                int(cp_t.ctypes.data), int(ci_t.ctypes.data), int(cx_t.ctypes.data),
+                int(inv_d_all.ctypes.data), int(sf_c.ctypes.data), int(mu_c.ctypes.data),
+                int(Z_A.ctypes.data), int(W_q16.ctypes.data), int(W_scale.ctypes.data), int(b_acc.ctypes.data),
+            ))
+            del cp_t, ci_t, cx_t, Z_A
+            if rc_proj != 0:
+                raise MemoryError("intaglio_aj2_opk_proj_q16 allocation failed.")
+            return W_q16, W_scale, (b_acc - u_mean).astype(np.float64)
+
+        W_buf = np.zeros((P, D), dtype=np.float64)
         _lib_opk.intaglio_aj2_opk_pass1(
             n_c, P, D, n_b,
             int(cp_t.ctypes.data), int(ci_t.ctypes.data), int(cx_t.ctypes.data),
@@ -249,58 +367,13 @@ def _fit_compact_opk_transform(
             int(W_buf.ctypes.data), int(b_r_sum.ctypes.data) if b_r_sum is not None else 0,
         )
         del cp_t, ci_t, cx_t
-    else:
-        for s0, s1, Xc in _iter_chunks():
-            Xc64 = Xc.astype(np.float64, copy=True)
-            Xc64.sum_duplicates()
-            if Xc64.nnz > 0 and float(Xc64.data.min()) <= 0.0:
-                Xc64.eliminate_zeros()
-            dc = np.asarray(Xc64.sum(axis=1)).ravel()
-            d_cell[s0:s1] = dc
-            inv_d = np.where(dc > 0.0, 1.0 / np.maximum(dc, 1.0), 0.0)
-            Xc64.data *= np.repeat(inv_d, np.diff(Xc64.indptr))
-            col_sum_r += np.bincount(Xc64.indices, weights=Xc64.data, minlength=P)
-            col_sum_r2 += np.bincount(Xc64.indices, weights=Xc64.data * Xc64.data, minlength=P)
-            col_nnz += np.bincount(Xc64.indices, minlength=P)
-            W_buf += np.asarray(Xc64.T @ Z_eff[s0:s1], dtype=np.float64)
-            if b_r_sum is not None:
-                bc = b_ids[s0:s1]
-                for b_i in range(n_b):
-                    m_b = bc == b_i
-                    if np.any(m_b):
-                        b_r_sum[b_i] += np.asarray(Xc64[m_b].sum(axis=0)).ravel()
-
-    mu_rate = col_sum_r / max(float(n_c), 1.0)
-    n_dof = max(float(n_c - n_b), 1.0)
-    if b_r_sum is not None:
-        mu_b = b_r_sum / np.maximum(b_cnt[:, None], 1.0)
-        ss_between = np.sum(b_cnt[:, None] * ((mu_b - mu_rate[None, :]) ** 2), axis=0)
-        var_f = np.maximum(col_sum_r2 - float(n_c) * (mu_rate ** 2) - ss_between, 0.0) / n_dof
-    else:
-        var_f = np.maximum(col_sum_r2 - float(n_c) * (mu_rate ** 2), 0.0) / n_dof
-
-    active = col_nnz >= 2
-    if np.any(active):
-        v_pos = var_f[active & (var_f > 0.0)]
-        v_floor = float(np.median(v_pos)) if v_pos.size > 0 else 1e-12
-    else:
-        v_floor = 1e-12
-    v_floor = max(v_floor, 1e-30)
-
-    # Scale W_buf in-place into W_raw (avoids extra O(P x D) float64 copies)
-    scale_f = np.where(active, 1.0 / (n_dof * (var_f + v_floor)), 0.0)
-    feat_blk = 262144
-    for f0 in range(0, P, feat_blk):
-        f1 = min(P, f0 + feat_blk)
-        W_buf[f0:f1] *= scale_f[f0:f1, None]
-
-    # Exact analytical leave-one-out reference projections Z_ref_loo for unbiased OLS calibration
-    Z_loo = np.zeros((n_c, D), dtype=np.float64)
-    w_mean = mu_rate @ W_buf
-    if _use_gpu_opk:
-        from ._cuda_backend import opk_pass2_gpu
-        Z_loo[:] = opk_pass2_gpu(_gpu_tape, X_csr.indptr, D, inv_d_all, W_buf, w_mean, scale_f, z_eff_c)
-    elif _use_fast_opk:
+        mu_rate, scale_f = _compute_scale_f()
+        feat_blk = max(1024, min(262144, (64 << 20) // max(D * 8, 8)))
+        for f0 in range(0, P, feat_blk):
+            f1 = min(P, f0 + feat_blk)
+            W_buf[f0:f1] *= scale_f[f0:f1, None]
+        w_mean = mu_rate @ W_buf
+        Z_loo = np.zeros((n_c, D), dtype=np.float64)
         wm_c = np.ascontiguousarray(w_mean, dtype=np.float64)
         sf_c = np.ascontiguousarray(scale_f, dtype=np.float64)
         _lib_opk.intaglio_aj2_opk_pass2(
@@ -309,41 +382,94 @@ def _fit_compact_opk_transform(
             int(inv_d_all.ctypes.data), int(W_buf.ctypes.data), int(wm_c.ctypes.data),
             int(sf_c.ctypes.data), int(z_eff_c.ctypes.data), int(Z_loo.ctypes.data),
         )
-    else:
-        for s0, s1, Xc in _iter_chunks():
-            Xc64 = Xc.astype(np.float64, copy=True)
-            Xc64.sum_duplicates()
-            inv_d = np.where(d_cell[s0:s1] > 0.0, 1.0 / np.maximum(d_cell[s0:s1], 1.0), 0.0)
-            Xc64.data *= np.repeat(inv_d, np.diff(Xc64.indptr))
-            raw_p = np.asarray(Xc64 @ W_buf, dtype=np.float64) - w_mean[None, :]
-            Xc64.data *= Xc64.data
-            self_h = np.asarray(Xc64 @ scale_f).ravel()
-            Z_loo[s0:s1] = raw_p - self_h[:, None] * Z_eff[s0:s1]
+        A_mat = _solve_ols(Z_loo)
+        del Z_loo
+        W_q16 = np.empty((P, D), dtype=np.int16)
+        W_scale = np.empty((P,), dtype=np.float32)
+        b_acc = np.zeros(D, dtype=np.float64)
+        for f0 in range(0, P, feat_blk):
+            f1 = min(P, f0 + feat_blk)
+            blk = (W_buf[f0:f1] @ A_mat).astype(np.float32)
+            sc_r = np.maximum(np.max(np.abs(blk), axis=1).astype(np.float64) / 32767.0, 1e-30).astype(np.float32)
+            q16 = np.rint(blk / sc_r[:, None]).clip(-32767.0, 32767.0).astype(np.int16)
+            W_q16[f0:f1] = q16
+            W_scale[f0:f1] = sc_r
+            deq = (q16.astype(np.float32) * sc_r[:, None]).astype(np.float64)
+            b_acc += mu_rate[f0:f1] @ deq
+        del W_buf
+        return W_q16, W_scale, (b_acc - u_mean).astype(np.float64)
 
-    if n_c >= 4 * max(D, 1) and D > 0:
-        import scipy.linalg as _sla
-        Q_zl, R_zl = _sla.qr(Z_loo, mode="economic", check_finite=False)
-        rhs_zl = Q_zl.T @ Z_c
-        del Q_zl
-        A_mat, _, _, _ = np.linalg.lstsq(R_zl, rhs_zl, rcond=float(np.finfo(np.float64).eps) * max(n_c, D))
-    else:
-        A_mat, _, _, _ = np.linalg.lstsq(Z_loo, Z_c, rcond=None)
-    W_proj = np.empty((P, D), dtype=np.float32)
+    # Generic CompactChromatinStore / non-canonical sparse fallback
+    W_buf = np.zeros((P, D), dtype=np.float64)
+    for s0, s1, Xc in _iter_chunks():
+        Xc64 = Xc.astype(np.float64, copy=True)
+        Xc64.sum_duplicates()
+        if Xc64.nnz > 0 and float(Xc64.data.min()) <= 0.0:
+            Xc64.eliminate_zeros()
+        dc = np.asarray(Xc64.sum(axis=1)).ravel()
+        d_cell[s0:s1] = dc
+        inv_d = np.where(dc > 0.0, 1.0 / np.maximum(dc, 1.0), 0.0)
+        Xc64.data *= np.repeat(inv_d, np.diff(Xc64.indptr))
+        col_sum_r += np.bincount(Xc64.indices, weights=Xc64.data, minlength=P)
+        col_sum_r2 += np.bincount(Xc64.indices, weights=Xc64.data * Xc64.data, minlength=P)
+        col_nnz += np.bincount(Xc64.indices, minlength=P)
+        W_buf += np.asarray(Xc64.T @ Z_eff[s0:s1], dtype=np.float64)
+        if b_r_sum is not None:
+            bc = b_ids[s0:s1]
+            for b_i in range(n_b):
+                m_b = bc == b_i
+                if np.any(m_b):
+                    b_r_sum[b_i] += np.asarray(Xc64[m_b].sum(axis=0)).ravel()
+
+    mu_rate, scale_f = _compute_scale_f()
+    feat_blk = max(1024, min(262144, (64 << 20) // max(D * 8, 8)))
+    for f0 in range(0, P, feat_blk):
+        f1 = min(P, f0 + feat_blk)
+        W_buf[f0:f1] *= scale_f[f0:f1, None]
+
+    Z_loo = np.zeros((n_c, D), dtype=np.float64)
+    w_mean = mu_rate @ W_buf
+    for s0, s1, Xc in _iter_chunks():
+        Xc64 = Xc.astype(np.float64, copy=True)
+        Xc64.sum_duplicates()
+        inv_d = np.where(d_cell[s0:s1] > 0.0, 1.0 / np.maximum(d_cell[s0:s1], 1.0), 0.0)
+        Xc64.data *= np.repeat(inv_d, np.diff(Xc64.indptr))
+        raw_p = np.asarray(Xc64 @ W_buf, dtype=np.float64) - w_mean[None, :]
+        Xc64.data *= Xc64.data
+        self_h = np.asarray(Xc64 @ scale_f).ravel()
+        Z_loo[s0:s1] = raw_p - self_h[:, None] * Z_eff[s0:s1]
+
+    A_mat = _solve_ols(Z_loo)
+    del Z_loo
+    W_q16 = np.empty((P, D), dtype=np.int16)
+    W_scale = np.empty((P,), dtype=np.float32)
     b_acc = np.zeros(D, dtype=np.float64)
     for f0 in range(0, P, feat_blk):
         f1 = min(P, f0 + feat_blk)
         blk = (W_buf[f0:f1] @ A_mat).astype(np.float32)
-        # Per-row symmetric int16 quantization keeps transform() within <1e-5 (knn15_jaccard=1.000000)
-        # while enabling bit-exact 0.0 save()/load() round-trip at ~1.8x smaller disk size & ~2.1x-2.2x faster save().
-        if D > 0:
-            _sc_r = np.maximum(np.max(np.abs(blk), axis=1).astype(np.float64) / 32767.0, 1e-30).astype(np.float32)
-            _q16 = np.rint(blk / _sc_r[:, None]).clip(-32767.0, 32767.0).astype(np.int16)
-            blk = (_q16.astype(np.float32) * _sc_r[:, None]).astype(np.float32)
-        W_proj[f0:f1] = blk
-        b_acc += mu_rate[f0:f1] @ blk.astype(np.float64)
+        sc_r = np.maximum(np.max(np.abs(blk), axis=1).astype(np.float64) / 32767.0, 1e-30).astype(np.float32)
+        q16 = np.rint(blk / sc_r[:, None]).clip(-32767.0, 32767.0).astype(np.int16)
+        W_q16[f0:f1] = q16
+        W_scale[f0:f1] = sc_r
+        deq = (q16.astype(np.float32) * sc_r[:, None]).astype(np.float64)
+        b_acc += mu_rate[f0:f1] @ deq
     del W_buf
-    b_proj = (b_acc - u_mean).astype(np.float64)
-    return W_proj, b_proj
+    return W_q16, W_scale, (b_acc - u_mean).astype(np.float64)
+
+
+def _fit_compact_opk_transform(
+    X_leaf: SparseLike,
+    Z_ref: np.ndarray,
+    batch_labels: Optional[Sequence[str]] = None,
+    _gpu_tape: Any = None,
+    _gpu_active_idx: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Backward-compatible 2-tuple wrapper returning dense float32 ``(opk_W, opk_b)``."""
+    W_q16, W_scale, b_proj = _fit_compact_opk_transform_q16(
+        X_leaf, Z_ref, batch_labels=batch_labels, _gpu_tape=_gpu_tape, _gpu_active_idx=_gpu_active_idx,
+    )
+    W32 = (W_q16.astype(np.float32) * W_scale[:, None]).astype(np.float32) if W_q16.size > 0 else np.zeros(W_q16.shape, dtype=np.float32)
+    return W32, b_proj
 
 
 # ---------------------------------------------------------------------------
@@ -373,6 +499,45 @@ class IntaglioEmbedding:
     opk_W: Optional[np.ndarray] = None  # (n_input_leaves, 2*K*) compact O(P x D) projection
     opk_b: Optional[np.ndarray] = None  # (2*K*,) float64 reference projection offset
     backend: str = "cpu"                # active compute backend used ("cpu" or "cuda")
+    _opk_W_q16: Optional[np.ndarray] = field(default=None, repr=False)
+    _opk_W_scale: Optional[np.ndarray] = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.__dict__.get("_opk_W_dense"), property):
+            self._opk_W_dense = None
+
+    @property
+    def opk_W(self) -> Optional[np.ndarray]:
+        dense = self.__dict__.get("_opk_W_dense")
+        if dense is not None:
+            return dense
+        q16 = self._opk_W_q16
+        sc = self._opk_W_scale
+        if q16 is not None and sc is not None:
+            return (q16.astype(np.float32) * sc[:, None]).astype(np.float32)
+        return None
+
+    @opk_W.setter
+    def opk_W(self, value: Optional[np.ndarray]) -> None:
+        if isinstance(value, property):
+            self.__dict__["_opk_W_dense"] = None
+            return
+        self.__dict__["_opk_W_dense"] = value
+        if value is not None:
+            self._opk_W_q16 = None
+            self._opk_W_scale = None
+        elif "_opk_W_q16" in self.__dict__:
+            self._opk_W_q16 = None
+            self._opk_W_scale = None
+
+    def _has_opk_map(self) -> bool:
+        return (
+            self.opk_b is not None
+            and (
+                self.__dict__.get("_opk_W_dense") is not None
+                or (self._opk_W_q16 is not None and self._opk_W_scale is not None)
+            )
+        )
 
     @property
     def rank(self) -> int:
@@ -444,7 +609,7 @@ class IntaglioEmbedding:
             raise ValueError(f"Expected {self.n_input_leaves} input leaves, got {n_cols_q}.")
         if D == 0 or n_new == 0:
             return np.zeros((n_new, D), dtype=np.float32)
-        if self.opk_W is None or self.opk_b is None:
+        if not self._has_opk_map():
             raise RuntimeError("This saved IntaglioEmbedding has no O(P x D) transform map (opk_W/opk_b).")
         if (not is_st_q) and X_csr.nnz > 0:
             d_v = X_csr.data
@@ -458,9 +623,28 @@ class IntaglioEmbedding:
         if batch_labels is not None and len(batch_labels) != n_new:
             raise ValueError(f"batch_labels length {len(batch_labels)} != n_new {n_new}.")
 
-        W64 = self.opk_W.astype(np.float64)
-        b64 = self.opk_b.astype(np.float64)
+        b64 = np.ascontiguousarray(self.opk_b, dtype=np.float64)
         out = np.zeros((n_new, D), dtype=np.float32)
+        q16 = self._opk_W_q16
+        sc = self._opk_W_scale
+        use_q16 = (self.__dict__.get("_opk_W_dense") is None) and (q16 is not None) and (sc is not None)
+        if use_q16:
+            from ._native import get_native_lib
+            lib_tr = get_native_lib()
+            q16_c = np.ascontiguousarray(q16, dtype=np.int16)
+            sc_c = np.ascontiguousarray(sc, dtype=np.float32)
+            if (not is_st_q) and lib_tr is not None and hasattr(lib_tr, "intaglio_aj2_opk_transform_q16"):
+                rp64 = np.ascontiguousarray(X_csr.indptr, dtype=np.int64)
+                ri32 = np.ascontiguousarray(X_csr.indices, dtype=np.int32)
+                rx32 = np.ascontiguousarray(X_csr.data, dtype=np.float32)
+                rc_tr = int(lib_tr.intaglio_aj2_opk_transform_q16(
+                    n_new, n_cols_q, D,
+                    int(rp64.ctypes.data), int(ri32.ctypes.data), int(rx32.ctypes.data),
+                    int(q16_c.ctypes.data), int(sc_c.ctypes.data), int(b64.ctypes.data),
+                    int(out.ctypes.data),
+                ))
+                if rc_tr == 0:
+                    return out
         chunk_sz = 16384
         ch_iter = (
             X_new.iter_row_chunks(chunk_sz, dtype=np.float32)
@@ -470,12 +654,63 @@ class IntaglioEmbedding:
                 for s0 in range(0, n_new, chunk_sz)
             )
         )
+        if use_q16:
+            from ._native import get_native_lib
+            lib_tr = get_native_lib()
+            q16_c = np.ascontiguousarray(q16, dtype=np.int16)
+            sc_c = np.ascontiguousarray(sc, dtype=np.float32)
+            for s0, s1, Xc in ch_iter:
+                if lib_tr is not None and hasattr(lib_tr, "intaglio_aj2_opk_transform_q16"):
+                    Xc_c = Xc.tocsr()
+                    rp64 = np.ascontiguousarray(Xc_c.indptr, dtype=np.int64)
+                    ri32 = np.ascontiguousarray(Xc_c.indices, dtype=np.int32)
+                    rx32 = np.ascontiguousarray(Xc_c.data, dtype=np.float32)
+                    sub_out = np.empty((s1 - s0, D), dtype=np.float32)
+                    rc_tr = int(lib_tr.intaglio_aj2_opk_transform_q16(
+                        s1 - s0, n_cols_q, D,
+                        int(rp64.ctypes.data), int(ri32.ctypes.data), int(rx32.ctypes.data),
+                        int(q16_c.ctypes.data), int(sc_c.ctypes.data), int(b64.ctypes.data),
+                        int(sub_out.ctypes.data),
+                    ))
+                    if rc_tr == 0:
+                        out[s0:s1] = sub_out
+                        continue
+                Xc64 = Xc.astype(np.float64)
+                dc = np.asarray(Xc64.sum(axis=1)).ravel()
+                ok = dc >= 2.0
+                if np.any(ok):
+                    Z_acc = np.zeros((s1 - s0, D), dtype=np.float64)
+                    fb = max(1024, min(65536, (32 << 20) // max(D * 8, 8)))
+                    Xc_csc = Xc64.tocsc()
+                    for f0 in range(0, n_cols_q, fb):
+                        f1 = min(n_cols_q, f0 + fb)
+                        sub_x = Xc_csc[:, f0:f1]
+                        if sub_x.nnz > 0:
+                            W_sub = (q16_c[f0:f1].astype(np.float32) * sc_c[f0:f1, None]).astype(np.float64)
+                            Z_acc += sub_x @ W_sub
+                    Z_c = Z_acc / np.maximum(dc[:, None], 1.0) - b64[None, :]
+                    Z_c[~ok] = 0.0
+                    out[s0:s1] = Z_c.astype(np.float32)
+            return out
+
+        W_dense = np.asarray(self.__dict__["_opk_W_dense"], dtype=np.float32)
+        fb = max(1024, min(65536, (32 << 20) // max(D * 8, 8)))
         for s0, s1, Xc in ch_iter:
             Xc64 = Xc.astype(np.float64)
             dc = np.asarray(Xc64.sum(axis=1)).ravel()
             ok = dc >= 2.0
             if np.any(ok):
-                Z_c = np.asarray(Xc64 @ W64, dtype=np.float64) / np.maximum(dc[:, None], 1.0) - b64[None, :]
+                if n_cols_q * D * 8 <= (64 << 20):
+                    Z_acc = np.asarray(Xc64 @ W_dense.astype(np.float64), dtype=np.float64)
+                else:
+                    Z_acc = np.zeros((s1 - s0, D), dtype=np.float64)
+                    Xc_csc = Xc64.tocsc()
+                    for f0 in range(0, n_cols_q, fb):
+                        f1 = min(n_cols_q, f0 + fb)
+                        sub_x = Xc_csc[:, f0:f1]
+                        if sub_x.nnz > 0:
+                            Z_acc += sub_x @ W_dense[f0:f1].astype(np.float64)
+                Z_c = Z_acc / np.maximum(dc[:, None], 1.0) - b64[None, :]
                 Z_c[~ok] = 0.0
                 out[s0:s1] = Z_c.astype(np.float32)
         return out
@@ -497,7 +732,7 @@ class IntaglioEmbedding:
             p = p.with_suffix(p.suffix + ".npz")
         p.parent.mkdir(parents=True, exist_ok=True)
         has_batches = self.batch_names is not None and self.batch_names.size > 0
-        has_opk = self.opk_W is not None and self.opk_b is not None
+        has_opk = self._has_opk_map()
         payload = dict(
             embedding=self.embedding,
             raw_projection=self.raw_projection,
@@ -523,17 +758,48 @@ class IntaglioEmbedding:
             backend=np.array([str(self.backend)], dtype=str),
         )
         if has_opk:
-            W32 = np.asarray(self.opk_W, dtype=np.float32)
-            if opk_precision == "float32" or W32.size == 0:
-                payload["opk_W"] = W32
-            elif opk_precision == "int16":
-                sc = np.maximum(np.max(np.abs(W32), axis=1).astype(np.float64) / 32767.0, 1e-30).astype(np.float32)
-                payload["opk_W_q16"] = np.rint(W32 / sc[:, None]).clip(-32767.0, 32767.0).astype(np.int16)
-                payload["opk_W_scale"] = sc
+            q16_in = self._opk_W_q16
+            sc_in = self._opk_W_scale
+            dense_in = self.__dict__.get("_opk_W_dense")
+            if dense_in is None and q16_in is not None and sc_in is not None:
+                P_w, D_w = q16_in.shape
+                if opk_precision == "int16" and q16_in.size > 0:
+                    payload["opk_W_q16"] = np.ascontiguousarray(q16_in, dtype=np.int16)
+                    payload["opk_W_scale"] = np.ascontiguousarray(sc_in, dtype=np.float32)
+                elif opk_precision == "float32" or q16_in.size == 0:
+                    payload["opk_W"] = (q16_in.astype(np.float32) * sc_in[:, None]).astype(np.float32)
+                else:
+                    # Stream compact int16 -> int8 in bounded row chunks (zero full-matrix float32 temporaries!)
+                    q8 = np.empty((P_w, D_w), dtype=np.int8)
+                    sc8 = np.empty((P_w,), dtype=np.float32)
+                    rb = max(1024, min(65536, (32 << 20) // max(D_w * 4, 4)))
+                    for r0 in range(0, P_w, rb):
+                        r1 = min(P_w, r0 + rb)
+                        blk32 = q16_in[r0:r1].astype(np.float32) * sc_in[r0:r1, None]
+                        sc_b = np.maximum(np.max(np.abs(blk32), axis=1).astype(np.float64) / 127.0, 1e-30).astype(np.float32)
+                        q8[r0:r1] = np.rint(blk32 / sc_b[:, None]).clip(-127.0, 127.0).astype(np.int8)
+                        sc8[r0:r1] = sc_b
+                    payload["opk_W_q8"] = q8
+                    payload["opk_W_scale"] = sc8
             else:
-                sc = np.maximum(np.max(np.abs(W32), axis=1).astype(np.float64) / 127.0, 1e-30).astype(np.float32)
-                payload["opk_W_q8"] = np.rint(W32 / sc[:, None]).clip(-127.0, 127.0).astype(np.int8)
-                payload["opk_W_scale"] = sc
+                W32 = np.asarray(dense_in, dtype=np.float32)
+                if opk_precision == "float32" or W32.size == 0:
+                    payload["opk_W"] = W32
+                else:
+                    P_w, D_w = W32.shape
+                    is16 = opk_precision == "int16"
+                    qmax = 32767.0 if is16 else 127.0
+                    q_out = np.empty((P_w, D_w), dtype=np.int16 if is16 else np.int8)
+                    sc_out = np.empty((P_w,), dtype=np.float32)
+                    rb = max(1024, min(65536, (32 << 20) // max(D_w * 4, 4)))
+                    for r0 in range(0, P_w, rb):
+                        r1 = min(P_w, r0 + rb)
+                        blk32 = W32[r0:r1]
+                        sc_b = np.maximum(np.max(np.abs(blk32), axis=1).astype(np.float64) / qmax, 1e-30).astype(np.float32)
+                        q_out[r0:r1] = np.rint(blk32 / sc_b[:, None]).clip(-qmax, qmax).astype(q_out.dtype)
+                        sc_out[r0:r1] = sc_b
+                    payload["opk_W_q16" if is16 else "opk_W_q8"] = q_out
+                    payload["opk_W_scale"] = sc_out
         else:
             payload["opk_W"] = np.zeros((0, 0), dtype=np.float32)
         np.savez_compressed(p, **payload)
@@ -554,11 +820,15 @@ class IntaglioEmbedding:
             emb = d["embedding"]
             k_star = int(d["k_star"][0]) if "k_star" in d else int(emb.shape[1])
             opk_W = None
+            opk_W_q16 = None
+            opk_W_scale = None
             if has_opk:
                 if "opk_W_q16" in d:
-                    opk_W = (d["opk_W_q16"].astype(np.float32) * d["opk_W_scale"].astype(np.float32)[:, None]).astype(np.float32)
+                    opk_W_q16 = np.ascontiguousarray(d["opk_W_q16"], dtype=np.int16)
+                    opk_W_scale = np.ascontiguousarray(d["opk_W_scale"], dtype=np.float32)
                 elif "opk_W_q8" in d:
-                    opk_W = (d["opk_W_q8"].astype(np.float32) * d["opk_W_scale"].astype(np.float32)[:, None]).astype(np.float32)
+                    opk_W_q16 = np.ascontiguousarray(d["opk_W_q8"], dtype=np.int16)
+                    opk_W_scale = np.ascontiguousarray(d["opk_W_scale"], dtype=np.float32)
                 elif "opk_W" in d:
                     opk_W = np.asarray(d["opk_W"], dtype=np.float32)
             return cls(
@@ -582,6 +852,8 @@ class IntaglioEmbedding:
                 opk_W=opk_W,
                 opk_b=d["opk_b"] if has_opk else None,
                 backend=str(d["backend"][0]) if "backend" in d else "cpu",
+                _opk_W_q16=opk_W_q16,
+                _opk_W_scale=opk_W_scale,
             )
 
 
@@ -738,7 +1010,7 @@ def fit_embedding(
                 sig_parts = [np.ones(k_inter, dtype=np.float64)] + sig_parts
             sig_bio = np.concatenate(sig_parts)[:k_star] if sig_parts else np.maximum(ev_all[:k_star] - tau_edge, 0.0)
 
-        opk_W, opk_b = _fit_compact_opk_transform(
+        opk_W_q16, opk_W_scale, opk_b = _fit_compact_opk_transform_q16(
             dataset.X_leaf if isinstance(dataset.X_leaf, CompactChromatinStore) else X_csr,
             Z_f32,
             batch_labels=batch_arr.tolist() if batch_arr is not None else None,
@@ -778,7 +1050,9 @@ def fit_embedding(
         batch_names=batch_names,
         count_fano_scale=float(getattr(dataset, "count_fano_scale", 1.0)),
         count_disp_slope=float(getattr(dataset, "count_disp_slope", 0.0)),
-        opk_W=opk_W,
+        opk_W=None,
         opk_b=opk_b,
         backend=str(info.get("backend", "cpu")),
+        _opk_W_q16=opk_W_q16,
+        _opk_W_scale=opk_W_scale,
     )

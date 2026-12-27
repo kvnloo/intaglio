@@ -276,6 +276,10 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
             ("intaglio_aj2_row_hashes", [ci, vp, vp, vp, vp], None),
             ("intaglio_aj2_opk_pass1", [ci, ci, ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp], None),
             ("intaglio_aj2_opk_pass2", [ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_opk_stats", [ci, ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp], None),
+            ("intaglio_aj2_opk_loo_stream", [ci, ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp], ci),
+            ("intaglio_aj2_opk_proj_q16", [ci, ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp], ci),
+            ("intaglio_aj2_opk_transform_q16", [ci, ci, ci, vp, vp, vp, vp, vp, vp, vp], ci),
             ("intaglio_aj2_submatrix_count", [ci, vp, vp, vp, vp, vp], None),
             ("intaglio_aj2_submatrix_fill", [ci, vp, vp, vp, vp, vp, ci, vp, vp, vp], None),
         ]
