@@ -5434,3 +5434,23 @@ def test_v0143_nucleosome_periodicity_pava_qbic_rejects_long_single_humps_and_de
     assert infer_fragment_physics(h_long).has_nucleosome_periodicity is False
     h_huge = _hist(rng.normal(165.0, 30.0, size=50_000)) * 2000.0  # 1e8 total fragments
     assert infer_fragment_physics(h_huge).has_nucleosome_periodicity is False
+
+
+def test_small_cap_censored_poisson_g_dg_is_a_finite_sum(monkeypatch):
+    """Caps up to 17 skip the incomplete-gamma calls and match them from mu = 0 to saturation; larger caps still use SciPy."""
+    from intaglio import differential as diff
+
+    rng = np.random.default_rng(5)
+    lower_gamma = diff.gammainc
+    calls = []
+    monkeypatch.setattr(diff, "gammainc", lambda a, x: calls.append(a) or lower_gamma(a, x))
+    for C in (2, 3, 4, 8, 17):
+        mu = np.r_[0.0, 5e-324, 1e-12, 1e-6, 0.1, C, 700.0, 745.0, 1e4, 1e300, rng.uniform(0.0, 3.0 * C, 390)].reshape(20, 20)
+        g, dg = diff._censored_poisson_g_dg(mu, C)
+        assert not calls
+        assert g.shape == mu.shape and np.all((g >= 0.0) & (g <= C) & (dg >= 0.0) & (dg <= 1.0))
+        assert np.allclose(g, mu * diff.gammaincc(C - 1.0, mu) + C * lower_gamma(float(C), mu), rtol=5e-14, atol=0.0)
+        assert np.allclose(dg, diff.gammaincc(float(C), mu), rtol=0.0, atol=5e-14)
+        assert diff._censored_poisson_g_dg(np.array(np.inf), C) == (C, 0.0)
+    diff._censored_poisson_g_dg(np.array([20.0]), 18)
+    assert calls == [18.0]
