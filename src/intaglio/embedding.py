@@ -7,6 +7,8 @@ readout, and compact streaming O(P x D) zero-drift online `transform()`.
 """
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence, Tuple, Union
@@ -48,12 +50,151 @@ def _compute_cell_gc_coeffs(h_bins: np.ndarray, bin_mass: np.ndarray) -> np.ndar
 def _compute_diploid_collision_score(
     cell_collisions: np.ndarray,
     cell_nfrag: np.ndarray,
+    X_leaf: Any = None,
+    Z: Optional[np.ndarray] = None,
+    leaf_width_bp: Optional[np.ndarray] = None,
+    frag_len_bp: float = 150.0,
 ) -> np.ndarray:
-    """Data-driven diploid allelic collision z-score against the quadratic singlet trend."""
+    """Exact Slivnyak-Mecke Poisson line-process diploid collision z-score conditioned on each cell's
+    own depth n_i and local neighborhood chromatin openness profile.
+
+    Under a singlet Poisson fragment process of local rate lambda_{ij} = n_i * p_{ij} inside tile j
+    of width w_j and typical fragment length l, the exact probability that an arriving fragment overlaps
+    >= 2 preceding fragments (CollisionSweep) is 1 - (1 + rho_{ij}) * exp(-rho_{ij}) with rho_{ij} =
+    lambda_{ij} * (l / w_j), scaling naturally as O(n_i^3 / M_eff(i)^2) at low occupancy and linearly
+    at saturation. Conditioning on each cell's local kNN openness profile eliminates both compact-vs-broad
+    chromatin inversions and high-depth singlet false positives.
+    """
     c = np.asarray(cell_collisions, dtype=np.float64)
     n = np.maximum(np.asarray(cell_nfrag, dtype=np.float64), 1.0)
-    if c.size == 0 or float(c.max()) <= 0.0:
+    n_cells = c.size
+    if n_cells == 0 or float(c.max()) <= 0.0:
         return np.zeros_like(c, dtype=np.float32)
+
+    if X_leaf is not None and n_cells >= 2:
+        # Compute per-cell expected triple-overlap intensity from local kNN (or global when rank==0) profile
+        is_st = isinstance(X_leaf, CompactChromatinStore)
+        n_leaves = int(X_leaf.shape[1])
+        if n_leaves > 0:
+            w_bp = (
+                np.maximum(np.asarray(leaf_width_bp, dtype=np.float64), 1.0)
+                if leaf_width_bp is not None
+                else np.full(n_leaves, 256.0, dtype=np.float64)
+            )
+            alpha_j = np.clip(float(max(frag_len_bp, 1.0)) / w_bp, 1e-4, 4.0)
+            # Unified streaming Slivnyak-Mecke openness model across ALL N and BOTH CSR & CompactChromatinStore:
+            # Partition embedding space Z into K_cl spherical prototypes (or K_cl = 1 when rank == 0), stream
+            # row-normalized cluster openness profiles P_cl in identical 4096-row chunks, evaluate each prototype's
+            # exact Slivnyak-Mecke triple-overlap curve E_cl(k, n), and calibrate ONE global singlet-bulk geometry
+            # factor kappa (never local kNN kappa_loc, so co-localized 4-allele doublets cannot mask themselves!).
+            use_local = (Z is not None) and (Z.ndim == 2) and (Z.shape[0] == n_cells) and (Z.shape[1] >= 1) and (n_cells >= 8)
+            if use_local:
+                Z64 = np.asarray(Z, dtype=np.float64)
+                zn = np.linalg.norm(Z64, axis=1, keepdims=True)
+                Z_u = Z64 / np.where(zn > 1e-12, zn, 1.0)
+                k_cl = min(32, max(4, int(round(math.sqrt(float(n_cells) / 8.0)))))
+                # Row-permutation-invariant deterministic farthest-point seeding on unit-sphere Z_u
+                w_dir = np.arange(1, Z_u.shape[1] + 1, dtype=np.float64)
+                w_dir /= np.linalg.norm(w_dir)
+                seed_idx = [int(np.argmax(Z_u @ w_dir))]
+                min_sim = Z_u @ Z_u[seed_idx[0]]
+                for _ in range(1, k_cl):
+                    nxt = int(np.argmin(min_sim))
+                    if float(min_sim[nxt]) >= 1.0 - 1e-12:
+                        break
+                    seed_idx.append(nxt)
+                    min_sim = np.maximum(min_sim, Z_u @ Z_u[nxt])
+                C_cl = Z_u[seed_idx].copy()
+                # 6 deterministic spherical k-means refinement steps
+                for _ in range(6):
+                    assign = np.argmax(Z_u @ C_cl.T, axis=1)
+                    new_C = []
+                    for ci_k in range(C_cl.shape[0]):
+                        mk = assign == ci_k
+                        if not np.any(mk):
+                            continue
+                        mu_k = Z_u[mk].mean(axis=0)
+                        nm_k = float(np.linalg.norm(mu_k))
+                        if nm_k > 1e-12:
+                            new_C.append(mu_k / nm_k)
+                    if not new_C:
+                        break
+                    C_cl = np.asarray(new_C, dtype=np.float64)
+                cl_id = np.argmax(Z_u @ C_cl.T, axis=1).astype(np.int32)
+                n_cl = int(C_cl.shape[0])
+            else:
+                cl_id = np.zeros(n_cells, dtype=np.int32)
+                n_cl = 1
+
+            # Single identical 4096-row streaming pass over CSR or CompactChromatinStore -> exact bit parity!
+            P_cl = np.zeros((n_cl, n_leaves), dtype=np.float64)
+            cnt_cl = np.zeros(n_cl, dtype=np.float64)
+            if is_st:
+                chunk_iter = X_leaf.iter_row_chunks(4096, dtype=np.float32)
+            else:
+                X_csr_u = X_leaf if sp.isspmatrix_csr(X_leaf) else X_leaf.tocsr()
+                chunk_iter = ((i0, min(n_cells, i0 + 4096), X_csr_u[i0 : min(n_cells, i0 + 4096)]) for i0 in range(0, n_cells, 4096))
+            for i0, i1, Xc in chunk_iter:
+                Xc_c = Xc if sp.isspmatrix_csr(Xc) else Xc.tocsr()
+                rs_c = np.asarray(Xc_c.sum(axis=1), dtype=np.float64).ravel()
+                ok_c = rs_c > 0.0
+                if not np.any(ok_c):
+                    continue
+                inv_rs = np.where(ok_c, 1.0 / np.maximum(rs_c, 1.0), 0.0)
+                P_sub = Xc_c.astype(np.float64).multiply(inv_rs[:, None]).tocsr()
+                cl_sub = cl_id[i0:i1]
+                for ci_k in np.unique(cl_sub[ok_c]):
+                    mk = (cl_sub == ci_k) & ok_c
+                    P_cl[ci_k] += np.asarray(P_sub[mk].sum(axis=0), dtype=np.float64).ravel()
+                    cnt_cl[ci_k] += float(np.count_nonzero(mk))
+
+            expected_raw = np.zeros(n_cells, dtype=np.float64)
+            for ci_k in range(n_cl):
+                if cnt_cl[ci_k] <= 0.0:
+                    continue
+                p_k = P_cl[ci_k] / cnt_cl[ci_k]
+                nz = p_k > 0.0
+                if not np.any(nz):
+                    continue
+                p_j = p_k[nz]
+                a_j = alpha_j[nz]
+                mk = cl_id == ci_k
+                n_k = n[mk]
+                n_lo, n_hi = float(n_k.min()), float(n_k.max())
+                if n_hi <= n_lo * (1.0 + 1e-9):
+                    lam_g = n_lo * p_j
+                    rho_g = lam_g * a_j
+                    expected_raw[mk] = float(np.sum(lam_g * (1.0 - (1.0 + rho_g) * np.exp(-rho_g))))
+                else:
+                    g_n = np.exp(np.linspace(math.log(n_lo), math.log(n_hi), 64))
+                    g_e = np.empty(64, dtype=np.float64)
+                    for gi, nv in enumerate(g_n):
+                        lam_g = nv * p_j
+                        rho_g = lam_g * a_j
+                        g_e[gi] = float(np.sum(lam_g * (1.0 - (1.0 + rho_g) * np.exp(-rho_g))))
+                    expected_raw[mk] = np.interp(np.log(n_k), np.log(g_n), g_e)
+
+            valid = expected_raw > 1e-9
+            if np.any(valid):
+                # Unified singlet-bulk trimmed Poisson MLE ratio-of-sums calibration across all depths and sparsities:
+                # smoothly trims the upper doublet tail without any discontinuous zero-fraction median cliff!
+                c_v = c[valid]
+                e_v = expected_raw[valid]
+                rat_v = c_v / e_v
+                q85 = float(np.quantile(rat_v, 0.85))
+                bulk = rat_v <= q85
+                e_sum = float(np.sum(e_v[bulk]))
+                kappa = (float(np.sum(c_v[bulk])) / e_sum) if e_sum > 1e-12 else 0.0
+                if kappa <= 0.0:
+                    kappa = float(np.sum(c_v)) / max(float(np.sum(e_v)), 1e-12)
+                expected = np.maximum(kappa * expected_raw, 1e-6)
+                z_raw = (c - expected) / np.sqrt(np.maximum(expected, 1.0))
+                med_z = float(np.median(z_raw))
+                mad_z = float(np.median(np.abs(z_raw - med_z))) * 1.4826
+                sd_scale = max(1.0, mad_z)
+                return np.clip(z_raw / sd_scale, -10.0, 50.0).astype(np.float32)
+
+    # 2-argument fallback when X_leaf is not supplied
     rate = c / (n * n)
     med = float(np.median(rate))
     expected = med * (n * n)
@@ -501,6 +642,7 @@ class IntaglioEmbedding:
     backend: str = "cpu"                # active compute backend used ("cpu" or "cuda")
     _opk_W_q16: Optional[np.ndarray] = field(default=None, repr=False)
     _opk_W_scale: Optional[np.ndarray] = field(default=None, repr=False)
+    _batch_offsets: Optional[np.ndarray] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if isinstance(self.__dict__.get("_opk_W_dense"), property):
@@ -634,6 +776,49 @@ class IntaglioEmbedding:
         if batch_labels is not None and len(batch_labels) != n_new:
             raise ValueError(f"batch_labels length {len(batch_labels)} != n_new {n_new}.")
 
+        def _finalize_transform(Z_raw: np.ndarray) -> np.ndarray:
+            Z_f = Z_raw.astype(np.float64, copy=True)
+            row_n = np.linalg.norm(Z_f, axis=1)
+            active = row_n > 1e-12
+            # Normalize onto the unit sphere BEFORE applying batch offsets so radial norm scaling is never conflated with batch translation!
+            Z_f[active] /= row_n[active, None]
+            Z_f[~active] = 0.0
+            if batch_labels is not None and np.any(active):
+                bl_arr = np.asarray([str(x) for x in batch_labels], dtype=object)
+                known_map: Dict[str, int] = {}
+                if (
+                    self.batch_names is not None
+                    and self._batch_offsets is not None
+                    and self._batch_offsets.shape == (self.batch_names.size, D)
+                ):
+                    known_map = {str(nm): idx_b for idx_b, nm in enumerate(self.batch_names)}
+                unseen_mask = np.zeros(n_new, dtype=bool)
+                for b_val in np.unique(bl_arr):
+                    bm = (bl_arr == b_val) & active
+                    if not np.any(bm):
+                        continue
+                    kb = known_map.get(str(b_val))
+                    if kb is not None:
+                        # Frozen reference-batch offset: 100% single-cell & subset invariant!
+                        Z_f[bm] -= self._batch_offsets[kb][None, :]
+                    else:
+                        unseen_mask |= bm
+                if np.any(unseen_mask):
+                    # Unseen query batches: align each unseen batch centroid to the unseen query mean
+                    u_vals = np.unique(bl_arr[unseen_mask])
+                    if u_vals.size >= 2:
+                        g_mean = np.mean(Z_f[unseen_mask], axis=0)
+                        for uv in u_vals:
+                            um = (bl_arr == uv) & unseen_mask
+                            if int(um.sum()) >= 2:
+                                Z_f[um] -= (np.mean(Z_f[um], axis=0) - g_mean)[None, :]
+            # Project active query embeddings onto the exact unit sphere matching fit_embedding()!
+            rn_post = np.linalg.norm(Z_f, axis=1)
+            nz_post = active & (rn_post > 1e-12)
+            Z_f[nz_post] /= rn_post[nz_post, None]
+            Z_f[~nz_post] = 0.0
+            return Z_f.astype(np.float32)
+
         b64 = np.ascontiguousarray(self.opk_b, dtype=np.float64)
         out = np.zeros((n_new, D), dtype=np.float32)
         q16 = self._opk_W_q16
@@ -655,7 +840,7 @@ class IntaglioEmbedding:
                     int(out.ctypes.data),
                 ))
                 if rc_tr == 0:
-                    return out
+                    return _finalize_transform(out)
         chunk_sz = 16384
         ch_iter = (
             X_new.iter_row_chunks(chunk_sz, dtype=np.float32)
@@ -702,7 +887,7 @@ class IntaglioEmbedding:
                     Z_c = Z_acc / np.maximum(dc[:, None], 1.0) - b64[None, :]
                     Z_c[~ok] = 0.0
                     out[s0:s1] = Z_c.astype(np.float32)
-            return out
+            return _finalize_transform(out)
 
         W_dense = np.asarray(self.__dict__["_opk_W_dense"], dtype=np.float32)
         fb = max(1024, min(65536, (32 << 20) // max(D * 8, 8)))
@@ -724,7 +909,7 @@ class IntaglioEmbedding:
                 Z_c = Z_acc / np.maximum(dc[:, None], 1.0) - b64[None, :]
                 Z_c[~ok] = 0.0
                 out[s0:s1] = Z_c.astype(np.float32)
-        return out
+        return _finalize_transform(out)
 
     def save(self, path: str | Path, opk_precision: str = "int16") -> Path:
         """Save frozen INTAGLIO embedding model (adds .npz suffix if absent).
@@ -762,6 +947,11 @@ class IntaglioEmbedding:
             knn_log_bf=self.knn_log_bf if self.knn_log_bf is not None else np.zeros((0, 0), dtype=np.float32),
             has_batches=np.array([1 if has_batches else 0], dtype=np.int8),
             batch_names=self.batch_names.astype(str) if has_batches else np.zeros(0, dtype=str),
+            batch_offsets=(
+                self._batch_offsets.astype(np.float32)
+                if (has_batches and self._batch_offsets is not None)
+                else np.zeros((0, 0), dtype=np.float32)
+            ),
             count_fano_scale=np.array([self.count_fano_scale], dtype=np.float64),
             count_disp_slope=np.array([self.count_disp_slope], dtype=np.float64),
             has_opk=np.array([1 if has_opk else 0], dtype=np.int8),
@@ -865,6 +1055,11 @@ class IntaglioEmbedding:
                 backend=str(d["backend"][0]) if "backend" in d else "cpu",
                 _opk_W_q16=opk_W_q16,
                 _opk_W_scale=opk_W_scale,
+                _batch_offsets=(
+                    np.asarray(d["batch_offsets"], dtype=np.float32)
+                    if (has_batches and "batch_offsets" in d and d["batch_offsets"].size > 0)
+                    else None
+                ),
             )
 
 
@@ -1031,7 +1226,22 @@ def fit_embedding(
     finally:
         if gpu_tape is not None:
             gpu_tape.close()
-    doublet_z = _compute_diploid_collision_score(dataset.cell_collisions, dataset.cell_nfrag)
+    _lh = getattr(getattr(dataset, "physics", None), "len_hist", None)
+    if _lh is not None and float(np.sum(_lh)) > 0.0:
+        _cs_l = np.cumsum(np.asarray(_lh, dtype=np.float64))
+        _med_fl = float(np.searchsorted(_cs_l, 0.5 * _cs_l[-1]))
+        _med_fl = max(50.0, min(_med_fl, 500.0))
+    else:
+        _med_fl = 150.0
+    doublet_z = _compute_diploid_collision_score(
+        dataset.cell_collisions,
+        dataset.cell_nfrag,
+        X_leaf=dataset.X_leaf,
+        Z=Z_f32,
+        leaf_width_bp=getattr(dataset, "leaf_width_bp", None),
+        frag_len_bp=_med_fl,
+    )
+    batch_offsets_arr: Optional[np.ndarray] = None
     S_diag = np.zeros((n_cells, D_out), dtype=np.float32)
     tr_S = np.zeros((n_cells,), dtype=np.float32)
 
@@ -1043,7 +1253,7 @@ def fit_embedding(
         )
 
     n_sel = int(np.count_nonzero(np.bincount(X_csr.indices, minlength=n_input_leaves) > 0))
-    return IntaglioEmbedding(
+    emb = IntaglioEmbedding(
         embedding=Z_f32,
         raw_projection=Z_f32.copy(),
         shot_noise_var=S_diag,
@@ -1066,4 +1276,19 @@ def fit_embedding(
         backend=str(info.get("backend", "cpu")),
         _opk_W_q16=opk_W_q16,
         _opk_W_scale=opk_W_scale,
+        _batch_offsets=None,
     )
+    # Compute frozen reference per-batch residual offsets strictly on L2-normalized unit-sphere projections
+    # via emb.transform() itself (single source of truth across C++, Python CSR, and CompactChromatinStore!).
+    if batch_names is not None and batch_names.size > 0 and D_out > 0 and emb._has_opk_map():
+        X_ref_bo = dataset.X_leaf if isinstance(dataset.X_leaf, CompactChromatinStore) else X_csr
+        Z_u_ref = emb.transform(X_ref_bo, batch_labels=None).astype(np.float64)
+        _bl_str = np.asarray([str(x) for x in batch_labels], dtype=object)
+        _rn_r = np.linalg.norm(Z_u_ref, axis=1)
+        bo_arr = np.zeros((batch_names.size, D_out), dtype=np.float32)
+        for _bi, _bnm in enumerate(batch_names):
+            _bm = (_bl_str == str(_bnm)) & (_rn_r > 1e-12)
+            if np.any(_bm):
+                bo_arr[_bi] = np.mean(Z_u_ref[_bm] - Z_f32[_bm].astype(np.float64), axis=0).astype(np.float32)
+        emb._batch_offsets = bo_arr
+    return emb

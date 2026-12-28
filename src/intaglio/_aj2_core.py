@@ -23,7 +23,7 @@ import scipy.linalg as la
 import scipy.sparse as sp
 from scipy.linalg.blas import dgemm, dger
 from scipy.optimize import brentq
-from scipy.special import gammainc
+from scipy.special import gammainc, gammaincc
 
 from ._native import get_native_lib
 
@@ -632,6 +632,147 @@ def _compress_lowrank(M: np.ndarray, s: np.ndarray, Q: np.ndarray) -> Tuple[np.n
     return L, V, {"rank": int(V.shape[1]), "compress_frob": math.sqrt(max(e, 0.0))}
 
 
+
+def _detect_column_censoring(
+    X_in: Any,
+    N_tot: np.ndarray,
+    M_col: np.ndarray,
+    n_act: int,
+    p_act: int,
+    inv_fano: float = 1.0,
+    check_integer: bool = True,
+    return_scale: bool = False,
+) -> tuple[Any, ...]:
+    """Single shared column-wise Poisson missing-mass censoring detector (used by both _aj2_core & differential).
+
+    Detects censoring on the exact discrete integer count quantum of X_in (supporting raw {0,1,2} counts even when
+    empirical count_fano_scale > 1.0 due to multi-cell-type heterogeneity, paired-end 2x {0,2,4} lattices via exact
+    GCD step detection, and explicit scaled lattices via inv_fano), keeps col_max and rank-1 Poisson expectations
+    mu_{ij} on the identical discrete count unit, scans all distinct observed column maxima (no hard cap at 63),
+    and samples up to 512 top-mass columns so even 150+ uncapped organelle/satellite tiles stay immune.
+    """
+    p = int(X_in.shape[1])
+    col_max = np.zeros(p, dtype=np.int64)
+    def _ret(cap_v: int, cm_v: np.ndarray, exp_v: float, sc_v: float):
+        return (cap_v, cm_v, exp_v, sc_v) if return_scale else (cap_v, cm_v, exp_v)
+
+    T_tot = float(np.sum(N_tot))
+    if T_tot <= 0.0 or n_act <= 0 or p_act <= 0:
+        return _ret(0, col_max, 0.0, float(inv_fano))
+    is_store = hasattr(X_in, "iter_row_chunks")
+    has_scale = abs(inv_fano - 1.0) > 1e-9
+    is_raw_int = True
+    is_scaled_int = has_scale
+    col_max_raw = np.zeros(p, dtype=np.int64)
+    col_max_scl = np.zeros(p, dtype=np.int64) if has_scale else None
+    g_raw = 0
+
+    def _scan_slice(sl_data: np.ndarray, sl_idx: np.ndarray) -> bool:
+        nonlocal is_raw_int, is_scaled_int, g_raw
+        if sl_data.size == 0:
+            return True
+        if is_raw_int:
+            xr = np.rint(sl_data)
+            if float(np.max(np.abs(sl_data - xr))) > 1e-3:
+                is_raw_int = False
+            else:
+                xi = xr.astype(np.int64, copy=False)
+                np.maximum.at(col_max_raw, sl_idx, xi)
+                if g_raw != 1:
+                    nz_xi = xi[xi > 0]
+                    if nz_xi.size > 0:
+                        g_chunk = int(np.gcd.reduce(nz_xi))
+                        g_raw = g_chunk if g_raw == 0 else math.gcd(g_raw, g_chunk)
+        if is_scaled_int:
+            xd = sl_data.astype(np.float64, copy=False) * inv_fano
+            xs = np.rint(xd)
+            if float(np.max(np.abs(xd - xs))) > 1e-3:
+                is_scaled_int = False
+            else:
+                np.maximum.at(col_max_scl, sl_idx, xs.astype(np.int64, copy=False))
+        return (not check_integer) or is_raw_int or is_scaled_int
+
+    if is_store:
+        for _, _, Xc in X_in.iter_row_chunks(32768):
+            if Xc.nnz > 0 and not _scan_slice(Xc.data, Xc.indices):
+                return _ret(0, col_max, 0.0, float(inv_fano))
+    else:
+        data = X_in.data
+        indices = X_in.indices
+        for p0_h in range(0, data.size, 1 << 23):
+            sl = data[p0_h : p0_h + (1 << 23)]
+            si = indices[p0_h : p0_h + (1 << 23)]
+            if not _scan_slice(sl, si):
+                return _ret(0, col_max, 0.0, float(inv_fano))
+    if check_integer and not (is_raw_int or is_scaled_int):
+        return _ret(0, col_max, 0.0, float(inv_fano))
+
+    if is_scaled_int and col_max_scl is not None:
+        col_max = col_max_scl
+        cap_scale = float(inv_fano)
+        unit_mult = 1.0
+    elif is_raw_int:
+        q_gcd = max(1, int(g_raw))
+        col_max = (col_max_raw // q_gcd) if q_gcd > 1 else col_max_raw
+        cap_scale = 1.0 / float(q_gcd)
+        unit_mult = cap_scale / max(float(inv_fano), 1e-12)
+    else:
+        # check_integer=False non-integer fallback (matches prior inv_fano rounding)
+        if is_store:
+            for _, _, Xc in X_in.iter_row_chunks(32768):
+                if Xc.nnz > 0:
+                    xd = Xc.data.astype(np.float64, copy=False) * inv_fano if has_scale else Xc.data
+                    np.maximum.at(col_max, Xc.indices, np.rint(xd).astype(np.int64))
+        else:
+            for p0_h in range(0, X_in.data.size, 1 << 23):
+                sl = X_in.data[p0_h : p0_h + (1 << 23)]
+                xd = sl.astype(np.float64, copy=False) * inv_fano if has_scale else sl
+                np.maximum.at(col_max, X_in.indices[p0_h : p0_h + (1 << 23)], np.rint(xd).astype(np.int64))
+        cap_scale = float(inv_fano)
+        unit_mult = 1.0
+
+    n_top_c = min(len(N_tot), 128)
+    n_top_m = min(len(M_col), 512)
+    top_n = np.sort(N_tot)[-n_top_c:]
+    top_m_idx = np.argsort(M_col)[-n_top_m:]
+    top_col_max = col_max[top_m_idx]
+    cands = sorted(int(v) for v in np.unique(top_col_max) if int(v) >= 1)
+    if not cands:
+        return _ret(0, col_max, 0.0, cap_scale)
+    mu_top_cols = (np.outer(top_n, M_col[top_m_idx]) / T_tot) * unit_mult
+    log_np = math.log(max(float(n_act * p_act), 2.0))
+    exp_above_last = 0.0
+    for c_cand in cands:
+        lam_ab_j = np.sum(gammainc(float(c_cand + 1), mu_top_cols), axis=0)
+        p_col_ab = -np.expm1(-lam_ab_j)
+        exp_cols_ab = float(np.sum(p_col_ab))
+        exp_ab_in_capped = float(np.sum(lam_ab_j[top_col_max <= c_cand]))
+        exp_above_last = exp_ab_in_capped
+        if exp_ab_in_capped < log_np and exp_cols_ab < 2.0:
+            break
+        obs_cols_ab = int(np.count_nonzero(top_col_max > c_cand))
+        if exp_ab_in_capped < log_np:
+            continue
+        # Adjacent-step truncation check (col_max == c_cand + 1): true software censoring annihilates the
+        # immediate step c -> c + 1 (obs_c1 ~ 0 even with 1..150 high-depth chrM outliers), whereas uncut
+        # diploid raw fragments decay smoothly (obs_c1 / exp_c1 ~ 0.35-0.80 -> never falsely declared capped!).
+        lam_ab2_j = np.sum(gammainc(float(c_cand + 2), mu_top_cols), axis=0)
+        p_col_ab2 = -np.expm1(-lam_ab2_j)
+        exp_c1 = float(np.sum(np.maximum(0.0, p_col_ab - p_col_ab2)))
+        n_at_c = int(np.count_nonzero(top_col_max == c_cand))
+        obs_c1 = int(np.count_nonzero(top_col_max == (c_cand + 1)))
+        # Exact censoring identity P(min(M, C) == C) = P(M >= C) >= P(M > C): columns predicted to exceed C
+        # MUST pile up at col_max == C if truly censored at C (rules out isolated high-count tail gaps like c=11 on PBMC 3k!).
+        exp_cols_ab_cap = float(np.sum(p_col_ab[top_col_max <= c_cand]))
+        if n_at_c < max(2, int(0.5 * exp_cols_ab_cap)) or obs_c1 > 0.05 * max(exp_c1, 1.0) or obs_c1 > 0.05 * float(n_at_c):
+            continue
+        if obs_cols_ab < 0.5 * exp_cols_ab and (
+            obs_cols_ab == 0 or float(gammaincc(float(obs_cols_ab + 1), exp_cols_ab)) < 1.0 / max(float(n_act * p_act), 100.0)
+        ):
+            return _ret(c_cand, col_max, exp_above_last, cap_scale)
+    return _ret(0, col_max, exp_above_last, cap_scale)
+
+
 def _censoring_field(
     lib,
     X: sp.csr_matrix,
@@ -656,23 +797,21 @@ def _censoring_field(
     if np.all(df[df > 0] == n) or np.all(h[h > 0] == p) or n_zeros <= (n_act + p_act):
         return np.empty((n, 0)), np.empty((p, 0)), {"rank": 0, "no_vacancy": True, "cap": max_x}, None
 
-    # Exact Poisson extreme-value uncensored check when max_x > 1: if the top 128x128 rank-1 Poisson rates
-    # expect fewer than ln(n_act * p_act) entries above max_x, counts are uncensored (prevents dens > 0.95 bias).
+    cap_eff = max_x
     if max_x > 1:
         N_i = N_tot if N_tot is not None else np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
         M_j = m_col if m_col is not None else np.asarray(X.sum(axis=0, dtype=np.float64)).ravel()
-        T_tot = float(N_i.sum())
-        if T_tot > 0.0:
-            top_n = np.sort(N_i)[-min(len(N_i), 128) :]
-            top_m = np.sort(M_j)[-min(len(M_j), 128) :]
-            exp_above = float(np.sum(gammainc(max_x + 1, np.outer(top_n, top_m) / T_tot)))
-            if exp_above < math.log(max(float(n_act * p_act), 2.0)):
-                return (
-                    np.empty((n, 0)),
-                    np.empty((p, 0)),
-                    {"rank": 0, "uncensored": True, "exp_above_cap": exp_above, "cap": max_x},
-                    None,
-                )
+        detected_cap, _, exp_above_last = _detect_column_censoring(
+            X, N_i, M_j, n_act, p_act, inv_fano=1.0, check_integer=False
+        )
+        if detected_cap == 0:
+            return (
+                np.empty((n, 0)),
+                np.empty((p, 0)),
+                {"rank": 0, "uncensored": True, "exp_above_cap": exp_above_last, "cap": max_x},
+                None,
+            )
+        cap_eff = detected_cap
 
     u, v, index, count, diag = _vacancy_rates(h, df)
     z = float(u.max() * v.max())
@@ -684,7 +823,7 @@ def _censoring_field(
     scale = np.sqrt(np.bincount(cv, weights=w[nz] ** 2))
     totals = N_tot if N_tot is not None else np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
 
-    m = min(levels, max_x)
+    m = min(levels, cap_eff)
     rc_bins = np.zeros(m + 1, dtype=np.int64)
     for p0 in range(0, X.data.size, 1 << 23):
         sl_i = np.minimum(X.data[p0 : p0 + (1 << 23)], m).astype(np.int64)

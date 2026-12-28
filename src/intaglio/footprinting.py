@@ -501,30 +501,31 @@ def footprint_tfs(
     bg_probs_scan = (0.5 * (1.0 - emp_gc), 0.5 * emp_gc, 0.5 * emp_gc, 0.5 * (1.0 - emp_gc)) if use_emp_bg else (0.25, 0.25, 0.25, 0.25)
     motif_a_bg = [_mean_field_focal_exceedance_logz(m, bg_probs_scan, nfr_max) for m in motifs_scan]
 
-    col_tot = np.asarray(dataset.X_leaf.sum(axis=0)).ravel().astype(np.float64)
+    if cell_mask is not None:
+        m_sub = np.asarray(cell_mask, dtype=bool).ravel()
+        if hasattr(dataset.X_leaf, "iter_row_chunks"):
+            col_tot = np.zeros(dataset.X_leaf.shape[1], dtype=np.float64)
+            for r0, r1, Xc in dataset.X_leaf.iter_row_chunks():
+                m_c = m_sub[r0:r1]
+                if np.any(m_c):
+                    col_tot += np.asarray(Xc[m_c].sum(axis=0)).ravel().astype(np.float64)
+        else:
+            X_csr_m = dataset.X_leaf if sp.isspmatrix_csr(dataset.X_leaf) else dataset.X_leaf.tocsr()
+            col_tot = np.zeros(X_csr_m.shape[1], dtype=np.float64)
+            for r0 in range(0, X_csr_m.shape[0], 4096):
+                r1 = min(X_csr_m.shape[0], r0 + 4096)
+                m_c = m_sub[r0:r1]
+                if np.any(m_c):
+                    col_tot += np.asarray(X_csr_m[r0:r1][m_c].sum(axis=0)).ravel().astype(np.float64)
+    else:
+        col_tot = np.asarray(dataset.X_leaf.sum(axis=0)).ravel().astype(np.float64)
     pos_c = col_tot[col_tot > 0]
     med_c = float(np.median(pos_c)) if pos_c.size > 0 else 1.0
     mean_c = float(np.mean(pos_c)) if pos_c.size > 0 else 1.0
     open_thr = max(3.0, mean_c + 3.0 * np.sqrt(max(mean_c, 1.0)))
     is_open_leaf = col_tot >= open_thr
-    # Note: is_closed_leaf reads ingest-time tile counts (heavy unmarked PCR duplication shifts scanned
-    # closed-control tiles slightly; deduplicate fragments upstream before ingest for exact control parity).
     is_closed_leaf = (col_tot > 0.0) & (col_tot <= med_c + np.sqrt(max(med_c, 1.0)))
-
-    if cell_mask is not None:
-        m_sub = np.asarray(cell_mask, dtype=bool).ravel()
-        if hasattr(dataset.X_leaf, "iter_row_chunks"):
-            col_tot_sub = np.zeros(dataset.X_leaf.shape[1], dtype=np.float64)
-            for r0, r1, Xc in dataset.X_leaf.iter_row_chunks():
-                m_c = m_sub[r0:r1]
-                if np.any(m_c):
-                    col_tot_sub += np.asarray(Xc[m_c].sum(axis=0)).ravel().astype(np.float64)
-        else:
-            col_tot_sub = np.asarray(dataset.X_leaf[m_sub].sum(axis=0)).ravel().astype(np.float64)
-        pos_sub = col_tot_sub[col_tot_sub > 0]
-        med_c_bg = float(np.median(pos_sub)) if pos_sub.size > 0 else 0.0
-    else:
-        med_c_bg = med_c
+    med_c_bg = med_c
 
     target_chroms = list(chroms) if chroms is not None else list(dataset.chroms)
     chr_to_cid = {c: i for i, c in enumerate(dataset.chroms)}
@@ -577,21 +578,41 @@ def footprint_tfs(
             s_tR = np.zeros(0, dtype=np.int32)
 
         cmask = dataset.leaf_chrom_idx == cid
+        op_chr = open_places[open_places["chrom"] == cname] if len(open_places) > 0 else open_places
+        op_s_chr = op_chr["start"].to_numpy(dtype=np.int64) if len(op_chr) > 0 else np.zeros(0, dtype=np.int64)
+        op_e_chr = op_chr["end"].to_numpy(dtype=np.int64) if len(op_chr) > 0 else np.zeros(0, dtype=np.int64)
         open_idx = np.flatnonzero(cmask & is_open_leaf)
         closed_idx = np.flatnonzero(cmask & is_closed_leaf)
-        if closed_idx.size > max(3000, open_idx.size):
-            step = max(1, closed_idx.size // max(3000, open_idx.size))
+        # Never classify a leaf overlapping an open_places interval as a closed control!
+        if op_s_chr.size > 0 and closed_idx.size > 0:
+            ord_op = np.argsort(op_s_chr)
+            op_s_chr = op_s_chr[ord_op]; op_e_chr = op_e_chr[ord_op]
+            op_e_max = np.maximum.accumulate(op_e_chr)
+            cl_s = dataset.leaf_start_bp[closed_idx]
+            cl_e = cl_s + dataset.leaf_width_bp[closed_idx]
+            pos_op = np.searchsorted(op_s_chr, cl_e, side="left") - 1
+            in_op = (pos_op >= 0) & (op_e_max[np.maximum(pos_op, 0)] > cl_s)
+            closed_idx = closed_idx[~in_op]
+        if closed_idx.size > max(3000, open_idx.size + op_s_chr.size):
+            step = max(1, closed_idx.size // max(3000, open_idx.size + op_s_chr.size))
             closed_idx = closed_idx[::step]
         scan_idx = np.sort(np.concatenate([open_idx, closed_idx]))
-        if scan_idx.size == 0:
+        if scan_idx.size == 0 and op_s_chr.size == 0:
             scan_idx = np.flatnonzero(cmask)
-        if scan_idx.size == 0:
+        if scan_idx.size == 0 and op_s_chr.size == 0:
             continue
 
-        r_starts = np.maximum(R_nfr + 12, dataset.leaf_start_bp[scan_idx] - R_nfr)
-        r_ends = np.minimum(clen - R_nfr - 12, dataset.leaf_start_bp[scan_idx] + dataset.leaf_width_bp[scan_idx] + R_nfr)
-        open_starts = dataset.leaf_start_bp[open_idx]
-        open_ends = open_starts + dataset.leaf_width_bp[open_idx]
+        # Scan ALL open_places (already computed for cell_mask!) plus open/closed leaves so rare enhancers are never dropped!
+        r_s_parts = [np.maximum(R_nfr + 12, dataset.leaf_start_bp[scan_idx] - R_nfr)] if scan_idx.size > 0 else []
+        r_e_parts = [np.minimum(clen - R_nfr - 12, dataset.leaf_start_bp[scan_idx] + dataset.leaf_width_bp[scan_idx] + R_nfr)] if scan_idx.size > 0 else []
+        if op_s_chr.size > 0:
+            r_s_parts.append(np.maximum(R_nfr + 12, op_s_chr - R_nfr))
+            r_e_parts.append(np.minimum(clen - R_nfr - 12, op_e_chr + R_nfr))
+        r_starts = np.concatenate(r_s_parts)
+        r_ends = np.concatenate(r_e_parts)
+        raw_os = np.concatenate([dataset.leaf_start_bp[open_idx], op_s_chr]) if op_s_chr.size > 0 else dataset.leaf_start_bp[open_idx]
+        raw_oe = np.concatenate([dataset.leaf_start_bp[open_idx] + dataset.leaf_width_bp[open_idx], op_e_chr]) if op_s_chr.size > 0 else (dataset.leaf_start_bp[open_idx] + dataset.leaf_width_bp[open_idx])
+        open_starts, open_ends = _merge_spans(raw_os, raw_oe, clen) if raw_os.size > 0 else (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
 
         # Compute LOCO Tn5 bias track once per chromosome across all merged scan spans
         ms, me = _merge_spans(np.maximum(0, r_starts - R_nfr), np.minimum(clen, r_ends + R_nfr), clen)
@@ -912,23 +933,32 @@ def differential_footprinting(
     # Static site-level Tn5 misspecification cancels in rA - rB at the same locus;
     # moderate per-cut variance v_site = V_pois / T toward motif median v_med (protects low-T spike sites!)
     v_per_cut = np.where(ok, 0.5 * (VA_p / np.maximum(TA, 1.0) + VB_p / np.maximum(TB, 1.0)), 0.0)
-    v_med = float(np.median(v_per_cut[ok])) if np.any(ok) else 1e-2
-    v_mod = np.maximum(v_per_cut, (10.0 * v_med + (TA + TB) * v_per_cut) / (TA + TB + 10.0))
-
     rA = np.where(ok, UA / np.maximum(TA, 1.0), 0.0)
     rB = np.where(ok, UB / np.maximum(TB, 1.0), 0.0)
-    # Cauchy-Schwarz paired-end fragment variance upper bound (2 cuts/fragment; also guards against dome concentration)
-    var_diff = np.where(ok, 2.0 * v_mod * (1.0 / np.maximum(TA, 1.0) + 1.0 / np.maximum(TB, 1.0)), 1.0)
-    z_raw = np.where(ok, (rA - rB) / np.sqrt(np.maximum(var_diff, 1e-12)), 0.0)
-
-    # Additional closed-control dispersion floor >= 1.0 (captures any cell-level burst clustering beyond 2 cuts/frag)
-    ctrl_ok = ok & m_df["is_closed_ctrl"].to_numpy(dtype=bool)
-    if int(ctrl_ok.sum()) >= 50:
-        zc = z_raw[ctrl_ok]
-        sd_ctrl = max(1.0, float(np.median(np.abs(zc - np.median(zc))) * 1.4826))
-    else:
-        sd_ctrl = 1.0
-    z_diff = z_raw / sd_ctrl
+    # Compute per-motif v_med and closed-control dispersion sd_ctrl (prevents cross-motif scale pooling!)
+    v_med_arr = np.full(len(m_df), 1e-2, dtype=np.float64)
+    z_raw = np.zeros(len(m_df), dtype=np.float64)
+    z_diff = np.zeros(len(m_df), dtype=np.float64)
+    is_ctrl_all = m_df["is_closed_ctrl"].to_numpy(dtype=bool)
+    for _, idx_m in m_df.groupby("motif_id", sort=False).indices.items():
+        idx_arr = np.asarray(idx_m, dtype=np.intp)
+        ok_m = ok[idx_arr]
+        if not np.any(ok_m):
+            continue
+        vm = float(np.median(v_per_cut[idx_arr[ok_m]]))
+        v_med_arr[idx_arr] = vm
+        ta_m, tb_m, vp_m = TA[idx_arr], TB[idx_arr], v_per_cut[idx_arr]
+        v_mod_m = np.maximum(vp_m, (10.0 * vm + (ta_m + tb_m) * vp_m) / (ta_m + tb_m + 10.0))
+        var_m = np.where(ok_m, 2.0 * v_mod_m * (1.0 / np.maximum(ta_m, 1.0) + 1.0 / np.maximum(tb_m, 1.0)), 1.0)
+        zr_m = np.where(ok_m, (rA[idx_arr] - rB[idx_arr]) / np.sqrt(np.maximum(var_m, 1e-12)), 0.0)
+        z_raw[idx_arr] = zr_m
+        ctrl_m = ok_m & is_ctrl_all[idx_arr]
+        if int(ctrl_m.sum()) >= 50:
+            zc = zr_m[ctrl_m]
+            sd_m = max(1.0, float(np.median(np.abs(zc - np.median(zc))) * 1.4826))
+        else:
+            sd_m = 1.0
+        z_diff[idx_arr] = zr_m / sd_m
 
     # Finite-sample Student-t reference distribution with effective fragment df df = max(2, 0.5*(TA + TB) - 2)
     df_frag = np.maximum(2.0, 0.5 * (TA + TB) - 2.0)
@@ -1053,10 +1083,81 @@ def compute_motif_deviations(
 
     inv_fano_m = 1.0 / max(float(getattr(dataset, "count_fano_scale", 1.0)), 1.0)
     leaf_counts = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64) * inv_fano_m
-    pos_c = leaf_counts[leaf_counts > 0]
-    mean_c = float(np.mean(pos_c)) if pos_c.size > 0 else 1.0
-    excess = np.maximum(0.0, leaf_counts - mean_c)
-    w_open = (excess / (excess + np.sqrt(max(mean_c, 1.0)))).astype(np.float64)
+    # Per-chromosome robust median background (immune to 0.4% chrM/repeat outlier tiles!)
+    # PLUS cell-level Poisson excess-variance (sum(x^2) - sum(x) - sum(x)^2/n_cells) so rare-cell-type enhancers
+    # stay positively weighted even when their bulk column sum sits near closed DNA!
+    sum_x2 = np.zeros(n_leaves, dtype=np.float64)
+    if is_store:
+        for _, _, Xc in X_in.iter_row_chunks(chunk_cells, dtype=np.float32):
+            Xc2 = Xc.astype(np.float64)
+            Xc2.data = (Xc2.data * inv_fano_m) ** 2
+            sum_x2 += np.asarray(Xc2.sum(axis=0)).ravel()
+    else:
+        X_csr_m = X_in if sp.isspmatrix_csr(X_in) else X_in.tocsr()
+        for r0 in range(0, n_cells, chunk_cells):
+            r1 = min(n_cells, r0 + chunk_cells)
+            Xc2 = X_csr_m[r0:r1].astype(np.float64, copy=True)
+            if Xc2.nnz > 0:
+                Xc2.data = (Xc2.data * inv_fano_m) ** 2
+                sum_x2 += np.asarray(Xc2.sum(axis=0)).ravel()
+    def _closed_bg_1d_otsu(vals: np.ndarray) -> float:
+        """Exact scale-invariant 1D Otsu closed-chromatin baseline on log(vals):
+        returns the lower-mode median when bimodal (e.g. >50% open binary peak matrices),
+        and the exact median when unimodal (e.g. Poisson/genome-wide tiles)."""
+        if vals.size == 0:
+            return 1.0
+        med_v = float(np.median(vals))
+        if vals.size < 16:
+            return med_v
+        lv = np.log(np.maximum(vals, 1e-12))
+        lo_l, hi_l = float(lv.min()), float(lv.max())
+        if hi_l - lo_l < 1.0:
+            return med_v
+        h_o, edges = np.histogram(lv, bins=64, range=(lo_l, hi_l))
+        ctrs = 0.5 * (edges[:-1] + edges[1:])
+        w_o = h_o.astype(np.float64)
+        tot_w = float(w_o.sum())
+        if tot_w <= 0.0:
+            return med_v
+        cw = np.cumsum(w_o)
+        cm_s = np.cumsum(w_o * ctrs)
+        tot_s = float(cm_s[-1])
+        w0 = cw[:-1]; w1 = tot_w - w0
+        ok = (w0 >= 0.05 * tot_w) & (w1 >= 0.05 * tot_w)
+        if not np.any(ok):
+            return med_v
+        mu0 = np.where(ok, cm_s[:-1] / np.maximum(w0, 1.0), 0.0)
+        mu1 = np.where(ok, (tot_s - cm_s[:-1]) / np.maximum(w1, 1.0), 0.0)
+        bvar = np.where(ok, (w0 / tot_w) * (w1 / tot_w) * ((mu1 - mu0) ** 2), -1.0)
+        best_i = int(np.argmax(bvar))
+        # Exact Otsu variance-explained eta^2 = sigma_B^2 / sigma_T^2 > 0.5 separates true bimodal open/closed peaks
+        tot_var = float(np.var(lv))
+        if tot_var > 1e-12 and (float(bvar[best_i]) / tot_var) > 0.5 and (float(mu1[best_i] - mu0[best_i]) >= 1.0):
+            thr_v = float(edges[best_i + 1])
+            low_v = vals[lv <= thr_v]
+            if low_v.size > 0:
+                return float(np.median(low_v))
+        return med_v
+
+    bg_leaf = np.ones(n_leaves, dtype=np.float64)
+    fano_bg = np.ones(n_leaves, dtype=np.float64)
+    fano_leaf = sum_x2 / np.maximum(leaf_counts, 1e-12)
+    pos_all = leaf_counts[leaf_counts > 0]
+    bg_glob = _closed_bg_1d_otsu(pos_all)
+    fano_glob = float(np.median(fano_leaf[leaf_counts > 0])) if pos_all.size > 0 else 1.0
+    for cid_m in range(len(dataset.chroms)):
+        cm = dataset.leaf_chrom_idx == cid_m
+        if not np.any(cm):
+            continue
+        pm_c = cm & (leaf_counts > 0)
+        bg_leaf[cm] = _closed_bg_1d_otsu(leaf_counts[pm_c]) if np.any(pm_c) else bg_glob
+        fano_bg[cm] = float(np.median(fano_leaf[pm_c])) if np.any(pm_c) else fano_glob
+    exc_bulk = np.maximum(0.0, leaf_counts - bg_leaf)
+    # Unit-consistent (scaled counts) scale-invariant per-chromosome Fano excess
+    fano_exc = np.maximum(0.0, (fano_leaf - fano_bg - leaf_counts / max(float(n_cells), 1.0)) / np.maximum(fano_bg, 1e-12))
+    exc_disp = leaf_counts * fano_exc
+    excess = np.maximum(exc_bulk, exc_disp)
+    w_open = (excess / (excess + np.sqrt(np.maximum(bg_leaf, 1.0)))).astype(np.float64)
     if float(w_open.sum()) < 1.0:
         w_open = np.ones(n_leaves, dtype=np.float64)
 

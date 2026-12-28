@@ -523,12 +523,12 @@ def test_v0153_r2_hostile_binary_headers_c_abi_and_short_qual(tmp_path: Path):
     intaglio.build_index(fa, idx_p, threads=2)
     raw_idx = bytearray(idx_p.read_bytes())
 
-    # B1a: Corrupt off_contigs (80), bucket_bits > 2*k (24), k-s+1 > 16 (16), misaligned off_entries (112) -> clean RuntimeError!
+    # B1a: Corrupt true packed IndexFileHeader fields: off_contigs (104), bucket_bits > 2*k (28), s -> k-s+1 > 16 (20), misaligned off_entries (136)!
     for tag, off, fmt, val in [
-        ("bad_off_contigs", 80, "<Q", 0x7FFFFFFF),
-        ("bad_bucket_bits", 24, "<I", 40),
-        ("bad_s_shring", 16, "<I", 1),
-        ("misaligned_entries", 112, "<Q", struct.unpack_from("<Q", raw_idx, 112)[0] + 3),
+        ("bad_off_contigs", 104, "<Q", 0x7FFFFFFF),
+        ("bad_bucket_bits", 28, "<I", 40),
+        ("bad_s_zero", 20, "<I", 0),
+        ("misaligned_entries", 136, "<Q", struct.unpack_from("<Q", raw_idx, 136)[0] + 3),
     ]:
         bad = bytearray(raw_idx)
         struct.pack_into(fmt, bad, off, val)
@@ -624,11 +624,17 @@ def test_v0154_calibrated_mapq_repeat_paralog_and_strict_50_60_separation(tmp_pa
         blk_b[pos] = "ACGT"[("ACGT".index(blk_b[pos]) + 1) % 4]
     seq_a, seq_b = "".join(blk_a), "".join(blk_b)
 
-    # Part B: 12 identical copies of a 220-bp repeat block (truncated rescue / repeat-masked regime)
+    # Part B: Diverged 12-copy repeat where copies #1..#5 carry 5 SNPs in the R1 window so ONLY copy #0
+    #         passes mate-rescue within RESCUE_CAP=6 (n_pairs == 1!), while copies #6..#11 sit unexamined beyond RESCUE_CAP=6!
+    #         Proves M_unseen is strictly required: without M_unseen, n_pairs == 1 gives bogus MAPQ=60 (m_rep30 == 1)!
     rep = rand_seq(220)
+    rep_div = list(rep)
+    for pos in (4, 12, 20, 28, 36):
+        rep_div[pos] = "ACGT"[("ACGT".index(rep_div[pos]) + 2) % 4]
+    rep_div_s = "".join(rep_div)
     parts = [rand_seq(1500), seq_a, rand_seq(1500), seq_b, rand_seq(1500)]
-    for _ in range(12):
-        parts.append(rep)
+    for ci in range(12):
+        parts.append(rep_div_s if 1 <= ci <= 5 else rep)
         parts.append(rand_seq(1200))
     genome = "".join(parts)
     fa = tmp_path / "mapq_cal.fa"
@@ -636,21 +642,24 @@ def test_v0154_calibrated_mapq_repeat_paralog_and_strict_50_60_separation(tmp_pa
     idx_p = tmp_path / "mapq_cal.iidx"
     intaglio.build_index(fa, idx_p, threads=2)
 
-    # Test A: Read from paralog A (ed=0 at A, ed=3 at B -> delta=3 -> v0.15.4 MAPQ=56, v0.15.3 MAPQ=60!)
+    # Test A: Read from paralog A (ed=0 at A, ed=3 at B -> delta=3 -> MAPQ=56, closing v0.15.3's 50..60 dead zone!)
     r1_a = _write_fastq(tmp_path / "pa_r1.fq", [seq_a[:50]], gz=False)
     r2_a = _write_fastq(tmp_path / "pa_r2.fq", [_rc(seq_a[-50:])], gz=False)
     m50 = intaglio.align_fastqs(r1_a, r2_a, idx_p, min_mapq=50, threads=1)
     m60 = intaglio.align_fastqs(r1_a, r2_a, idx_p, min_mapq=60, threads=1)
     assert m50["unique_fragments"] == 1 and m60["unique_fragments"] == 0
 
-    # Test B: Mutated read from 12-copy repeat (2 SNPs in R1 so R1 fails seeding, R2 rescues only 6 of 12 copies -> MAPQ < 30!)
+    # Test B: 3 SNPs in R1 leaving an intact 15-bp rescue 11-mer [21..36] -> R1 fails seeding, R2 rescues copy #0 ONLY
+    #         (ed=3 <= max_ed=4, copies #1..#5 fail ed>4, copies #6..#11 unexamined beyond RESCUE_CAP=6):
+    #         MUST map at min_mapq=0 (m_rep0 == 1) and MUST be filtered at min_mapq=30 (m_rep30 == 0) via M_unseen!
     mut_r1 = list(rep[:50])
-    for pos in (8, 22, 36):
+    for pos in (6, 18, 42):
         mut_r1[pos] = "ACGT"[("ACGT".index(mut_r1[pos]) + 1) % 4]
     r1_b = _write_fastq(tmp_path / "pb_r1.fq", ["".join(mut_r1)], gz=False)
     r2_b = _write_fastq(tmp_path / "pb_r2.fq", [_rc(rep[-50:])], gz=False)
+    m_rep0 = intaglio.align_fastqs(r1_b, r2_b, idx_p, min_mapq=0, threads=1)
     m_rep30 = intaglio.align_fastqs(r1_b, r2_b, idx_p, min_mapq=30, threads=1)
-    assert m_rep30["unique_fragments"] == 0
+    assert m_rep0["unique_fragments"] == 1 and m_rep30["unique_fragments"] == 0
 
 
 def test_v0154_merkle_provenance_fast_deterministic_move_invariant_and_sensitive(tmp_path: Path):
@@ -728,3 +737,114 @@ def test_v0154_empty_fastq_and_empty_tile_buffer_safety(tmp_path: Path):
     X_empty = sp.csr_matrix((10, 20), dtype=np.float32)
     ds_e = intaglio.from_tile_matrix(X_empty, ["chr1"] * 20, np.arange(20, dtype=np.int64) * 500, np.full(20, 500, dtype=np.int32), barcodes=[f"c{i}" for i in range(10)], min_leaf_count=0)
     assert ds_e.X_leaf.nnz == 0
+
+
+def test_v0155_four_stream_sra_role_detection_and_strict_barcode_qc_provenance(tmp_path: Path):
+    """Native 4-stream SRA support (I1 8-bp sample index + R1 + CB + R2 in arbitrary order),
+    clean ValueError on ambiguous 4-genomic inputs, and strict_barcode_qc provenance sensitivity."""
+    rng = np.random.default_rng(15510)
+    fa, seqs = _make_synth_genome(tmp_path, seed=15510)
+    idx_p = tmp_path / "sra4.iidx"
+    intaglio.build_index(fa, idx_p, threads=2)
+
+    wl_bcs = _load_wl_sample("737K-cratac-v1", 12)
+    r1s, r2s, cbs, i1s = [], [], [], []
+    for i in range(80):
+        st = int(rng.integers(2000, 20000))
+        r1, r2 = _simulate_atac_pair(seqs["chr1"], st, st + 160, 50, rng)
+        r1s.append(r1); r2s.append(r2)
+        cbs.append(_rc(wl_bcs[i % len(wl_bcs)]))
+        i1s.append("AGTCACTG")  # 8-bp Illumina i7 sample index
+
+    p_r1 = _write_fastq(tmp_path / "s_R1.fq.gz", r1s, gz=True)
+    p_r2 = _write_fastq(tmp_path / "s_R2.fq.gz", r2s, gz=True)
+    p_cb = _write_fastq(tmp_path / "s_I2.fq.gz", cbs, gz=True)
+    p_i1 = _write_fastq(tmp_path / "s_I1.fq.gz", i1s, gz=True)
+
+    # Arbitrary permutation of 4 SRA streams -> identifies R1, R2, CB and skips 8-bp I1!
+    roles = intaglio.detect_stream_roles([p_cb, p_i1, p_r2, p_r1], idx_p)
+    assert roles["cb"] == str(p_cb)
+    assert roles["sample_index"] == str(p_i1)
+    assert {roles["r1"], roles["r2"]} == {str(p_r1), str(p_r2)}
+
+    # Blind align_fastqs() with 4 streams matches explicit 3-stream alignment bit-for-bit!
+    o3 = tmp_path / "o3.tsv"; o4 = tmp_path / "o4.tsv"
+    m3 = intaglio.align_fastqs(p_r1, p_r2, idx_p, cb=p_cb, out_fragments=o3, threads=2)
+    m4 = intaglio.align_fastqs([p_i1, p_r1, p_cb, p_r2], None, idx_p, out_fragments=o4, threads=2)
+    assert m4["unique_fragments"] == m3["unique_fragments"] and o4.read_bytes() == o3.read_bytes()
+
+    # strict_barcode_qc flips chemistry_spec_sha256 & provenance_sha256!
+    m_strict = intaglio.align_fastqs(p_r1, p_r2, idx_p, cb=p_cb, strict_barcode_qc=True, threads=2)
+    assert m_strict["provenance"]["chemistry_spec_sha256"] != m3["provenance"]["chemistry_spec_sha256"]
+    assert m_strict["provenance"]["provenance_sha256"] != m3["provenance"]["provenance_sha256"]
+
+    # Ambiguous 4-stream input (four 50-bp genomic files) raises clean ValueError!
+    with pytest.raises(ValueError, match="Ambiguous 4-stream"):
+        intaglio.detect_stream_roles([p_r1, p_r2, p_r1, p_r2], idx_p)
+
+
+def test_v0155_strict_barcode_qc_from_fastqs_otsu_2linker_and_binomial_dovetail(tmp_path: Path):
+    """Verify v0.15.5 fixes: (1) from_fastqs() forwards strict_barcode_qc into provenance identically to align_fastqs(),
+    (2) 1D Otsu recovers both linkers on asymmetric noisy 2-linker combinatorial CBs, and
+    (3) 1-sigma Binomial dovetail recovers 3-mismatch 45-bp short-NFR overlaps."""
+    fa, seqs = _make_synth_genome(tmp_path, seed=15520)
+    idx_p = tmp_path / "r2.iidx"
+    intaglio.build_index(fa, idx_p, threads=2)
+    bcs = _load_wl_sample("atac_737K-arc-v1", 6)
+    seq1 = seqs["chr1"]
+
+    # 1. strict_barcode_qc provenance parity between align_fastqs() and from_fastqs()
+    r1_p = tmp_path / "r1.fq"; r2_p = tmp_path / "r2.fq"; cb_p = tmp_path / "cb.fq"
+    with open(r1_p, "w") as f1, open(r2_p, "w") as f2, open(cb_p, "w") as fc:
+        for i in range(60):
+            pos = 5000 + i * 250
+            frag = seq1[pos : pos + 180]
+            r1s, r2s = frag[:50], _rc(frag[-50:])
+            bc = bcs[i % len(bcs)]
+            f1.write(f"@p{i}\n{r1s}\n+\n{'I'*50}\n")
+            f2.write(f"@p{i}\n{r2s}\n+\n{'I'*50}\n")
+            fc.write(f"@p{i}\n{bc}\n+\n{'I'*16}\n")
+    a_f = intaglio.align_fastqs(r1_p, r2_p, idx_p, cb=cb_p, out_fragments=tmp_path / "af.tsv", exclude_organelle=True, strict_barcode_qc=False, threads=2)
+    a_t = intaglio.align_fastqs(r1_p, r2_p, idx_p, cb=cb_p, out_fragments=tmp_path / "at.tsv", exclude_organelle=True, strict_barcode_qc=True, threads=2)
+    ds_f = intaglio.from_fastqs(r1_p, r2_p, idx_p, cb=cb_p, min_frags_per_cell=1, strict_barcode_qc=False, threads=2)
+    ds_t = intaglio.from_fastqs(r1_p, r2_p, idx_p, cb=cb_p, min_frags_per_cell=1, strict_barcode_qc=True, threads=2)
+    assert a_f["provenance"]["chemistry_spec_sha256"] != a_t["provenance"]["chemistry_spec_sha256"]
+    assert ds_f.provenance["chemistry_spec_sha256"] == a_f["provenance"]["chemistry_spec_sha256"]
+    assert ds_t.provenance["chemistry_spec_sha256"] == a_t["provenance"]["chemistry_spec_sha256"]
+    assert ds_f.provenance["chemistry_spec_sha256"] != ds_t.provenance["chemistry_spec_sha256"]
+
+    # 2. 1D Otsu asymmetric noisy 2-linker recovery (1% error on linker 1, 8% error on linker 2 -> both recovered!)
+    rng = np.random.default_rng(15521)
+    bases = np.array(list("ACGT"))
+    lk1, lk2 = "CCGTA", "GTTAC"
+    cb_otsu = tmp_path / "cb_otsu.fq"
+    with open(cb_otsu, "w") as fc:
+        for i in range(400):
+            v1 = "".join(rng.choice(bases, 10))
+            v2 = "".join(rng.choice(bases, 10))
+            v3 = "".join(rng.choice(bases, 10))
+            l1 = "".join(b if rng.random() > 0.01 else str(rng.choice(bases)) for b in lk1)
+            l2 = "".join(b if rng.random() > 0.08 else str(rng.choice(bases)) for b in lk2)
+            s = v1 + l1 + v2 + l2 + v3
+            fc.write(f"@o{i}\n{s}\n+\n{'I'*len(s)}\n")
+    chem = intaglio.detect_chemistry(cb_otsu)
+    assert chem["mode"] == "combinatorial_delinked", f"Otsu missed noisy 2-linker CB: {chem}"
+    assert chem["linker_spans"] == [[10, 15], [25, 30]], f"Expected 2 linkers [[10,15],[25,30]], got {chem['linker_spans']}"
+
+    # 3. 1-sigma Binomial dovetail recovers d=45, mm=3 short-NFR overlap (fails under old d//16 = 2!)
+    r1_dv = tmp_path / "r1_dv.fq"; r2_dv = tmp_path / "r2_dv.fq"
+    frag45 = seq1[20_000 : 20_045]
+    # Insert 3 substitutions in R2's 45-bp overlap (outside adapter tail) + Nextera 5-bp overhang
+    rc45 = list(_rc(frag45))
+    for mp in (2, 6, 10):
+        rc45[mp] = "A" if rc45[mp] != "A" else "C"
+    r1_s = frag45 + "CTGTC"  # 50 bp (45-bp frag + 5-bp adapter)
+    r2_s = "".join(rc45) + "GACAG"  # 50 bp (3 mismatches in 45-bp dovetail overlap!)
+    with open(r1_dv, "w") as f1, open(r2_dv, "w") as f2:
+        f1.write(f"@dv0\n{r1_s}\n+\n{'I'*50}\n")
+        f2.write(f"@dv0\n{r2_s}\n+\n{'I'*50}\n")
+    dv_out = tmp_path / "dv.tsv"
+    res_dv = intaglio.align_fastqs(r1_dv, r2_dv, idx_p, out_fragments=dv_out, tn5_shift=False, min_mapq=30, threads=1)
+    assert res_dv["unique_fragments"] == 1, f"1-sigma Binomial dovetail failed to recover d=45, mm=3 short-NFR pair: {res_dv}"
+    row_dv = dv_out.read_text().strip().split("\t")
+    assert int(row_dv[2]) - int(row_dv[1]) == 45, f"Expected trimmed 45-bp NFR fragment, got {row_dv}"

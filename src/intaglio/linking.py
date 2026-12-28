@@ -175,11 +175,21 @@ def _bh_and_grenander_py(
     b_er: List[int] = []
     b_lf: List[float] = []
     b_wt: List[float] = []
-    for bi, (dp_s, sr_i, er_i, p_start, _p_end) in enumerate(blks):
+    for bi, (dp_s, sr_i, er_i, p_start, p_end) in enumerate(blks):
         k_blk = float(er_i - sr_i)
         e_blk = M * dp_s
         rate_ratio = min(1.0, e_blk / k_blk)
         p_fluct = min(1.0, M * _gammainc_p_exact(k_blk, e_blk)) if e_blk > 0.0 else 0.0
+        # Pure alpha-derived BH prefix admissibility (zero hardcoded 0.5 cliff!):
+        # A block inherits the cumulative prefix scan bound iff its cumulative prefix clears BH FDR (e_pre <= alpha * k_pre)
+        # AND its own block expected rate does not exceed 1 - alpha (never letting pure-null rr ~ 1 blocks piggyback!)
+        if er_i > 0 and rate_ratio <= (1.0 - alpha):
+            k_pre = float(er_i)
+            e_pre = M * p_end
+            if e_pre <= alpha * k_pre:
+                pf_pre = min(1.0, M * _gammainc_p_exact(k_pre, e_pre)) if e_pre > 0.0 else 0.0
+                if pf_pre < p_fluct:
+                    p_fluct = pf_pre
         for bj in range(bi + 1, n_blks):
             k_sup = float(blks[bj][2] - sr_i)
             dp_sup = max(blks[bj][4] - p_start, 1e-15)
@@ -244,6 +254,55 @@ def _bh_and_grenander_py(
         )).astype(np.intp)
         return out_qvals, out_plink, ord_out
     return out_qvals, out_plink
+
+def _per_gene_gpd_tail_p(
+    z_cand: np.ndarray,
+    tail_vals: np.ndarray,
+    n_null: int,
+) -> np.ndarray:
+    """Exact per-gene Generalized Pareto (PWM, xi >= 0) upper-tail p-value (Knijnenburg et al. 2009).
+
+    Operates strictly on gene g's OWN empirical trans/distal null distribution (zero cross-gene pooling!).
+    Constraining xi >= 0 guarantees heavy-tailed / sparse bursty genes are NEVER deflated below their own tail.
+    """
+    floor_p = 1.0 / (float(n_null) + 1.0)
+    zc = np.asarray(z_cand, dtype=np.float64)
+    if zc.size == 0 or tail_vals.size < 20:
+        return np.full(zc.size, floor_p, dtype=np.float64)
+    # Exact Probability Integral Transform E(z) = -log(2 * Phi(-z)):
+    # For any Gaussian null gene Z ~ N(0,1), E(Z) ~ Exact Exponential(scale=1, shape=0) everywhere (zero Mills-ratio loss!),
+    # while any heavy-tailed / sparse bursty gene has empirically larger scale sigma_E > 1 and/or Pareto shape xi_E > 0!
+    from scipy.special import log_ndtr as _log_ndtr
+    tv_raw = np.asarray(tail_vals, dtype=np.float64)
+    tv_z = np.sort(tv_raw[tv_raw > 0.0])
+    if tv_z.size < 16:
+        return np.full(zc.size, floor_p, dtype=np.float64)
+    tv_e = -(_log_ndtr(-tv_z) + math.log(2.0))
+    u_e = float(tv_e[0])
+    exc = tv_e[1:] - u_e
+    K = exc.size
+    if K < 15 or float(exc[-1]) <= 1e-12:
+        return np.full(zc.size, floor_p, dtype=np.float64)
+    # Hosking-Wallis (1987) PWM on E(Z) with James-Stein shrinkage of xi toward 0 (Var(xi_hat) = 2/K under Exp(1))
+    a0 = float(np.mean(exc))
+    ranks_k = (np.arange(1, K + 1, dtype=np.float64) - 0.35) / float(K)
+    a1 = float(np.mean((1.0 - ranks_k) * exc))
+    denom = a0 - 2.0 * a1
+    if a0 <= 1e-12 or denom <= 1e-12:
+        return np.full(zc.size, floor_p, dtype=np.float64)
+    xi_raw = max(0.0, min(0.8, 2.0 - a0 / denom))
+    xi = xi_raw * (xi_raw * xi_raw) / (xi_raw * xi_raw + 2.0 / float(K))
+    sigma = max(1e-6, a0 * (1.0 - xi))  # Exact per-gene empirical tail scale (captures both sub-Gaussian & heavy-tailed genes!)
+    q0 = float(K) / (float(n_null) + 1.0)
+    zc_e = -(_log_ndtr(-np.maximum(0.0, zc)) + math.log(2.0))
+    y_q = np.maximum(0.0, zc_e - u_e)
+    if xi <= 1e-6:
+        s_q = np.exp(-y_q / sigma)
+    else:
+        s_q = (1.0 + xi * y_q / sigma) ** (-1.0 / xi)
+    p_out = np.where(zc > tv_z[-1], np.minimum(floor_p, q0 * s_q), floor_p)
+    return np.clip(p_out, 1e-15, floor_p)
+
 
 def _eval_gene_tile_python_f64(
     B_csr: sp.csr_matrix,
@@ -992,6 +1051,69 @@ def link_enhancers_to_genes(
                     pool_tail_hist,
                 )
 
+            # Collect genes in this batch with any candidate beating that gene's OWN trans or distal max
+            # for exact per-gene GPD (PWM, xi >= 0) upper-tail evaluation (zero cross-gene pool_tail_hist deflation!).
+            beat_tr_genes: List[int] = []
+            for j in range(len(keep)):
+                p0_g, p1_g = int(gene_cis_ptr[j]), int(gene_cis_ptr[j + 1])
+                zc_j = out_z_cis[p0_g:p1_g]
+                zct_j = out_z_cis_trans[p0_g:p1_g]
+                pm_j = zc_j > 0.0
+                if np.any(pm_j) and np.any((out_nge_tr[p0_g:p1_g][pm_j] == 0.0) & (zct_j[pm_j] > float(out_m1_tr[j]))):
+                    beat_tr_genes.append(j)
+
+            per_gene_tr_tail: Dict[int, np.ndarray] = {}
+            if beat_tr_genes and n_tr >= 25:
+                k_tail = min(250, max(20, int(0.10 * n_tr)))
+                jb_arr = np.asarray(beat_tr_genes, dtype=np.int64)
+                Yb = Y[:, jb_arr]; Mub = Mu[:, jb_arr]; phib = phi_inv[jb_arr]
+                YM_b = np.hstack([Yb, Mub])
+                Gb = jb_arr.size
+                has_st_b = K_man > 0 and UG_norm.shape[0] > 0
+                UG_b = UG_norm[jb_arr] if has_st_b else None
+                wst_b = wst_v[jb_arr]; wwit_b = wwit_v[jb_arr]
+                # Exact moments of trans null for jb_arr (2 streaming passes over tr_all, tiny Gb columns)
+                sw = np.zeros(Gb, dtype=np.float64); sw2 = np.zeros(Gb, dtype=np.float64)
+                ss = np.zeros(Gb, dtype=np.float64); ss2 = np.zeros(Gb, dtype=np.float64)
+                st_tile = 4096
+                for t0_b in range(0, n_tr, st_tile):
+                    t1_b = min(n_tr, t0_b + st_tile)
+                    sel_b = tr_all[t0_b:t1_b]
+                    ke_b = np.asarray(B_csr[sel_b].astype(np.float64) @ YM_b, dtype=np.float64)
+                    zw_b = _signed_pois_glr(ke_b[:, :Gb], ke_b[:, Gb:]) * phib[None, :]
+                    sw += zw_b.sum(axis=0); sw2 += np.sum(zw_b * zw_b, axis=0)
+                    if has_st_b:
+                        cs_b = UB_norm[sel_b] @ UG_b.T
+                        ss += cs_b.sum(axis=0); ss2 += np.sum(cs_b * cs_b, axis=0)
+                mw_b = sw / n_tr_f
+                vw_b = sw2 / n_tr_f - mw_b * mw_b
+                inv_sdw_b = 1.0 / np.where(vw_b > 1.0, np.sqrt(np.maximum(vw_b, 0.0)), 1.0)
+                ms_b = ss / n_tr_f
+                vs_b = ss2 / n_tr_f - ms_b * ms_b
+                inv_sds_b = 1.0 / np.where(vs_b > 1e-24, np.sqrt(np.maximum(vs_b, 0.0)), 1e-12)
+                top_bufs = [np.empty(0, dtype=np.float64) for _ in range(Gb)]
+                for t0_b in range(0, n_tr, st_tile):
+                    t1_b = min(n_tr, t0_b + st_tile)
+                    sel_b = tr_all[t0_b:t1_b]
+                    ke_b = np.asarray(B_csr[sel_b].astype(np.float64) @ YM_b, dtype=np.float64)
+                    zw_b = (_signed_pois_glr(ke_b[:, :Gb], ke_b[:, Gb:]) * phib[None, :] - mw_b[None, :]) * inv_sdw_b[None, :]
+                    if has_st_b:
+                        cs_b = ((UB_norm[sel_b] @ UG_b.T) - ms_b[None, :]) * inv_sds_b[None, :]
+                        Zt_b = wst_b[None, :] * cs_b + wwit_b[None, :] * zw_b
+                    else:
+                        Zt_b = zw_b
+                    for k_loc in range(Gb):
+                        vj = Zt_b[:, k_loc]
+                        vj = vj[np.isfinite(vj)]
+                        if vj.size == 0:
+                            continue
+                        comb = vj if top_bufs[k_loc].size == 0 else np.concatenate([top_bufs[k_loc], vj])
+                        if comb.size > k_tail:
+                            comb = np.partition(comb, comb.size - k_tail)[-k_tail:]
+                        top_bufs[k_loc] = comb
+                for k_loc, j_orig in enumerate(beat_tr_genes):
+                    per_gene_tr_tail[j_orig] = top_bufs[k_loc]
+
             for j, (gn, tpos, _, _, _, cis_e) in enumerate(keep):
                 m_g = int(cis_e.size)
                 pool_trans_tot += m_g * n_tr
@@ -1012,21 +1134,19 @@ def link_enhancers_to_genes(
                         gene_vocab_map[gn] = gid_v
                         gene_vocab.append(gn)
                     zcp = zc[pm]
+                    zct = out_z_cis_trans[p0_g:p1_g][pm]
                     zcd = out_z_cis_dist[p0_g:p1_g][pm]
                     nge_t = out_nge_tr[p0_g:p1_g][pm]
                     nge_d = out_nge_dist[p0_g:p1_g][pm]
                     ptr_r = (nge_t + 1.0) / (n_tr_f + 1.0)
+                    bmax_t = (nge_t == 0.0) & (zct > float(out_m1_tr[j]))
+                    if np.any(bmax_t) and (j in per_gene_tr_tail):
+                        ptr_r[bmax_t] = _per_gene_gpd_tail_p(zct[bmax_t], per_gene_tr_tail[j], n_tr)
                     if nd_j >= _MIN_DIST_NULL:
                         bmax_d = (nge_d == 0.0) & (zcd > float(out_m1_dist[j]))
                         pdist_g = np.where(bmax_d, 0.0, (nge_d + 1.0) / (float(nd_j) + 1.0))
                     else:
                         pdist_g = np.zeros(n_p, dtype=np.float64)
-                    bmax_t = (nge_t == 0.0) & (zcp > float(out_m1_tr[j]))
-                    if np.any(bmax_t):
-                        loc_bt = np.flatnonzero(bmax_t)
-                        beat_idx_chunks.append((n_cand_running + loc_bt).astype(np.int64))
-                        beat_zt_chunks.append(zcp[loc_bt].astype(np.float64))
-                        beat_mg_chunks.append(np.full(loc_bt.size, float(m_g), dtype=np.float64))
                     cand_gid.append(np.full(n_p, gid_v, dtype=np.int32))
                     cand_e.append(cis_e[pm].astype(np.int32, copy=False))
                     cand_d.append(d[pm].astype(np.int32, copy=False))
@@ -1058,32 +1178,21 @@ def link_enhancers_to_genes(
     p_dist_gate = np.concatenate(cand_pdist_gate); del cand_pdist_gate
     cid_all = np.concatenate(cand_cid); del cand_cid
 
-    # 5. Exact m_g-weighted super-uniform all-trans pooled refinement + same-chromosome distal null gate
-    if beat_idx_chunks and pool_trans_tot > 0:
-        b_pos = np.concatenate(beat_idx_chunks); del beat_idx_chunks
-        zb = np.concatenate(beat_zt_chunks); del beat_zt_chunks
-        mg_b = np.concatenate(beat_mg_chunks); del beat_mg_chunks
-        pool_ge = np.cumsum(pool_tail_hist[::-1])[::-1]
-        b_idx = np.clip(((zb - 2.0) * 2000.0).astype(np.int64), 0, 65535)
-        n_pool_ge = np.where(zb >= 2.0, pool_ge[b_idx].astype(np.float64), float(pool_trans_tot))
-        p_pool = ((n_pool_ge + mg_b) / (float(pool_trans_tot) + mg_b)).astype(np.float32)
-        p_trans[b_pos] = np.minimum(p_trans[b_pos], p_pool)
-        del b_pos, zb, mg_b, pool_ge, b_idx, n_pool_ge, p_pool
-
+    # 5. Strictly per-gene trans + same-chromosome distal null gate (zero cross-gene pool_tail_hist deflation!)
     p_emp = np.maximum(p_trans, p_dist_gate)
     del p_trans, p_dist_gate
 
-    # 6. 1,000-bin-per-log-unit leave-one-chromosome-out log(d) Fisher-excess PAVA prior odds
-    #    (retires n_dbins=12, n_qbins=4, exc_p=0.01, and pi_cap=0.95 in one continuous law!)
-    #    Under H0, U = -log(p) ~ Exp(1) => E[U - 1 | p <= 0.5] = ln(2), E[U - 1 | p > 0.5] = -ln(2) -> exact 0 null mean!
-    p_floor = 1.0 / max(float(pool_trans_tot) + 1.0, 1e6)
-    y_neg_val = -math.log(2.0)
+    # 6. Bounded Leave-One-Chromosome-Out (LOCO) monotone non-null proportion pi_1(d) in [0, 1]:
+    #    Under H0, symmetric Z gives P(z <= 0) = 0.5 and one-sided p_emp | (z > 0) ~ Uniform(0, 0.5),
+    #    so y = -0.5 for z <= 0 and y = 1.0 - 2.0 * p_emp for z > 0 has EXACT null mean 0.0
+    #    (0.5*(-0.5) + 0.5*(1 - 2*0.25) = 0), exact null variance 7/24, strictly bounded range [-1, 1],
+    #    and E[y | d] = pi_1(d) in [0, 1]!
+    y_neg_val = -0.5
     tot_sumy_ld = tot_cnt_ld.astype(np.float64) * y_neg_val
     ld_cand = np.clip((np.log1p(dist_all.astype(np.float64)) * 1000.0).astype(np.int32), 0, n_ld_hist - 1)
-    # Chunked 1D global accumulation of y_cand = -log(max(p_emp, p_floor)) - 1.0 (O(1) scaffold memory!)
     for i0 in range(0, p_emp.size, 1_048_576):
         i1 = min(p_emp.size, i0 + 1_048_576)
-        yc_blk = -np.log(np.maximum(p_emp[i0:i1].astype(np.float64), p_floor)) - 1.0
+        yc_blk = 1.0 - 2.0 * np.clip(p_emp[i0:i1].astype(np.float64), 0.0, 1.0)
         ld_blk = ld_cand[i0:i1]
         np.add.at(tot_cnt_ld, ld_blk, 1)
         np.add.at(tot_sumy_ld, ld_blk, yc_blk)
@@ -1092,7 +1201,7 @@ def link_enhancers_to_genes(
     n_active_chrs = len(active_cids)
     x_grid = np.arange(n_ld_hist, dtype=np.float64)
     eps0 = 1.0 / math.sqrt(max(float(n_total_cis_tested), 100.0))
-    iso = IsotonicRegression(increasing=False, y_min=0.0, y_max=None, out_of_bounds="clip")
+    iso = IsotonicRegression(increasing=False, y_min=0.0, y_max=1.0, out_of_bounds="clip")
 
     cnt_c = np.zeros(n_ld_hist, dtype=np.int64)
     sumy_c = np.zeros(n_ld_hist, dtype=np.float64)
@@ -1113,7 +1222,7 @@ def link_enhancers_to_genes(
         ld_c = ld_cand[s_c:e_c]
         for i0 in range(s_c, e_c, 1_048_576):
             i1 = min(e_c, i0 + 1_048_576)
-            yc_blk = -np.log(np.maximum(p_emp[i0:i1].astype(np.float64), p_floor)) - 1.0
+            yc_blk = 1.0 - 2.0 * np.clip(p_emp[i0:i1].astype(np.float64), 0.0, 1.0)
             ld_blk = ld_cand[i0:i1]
             np.add.at(cnt_c, ld_blk, 1)
             np.add.at(sumy_c, ld_blk, yc_blk)
@@ -1131,39 +1240,39 @@ def link_enhancers_to_genes(
             for a0, a1 in zip(starts, ends):
                 nb = float(np.sum(w_nz[a0:a1]))
                 val_b = pi_nz[a0] * (nb / (nb + 1.0))
-                v_b = 1.0 / max(nb, 1.0)
+                v_b = (7.0 / 24.0) / max(nb, 1.0)
                 val_b = (val_b * val_b * val_b) / max(val_b * val_b + v_b, 1e-30)
-                pi_lap[a0:a1] = val_b
+                pi_lap[a0:a1] = min(1.0, max(0.0, val_b))
             pi_lap = iso.fit(x_grid[nz_oo], pi_lap, sample_weight=w_nz).predict(x_grid[nz_oo])
             pi_curve = np.interp(x_grid, x_grid[nz_oo], pi_lap)
         else:
             pi_curve = np.zeros(n_ld_hist, dtype=np.float64)
-        pi_c_clip = np.minimum(pi_curve, 20.0)
-        raw_w_curve = np.expm1(pi_c_clip) + eps0
+        # Tempered Roeder-Wasserman square-root prior weight from bounded pi_1(d) in [0, 1]
+        raw_w_curve = np.sqrt(np.clip(pi_curve, 0.0, 1.0) + eps0)
         mw = float(np.sum(cnt_c * raw_w_curve)) / max(float(cnt_c.sum()), 1.0)
         w_curve = (raw_w_curve / max(mw, 1e-12)).astype(np.float32)
-        pi_disp = (np.expm1(pi_c_clip) / np.exp(pi_c_clip)).astype(np.float32)
-        pi_cis_d[s_c:e_c] = pi_disp[ld_c]
+        pi_cis_d[s_c:e_c] = np.clip(pi_curve[ld_c], 0.0, 1.0).astype(np.float32)
         w_cand[s_c:e_c] = w_curve[ld_c]
     del tot_cnt_ld, tot_sumy_ld, cnt_c, sumy_c, neg_chr_sparse, chr_cand_span, ld_cand, x_grid
 
-    # 7 & 8. Unconditional weighted BH q-values + local per-segment scan-guarded Grenander local FDR
-    #        (C++20 O(4n)-byte kernel bounds sorting overhead to 4 bytes per candidate with exact Python twin parity!)
-    use_native_bhg = (lib is not None and hasattr(lib, "intaglio_bh_and_grenander_f32") and p_emp.size <= 2_147_483_647)
+    # 7 & 8. Coherent weighted BH q-values + Grenander local FDR on the SAME super-uniform weighted p_ihw scale
+    #        (guarantees p_link and significant never contradict: p_link > 0 whenever qvalue <= alpha!)
+    p_ihw = np.minimum(1.0, p_emp.astype(np.float64) / np.maximum(w_cand.astype(np.float64), 1e-6)).astype(np.float32)
+    w_unit = np.ones(p_ihw.size, dtype=np.float32)
+    del w_cand
+    use_native_bhg = (lib is not None and hasattr(lib, "intaglio_bh_and_grenander_f32") and p_ihw.size <= 2_147_483_647)
     if use_native_bhg:
         c_f32_p = ctypes.POINTER(ctypes.c_float)
         c_i32_p = ctypes.POINTER(ctypes.c_int32)
-        p_f32 = np.ascontiguousarray(p_emp, dtype=np.float32)
+        p_f32 = np.ascontiguousarray(p_ihw, dtype=np.float32)
         z_f32 = np.ascontiguousarray(z_cis_all, dtype=np.float32)
-        w_f32 = np.ascontiguousarray(w_cand, dtype=np.float32)
-        del w_cand
         qvals = np.empty(p_f32.size, dtype=np.float32)
         p_link = np.empty(p_f32.size, dtype=np.float32)
         ord_out = np.empty(p_f32.size, dtype=np.int32)
         rc_bhg = lib.intaglio_bh_and_grenander_f32(
             p_f32.ctypes.data_as(c_f32_p),
             z_f32.ctypes.data_as(c_f32_p),
-            w_f32.ctypes.data_as(c_f32_p),
+            w_unit.ctypes.data_as(c_f32_p),
             ctypes.c_int64(p_f32.size),
             ctypes.c_double(float(n_total_cis_tested)),
             ctypes.c_double(float(alpha)),
@@ -1171,14 +1280,14 @@ def link_enhancers_to_genes(
             p_link.ctypes.data_as(c_f32_p),
             ord_out.ctypes.data_as(c_i32_p),
         )
-        del w_f32
+        del w_unit, p_ihw
         if rc_bhg != 0:
             raise RuntimeError(f"intaglio_bh_and_grenander_f32 failed with code {rc_bhg}.")
     else:
         qvals, p_link, ord_out = _bh_and_grenander_py(
-            p_emp, z_cis_all, w_cand, float(n_total_cis_tested), alpha=float(alpha), return_order=True
+            p_ihw, z_cis_all, w_unit, float(n_total_cis_tested), alpha=float(alpha), return_order=True
         )
-        del w_cand
+        del w_unit, p_ihw
 
     # Assemble sorted, plain-string-compatible DataFrame (freeing intermediates incrementally to bound peak RAM)
     ch_vocab = np.asarray([str(c) for c in dataset.chroms], dtype=object)
@@ -1197,7 +1306,7 @@ def link_enhancers_to_genes(
     q_col = qvals[ord_out]; del qvals
     pl_col = p_link[ord_out]; del p_link
     del ord_out
-    sig_col = q_col <= np.float32(alpha)
+    sig_col = (q_col <= np.float32(alpha)) & (pl_col > np.float32(0.0))
     df = pd.DataFrame(
         {
             "chrom": ch_col,

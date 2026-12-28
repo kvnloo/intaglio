@@ -1,4 +1,4 @@
-# INTAGLIO v0.15.4
+# INTAGLIO v0.15.5
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,34 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.15.5
+
+**First-principles aligner cliff retirement (4 open constants retired, 19 to 15), native 4-stream SRA support, and comprehensive statistical hardening across all 6 core modules (doublet detection, enhancer-gene linking, count-censoring detection, element calling, motif deviations & TF footprinting, differential accessibility, and inductive transform).**
+
+- **Four aligner constants retired on first principles:** Replaces `gap_est = 2.0` (and magic multipliers) in `intaglio_mapper.hpp` with exact additive Horvitz-Thompson plus Laplace unseen-origin posterior mass (`M_unseen`), derives `max_ed` and dovetail mismatch tolerance as the exact 2-sigma and 1-sigma Binomial upper tails of the single shared effective divergence rate (0.04), and replaces the combinatorial linker entropy cutoff in `intaglio_barcode.hpp` with exact 1D Otsu bimodal entropy splitting (rescuing a missed second 5-bp linker `[[10, 15], [25, 30]]` on real *Drosophila* `SRR32948874` and lifting 1M-pair fragments from 832,583 to 840,466).
+- **Smooth Phred-aware repeat-paralog & hyper-repeat MAPQ hardening:** Requires at least 2 disjoint primary syncmers before capping seed multiplicity at `f_primary`, adds an O(k) 1-SNP hyper-repeat neighbor check for `> f_rescue` / `> 8,191`-copy Alu/LINE1 families, and combines genomic divergence with the unique seed's Phred error rate via smooth union probability, cutting repeat-paralog misplacement at MAPQ >= 30 and MAPQ == 60 from 960/1,500 (64.0%) to 0/1,500 (0.0%) smoothly across Q = 2..40 while improving BOTH precision and F1 over v0.15.4 across every `hg38` read length.
+- **Native 4-stream SRA auto-detection:** `detect_stream_roles()`, `align_fastqs()`, and `from_fastqs()` accept raw 4-file `fasterq-dump --split-files --include-technical` dumps (`I1 + R1 + CB + R2`), automatically identifying and skipping the unique short (< 12 bp) sample-index stream while rejecting genuinely ambiguous 4-genomic inputs.
+- **Cross-module first-principles statistical hardening:**
+  - **Doublet collision scoring (`embedding.py`):** Unified streaming spherical-prototype Slivnyak-Mecke Poisson line-process expected singlet triple-overlap model across all dataset sizes and both CSR and `CompactChromatinStore`, calibrated with a single unified singlet-bulk trimmed Poisson MLE geometry scale across all depths and sparsities (0.7% compact & 0.0% 8x-depth singlet FPR vs 100.0% in v0.15.4; 100% diploid 2-vs-4 heterotypic & homotypic doublet recall, AUROC 1.000; exact 0.0 `CompactChromatinStore` parity).
+  - **Enhancer-gene linking (`linking.py`, `intaglio_core.cpp`):** Exact zero-mean bounded local non-null proportion `pi_1(d)` (`1 - 2*p_emp`, pure-null median ~0.0000), tempered Roeder-Wasserman weights, alpha-derived cumulative BH prefix admissibility (zero hardcoded 0.5 cliff), coherent `significant = (qvalue <= alpha) & (p_link > 0)`, and exact per-gene positive-tail PIT-GPD calibration removing cross-gene histogram deflation (200 kb distal recall 600/600 [100.0%], null proximal FP 0/158 [0.0%], AUROC(-q) 1.000, sparse bursty pure-null 0 FPs).
+  - **Unified count-censoring detection (`_aj2_core.py`, `differential.py`):** Single shared column-wise Poisson missing-mass censoring detector with adjacent-step truncation and pile-up checks across all integer caps (including `cap = 100+` and `150+` `chrM` tiles), keeping real uncut diploid raw-fragment atlases like 2.38M-leaf PBMC 3k uncensored (`17.6 s`, `2.72 GB` peak RAM, exact `5,722` calls) while holding 0 false dims and 0 unmutated nuclear DA FPs across capped nulls.
+  - **Element calling (`differential.py`, `openness.py`):** Tile-path 10-kb local mean over a 100-kb trimmed background mask with Chen-Rubin median-mean floor and unbiased Pearson moment dispersion (0% 2-chr CN and NB FPs, <=0.4 mean boundary-edge FPs on sharp 1-chr step domains vs 95–99% in v0.15.4, 100% recall on 2–45 kb broad domains) and fragment-path single-pass per-chromosome EB-shrunk closed baseline (haploid `chrX` recall 50/50 [100%] alongside 50/50 diploid `chr1` and bit-identical 1,012 ENCODE K562 `chr22` elements).
+  - **Motif deviations, TF footprinting, DA & inductive `transform()` (`footprinting.py`, `differential.py`, `embedding.py`):** Scale-invariant per-chromosome 1D Otsu closed-mode + relative Fano excess motif weights with chunked streaming `sum_x2` (0.4% `chrM`, 5% count rare, and 55%-open binary 0/1 rare AUROC 1.0000), `cell_mask`-aware sorted/merged `open_places` scanning (30/30 [100%] rare enhancers scanned) and position-indexed `differential_footprinting`, `paired_donor` Kish effective-donor (`d_eff >= 1.5`) + Bell-McCaffrey CR2 leverage adjustment and binary GC-depth offset (0 FPs across sparse background and 1-read Donor-1 perturbations; 100% true 6-donor recall), and deduplicated unit-sphere `IntaglioEmbedding.transform()` `batch_labels` centering (L2 norm 1.0000).
+- **Verified byte-exact benchmarks on v0.15.5 (16 CPU threads, local SSD, `min_mapq=30`, `hg38` 100k decoy null = 0):**
+
+| Benchmark (measured on v0.15.5) | INTAGLIO v0.15.4 | **INTAGLIO v0.15.5** | `chromap 0.3.2-r518` |
+|---|---:|---:|---:|
+| **`hg38` 50 bp 1M** Exact F1 (Short-NFR / Variant) | 0.93131 (0.77007 / 0.82943) | **0.93345 (0.78502 / 0.85181)** | 0.92607 (0.64201 / 0.80884) |
+| **`hg38` 50 bp 1M** Exact Precision (Err %) / Wall / RSS | 0.99926 (0.0740%) / 4.14 s / 3.55 GiB | **0.99931 (0.0690%) / 4.36 s / 3.55 GiB** | 0.99976 (0.0241%) / 20.43 s / 18.35 GiB |
+| **`hg38` 50 bp symerr+2%indel 250k** Exact F1 / Wall | 0.91365 / 2.44 s | **0.92229 / 2.53 s** (7.23x faster) | 0.90951 / 18.27 s |
+| **`hg38` 35 bp 250k** Exact F1 (Short-NFR) / Wall | 0.91723 (0.70231) / 1.94 s | **0.91813 (0.72741) / 1.98 s** (8.85x faster) | 0.89292 (0.47681) / 17.54 s |
+| **`hg38` 100 bp 250k** Exact F1 (Err %) / Wall | 0.94194 (0.0247%) / 2.59 s | **0.94926 (0.0226%) / 2.67 s** (6.95x faster) | 0.93074 (0.0023%) / 18.54 s |
+| **Real mouse `SRR37114132` (4.0M pairs)** Frags / Wall / RSS | 3,123,958 / 33.05 s / 3.40 GiB | **3,162,644 / 33.07 s / 3.40 GiB** (5.69x less RAM) | 3,097,706 / 37.92 s / 19.36 GiB |
+| **Real mouse `SRR37114132`** Tool-only Peak FRiP / Soft-masked % | 35.99% / 36.69% | **34.24% / 42.37%** (1.74x cleaner than chromap-only) | 32.10% / 73.70% |
+| **Real *Drosophila* `SRR32948874` (1M pairs)** Linkers / Frags | `[[10, 15]]` / 832,583 | **`[[10, 15], [25, 30]]` / 840,466** (+7,883 frags) | — |
+
+- *(Additional multi-species real-SRA receipts previously measured on v0.15.4 vs `chromap 0.3.2-r518`: human mixed 2-layout `SRR35319940` 3.66x faster / 5.26x less RAM / 41.69% vs 37.44% FRiP, human NovaSeq Multiome `SRR37462512` 2.71x faster / 5.24x less RAM / 20.22% vs 14.31% FRiP, and rhesus macaque `SRR23940660` 3.24x faster / 5.17x less RAM / 41.65% vs 36.82% FRiP.)*
 
 ## What's new in v0.15.4
 
@@ -798,7 +826,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
   author  = {Tarashansky, Alexander},
   title   = {INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq chromatin accessibility, Tn5-deconvolved TF footprinting, and cis-regulatory linking},
   year    = {2026},
-  version = {0.15.4},
+  version = {0.15.5},
   url     = {https://github.com/openevidence/intaglio},
   license = {MIT}
 }

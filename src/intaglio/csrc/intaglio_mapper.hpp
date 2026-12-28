@@ -216,6 +216,9 @@ inline int find_nextera_3p(const char* s, int len) {
 
 // Symmetric short-NFR overlap + Nextera read-through trimmer (< 40 ns/pair).
 // Modifies len1 and len2 in-place to the trimmed genomic insert lengths.
+// Single shared effective per-base sequencing/divergence rate across dovetail trimming, max_ed, and MAPQ log-odds
+static constexpr double ALIGNER_EPS_EFF = 0.04;
+
 inline void trim_short_nfr_pair(const char* r1, int& len1, const char* r2, int& len2) {
     const int min_l = std::min(len1, len2);
     if (min_l < 20) return;
@@ -245,8 +248,10 @@ inline void trim_short_nfr_pair(const char* r1, int& len1, const char* r2, int& 
     }
 
     // Build rolling 8-mer codes on R1 and R2 to find candidate overlap lengths d in O(L)
+    // Derived 1-sigma Binomial(d, ALIGNER_EPS_EFF) mismatch budget
     auto verify_dovetail = [&](int d) -> bool {
-        const int max_mm = std::max(1, d / 16);
+        const double mu = static_cast<double>(d) * ALIGNER_EPS_EFF;
+        const int max_mm = std::max(1, static_cast<int>(std::floor(mu + std::sqrt(mu * (1.0 - ALIGNER_EPS_EFF)))));
         int mm = 0;
         for (int i = 0; i < d; ++i) {
             const char c1 = static_cast<char>(std::toupper(static_cast<unsigned char>(r1[i])));
@@ -611,6 +616,10 @@ struct MateScratch {
     int n_seeds_extracted = 0;
     int n_hyper_repeats = 0;
     int n_unique_seeds = 0;
+    int n_disjoint_uniq_seeds = 0;
+    int best_uniq_seed_minq = 40;
+    int u_lo = 0;
+    int u_hi = 0;
     int n_skipped_high = 0;
 };
 
@@ -618,7 +627,9 @@ inline void find_mate_clusters(
     const MappedIndex& idx,
     const char* seq,
     int len,
-    MateScratch& sc
+    MateScratch& sc,
+    const char* qual = nullptr,
+    int qlen = 0
 ) {
     sc.hits.clear();
     sc.clusters_fwd.clear();
@@ -629,6 +640,10 @@ inline void find_mate_clusters(
     sc.n_seeds_extracted = 0;
     sc.n_hyper_repeats = 0;
     sc.n_unique_seeds = 0;
+    sc.n_disjoint_uniq_seeds = 0;
+    sc.best_uniq_seed_minq = 40;
+    sc.u_lo = 0;
+    sc.u_hi = len;
     sc.n_skipped_high = 0;
     const auto& hdr = idx.header();
     const int k = static_cast<int>(hdr.k);
@@ -637,7 +652,10 @@ inline void find_mate_clusters(
     struct SeedQ { uint64_t kmer; int rpos; uint8_t qstrand; MappedIndex::LookupHit hit; };
     SeedQ qseeds[128];
     int n_qs = 0;
-    int n_primary = 0;
+    int n_disjoint_primary = 0;
+    int last_prim_end = -1;
+    int last_uniq_end = -1;
+    int best_uq = -1;
 
     extract_open_syncmers_ascii(seq, len, k, static_cast<int>(hdr.s), static_cast<int>(hdr.t),
         [&](uint64_t ck, int rpos, uint8_t qs) {
@@ -648,15 +666,38 @@ inline void find_mate_clusters(
                 ++sc.n_hyper_repeats;
             } else if (h.count > 0) {
                 qseeds[n_qs++] = {ck, rpos, qs, h};
-                if (h.count == 1U) ++sc.n_unique_seeds;
-                if (h.count <= hdr.f_primary) ++n_primary;
+                if (h.count == 1U) {
+                    ++sc.n_unique_seeds;
+                    if (rpos > sc.u_lo) sc.u_lo = rpos;
+                    if (rpos + k < sc.u_hi) sc.u_hi = rpos + k;
+                    if (rpos >= last_uniq_end) {
+                        ++sc.n_disjoint_uniq_seeds;
+                        last_uniq_end = rpos + k;
+                    }
+                    int s_minq = 40;
+                    if (qual && qlen >= rpos + k) {
+                        s_minq = 60;
+                        for (int j = rpos; j < rpos + k; ++j) {
+                            int ph = static_cast<int>(static_cast<unsigned char>(qual[j])) - 33;
+                            if (ph < 0) ph = 0;
+                            if (ph < s_minq) s_minq = ph;
+                        }
+                    }
+                    if (s_minq > best_uq) best_uq = s_minq;
+                }
+                if (h.count <= hdr.f_primary && rpos >= last_prim_end) {
+                    ++n_disjoint_primary;
+                    last_prim_end = rpos + k;
+                }
             }
         }
     );
+    if (best_uq >= 0) sc.best_uniq_seed_minq = best_uq;
     if (n_qs == 0) return;
 
-    // Two-tier empirical multiplicity cap: primary f_primary normally, automatic rescue f_rescue if <2 primary seeds!
-    const uint32_t occ_cap = (n_primary >= 2) ? hdr.f_primary : hdr.f_rescue;
+    // Two-tier empirical multiplicity cap: require >=2 DISJOINT primary syncmers before capping at f_primary,
+    // so a 1-SNP paralog inside a multi-copy repeat expands all <= f_rescue consensus competitors cleanly!
+    const uint32_t occ_cap = (n_disjoint_primary >= 2) ? hdr.f_primary : hdr.f_rescue;
 
     for (int i = 0; i < n_qs; ++i) {
         const auto& sq = qseeds[i];
@@ -868,7 +909,9 @@ inline PairAlignResult align_read_pair(
     int min_mapq,
     bool tn5_shift,
     MateScratch& sc1,
-    MateScratch& sc2
+    MateScratch& sc2,
+    const char* r1_qual = nullptr, int r1_qlen = 0,
+    const char* r2_qual = nullptr, int r2_qlen = 0
 ) {
     PairAlignResult out;
     // 1. Symmetric short-NFR overlap & Nextera read-through adapter trimming
@@ -876,12 +919,17 @@ inline PairAlignResult align_read_pair(
     trim_short_nfr_pair(r1_seq, l1, r2_seq, l2);
     if (l1 < 18 || l2 < 18) return out;
 
-    const int max_ed1 = std::max(3, (l1 * 8) / 100);
-    const int max_ed2 = std::max(3, (l2 * 8) / 100);
+    // Effective per-base error/divergence rate eps_eff = 0.04 (also derives LAMBDA = ln(3*(1-eps)/eps) = ln(72))
+    auto derived_max_ed = [](int len) -> int {
+        const double mu = static_cast<double>(len) * ALIGNER_EPS_EFF;
+        return std::max(2, static_cast<int>(std::floor(mu + 2.0 * std::sqrt(mu * (1.0 - ALIGNER_EPS_EFF)))));
+    };
+    const int max_ed1 = derived_max_ed(l1);
+    const int max_ed2 = derived_max_ed(l2);
 
-    // 2. Seed & cluster both mates (ALL clusters retained in sorted coordinate order!)
-    find_mate_clusters(idx, r1_seq, l1, sc1);
-    find_mate_clusters(idx, r2_seq, l2, sc2);
+    // 2. Seed & cluster both mates (ALL clusters retained + unique-seed Phred quality tracked!)
+    find_mate_clusters(idx, r1_seq, l1, sc1, r1_qual, r1_qlen);
+    find_mate_clusters(idx, r2_seq, l2, sc2, r2_qual, r2_qlen);
     if (sc1.top_clusters.empty() && sc2.top_clusters.empty()) return out;
 
     struct CandPair {
@@ -1084,9 +1132,15 @@ inline PairAlignResult align_read_pair(
     const int best_ed = pairs[best_idx].ed;
     const int fr = pairs[best_idx].from_rescue;
 
-    // Effective per-edit log-odds lambda = ln(3 * (1 - eps_eff) / eps_eff) at eps_eff = 0.04 (~4.2767, ~18.6 Phred/edit),
-    // accounting for sequencing errors + correlated diploid/paralog divergence (~delta=1->19, 2->37, 3->56, >=4->60).
-    static constexpr double LAMBDA = 4.276666119016055;
+    // Smooth continuous Phred-aware per-edit log-odds: combine genomic divergence ALIGNER_EPS_EFF with the
+    // anchoring unique seed's Phred sequencing-error probability via exact union probability (zero Q-cutoff cliff!).
+    int disc_q_pair = 40;
+    if (sc1.n_unique_seeds > 0 && sc2.n_unique_seeds == 0) disc_q_pair = sc1.best_uniq_seed_minq;
+    else if (sc2.n_unique_seeds > 0 && sc1.n_unique_seeds == 0) disc_q_pair = sc2.best_uniq_seed_minq;
+    else if (sc1.n_unique_seeds > 0 && sc2.n_unique_seeds > 0) disc_q_pair = std::max(sc1.best_uniq_seed_minq, sc2.best_uniq_seed_minq);
+    const double p_q_disc = std::min(std::pow(10.0, -0.1 * static_cast<double>(disc_q_pair)), 0.74);
+    const double eps_eff_q = std::min(0.74, ALIGNER_EPS_EFF + p_q_disc * (1.0 - ALIGNER_EPS_EFF));
+    const double LAMBDA = std::log(3.0 * (1.0 - eps_eff_q) / eps_eff_q);
     double sum_seen = 0.0;
     for (int i = 0; i < n_pairs; ++i) {
         if (i == best_idx) continue;
@@ -1094,7 +1148,9 @@ inline PairAlignResult align_read_pair(
         if (delta <= 12) sum_seen += std::exp(-LAMBDA * static_cast<double>(delta));
     }
 
-    // Exact search-completeness unseen-locus mass M_unseen (accounts for truncated rescue / dropped concordant repeats)
+    // Additive Horvitz-Thompson + Laplace search-completeness unseen-locus mass M_unseen:
+    //   1) Scales observed competitor Boltzmann mass sum_seen by (eff_unch / K) (zero gap_est constant!)
+    //   2) Adds exact Laplace unseen-origin probability eff_unch / (K + 1) whenever best_ed > 0
     double m_unseen = 0.0;
     const int hk1 = sc1.n_hyper_repeats + sc1.n_skipped_high;
     const int hk2 = sc2.n_hyper_repeats + sc2.n_skipped_high;
@@ -1115,46 +1171,97 @@ inline PairAlignResult align_read_pair(
 
     if (fr > 0) {
         const int anc_cl = (fr == 1) ? count_competing_cl(sc1) : count_competing_cl(sc2);
-        const int anc_tr = (fr == 1) ? tried1 : tried2;
+        const int anc_tr = std::max(1, (fr == 1) ? tried1 : tried2);
         const int anc_u  = (fr == 1) ? sc1.n_unique_seeds : sc2.n_unique_seeds;
         const double n_unch = (anc_cl > anc_tr) ? static_cast<double>(anc_cl - anc_tr) : 0.0;
         if (both_non_unique && (both_repeat_masked || n_unch > 0.0)) {
-            double p_pass = 0.0;
-            if (n_pairs >= 2) {
-                p_pass = static_cast<double>(n_pairs - 1) / static_cast<double>(std::max(1, anc_tr));
-            } else if (best_ed > 0) {
-                p_pass = 1.0 / static_cast<double>(std::max(1, anc_tr) + 1);
-            } else if (both_repeat_masked) {
-                p_pass = 0.25 / static_cast<double>(std::max(1, anc_tr) + 1);
+            const double eff_unch = n_unch + (both_repeat_masked ? static_cast<double>(std::min(hk1, hk2)) : 0.0);
+            if (sum_seen > 0.0) {
+                m_unseen += (eff_unch / static_cast<double>(anc_tr)) * sum_seen;
             }
-            const double eff_unch = n_unch + (both_repeat_masked ? static_cast<double>(std::min(hk1, hk2)) * 8.0 : 0.0);
-            const double gap_est = std::max(0.0, 2.0 - static_cast<double>(best_ed));
-            m_unseen += (eff_unch * p_pass) * std::exp(-LAMBDA * gap_est);
+            if (best_ed > 0) {
+                m_unseen += eff_unch / static_cast<double>(anc_tr + 1);
+            } else if (both_repeat_masked) {
+                m_unseen += (eff_unch / static_cast<double>(anc_tr + 1)) * std::exp(-LAMBDA);
+            }
         } else if (anc_u == 0 && best_ed >= 2 && (hk1 + hk2) > 0) {
             // Non-unique anchor mate with >=2 edits and repeat-masked seeds
-            const double gap_est = std::max(0.0, 3.0 - static_cast<double>(best_ed));
-            m_unseen += (0.5 * static_cast<double>(hk1 + hk2)) * std::exp(-LAMBDA * gap_est);
+            m_unseen += static_cast<double>(hk1 + hk2) / static_cast<double>(anc_tr + 1);
         }
     }
 
     if (n_raw_total > eval_limit && eval_limit > 0) {
         const double n_drop = static_cast<double>(n_raw_total - eval_limit);
-        double p_pass = 0.0;
-        if (n_pairs >= 2) {
-            p_pass = static_cast<double>(n_pairs - 1) / static_cast<double>(eval_limit);
-        } else if (best_ed > 0 && both_non_unique) {
-            p_pass = 1.0 / static_cast<double>(eval_limit + 1);
+        if (sum_seen > 0.0) {
+            m_unseen += (n_drop / static_cast<double>(eval_limit)) * sum_seen;
         }
-        if (p_pass > 0.0) {
-            const double gap_est = std::max(0.0, 2.0 - static_cast<double>(best_ed));
-            m_unseen += (n_drop * p_pass) * std::exp(-LAMBDA * gap_est);
+        if (best_ed > 0 && both_non_unique) {
+            m_unseen += n_drop / static_cast<double>(eval_limit + 1);
         }
     }
 
-    if (fr == 0 && best_ed > 0 && both_non_unique && both_repeat_masked) {
-        const double n_skip = static_cast<double>(std::min(hk1, hk2));
-        const double gap_est = std::max(0.0, 2.0 - static_cast<double>(best_ed));
-        m_unseen += n_skip * std::exp(-LAMBDA * gap_est);
+    // Hyper-repeat (> f_rescue / > 8191, e.g. Alu/LINE1) 1-SNP paralog guard (O(k) <= 51 hash lookups, zero new constants!):
+    // When mate rescue pairs a hyper-repeat mate with an anchor mate carrying only 1 disjoint unique syncmer cluster
+    // alongside hyper-repeats, test whether substituting 1 base inside the narrow unique-seed intersection [u_lo, u_hi)
+    // maps ALL anchor syncmers into hyper-repeat / high-copy (> f_primary) consensus repeat space; if so, add smooth
+    // Phred-weighted competing-copy mass via the exact same ALIGNER_EPS_EFF + p_q*(1 - ALIGNER_EPS_EFF) law!
+    if (fr > 0 && sc1.n_hyper_repeats > 0 && sc2.n_hyper_repeats > 0 &&
+        (sc1.n_unique_seeds == 0 || sc2.n_unique_seeds == 0) &&
+        (sc1.n_disjoint_uniq_seeds + sc2.n_disjoint_uniq_seeds == 1)) {
+        const bool anc_is_1 = (sc1.n_unique_seeds > 0);
+        const MateScratch& sc_a = anc_is_1 ? sc1 : sc2;
+        const char* a_seq = anc_is_1 ? r1_seq : r2_seq;
+        const int a_len = anc_is_1 ? l1 : l2;
+        const char* a_qual = anc_is_1 ? r1_qual : r2_qual;
+        const int a_qlen = anc_is_1 ? r1_qlen : r2_qlen;
+        const auto& hdr_h = idx.header();
+        const int kh = static_cast<int>(hdr_h.k);
+        const int sh = static_cast<int>(hdr_h.s);
+        const int th = static_cast<int>(hdr_h.t);
+        if (a_len >= kh && a_len <= 512 && sc_a.u_lo < sc_a.u_hi) {
+            char mut_buf[512];
+            std::memcpy(mut_buf, a_seq, static_cast<size_t>(a_len));
+            static constexpr char BASES[4] = {'A', 'C', 'G', 'T'};
+            double max_hyp_mass = 0.0;
+            const int p_lo = std::max(0, sc_a.u_lo);
+            const int p_hi = std::min(a_len, sc_a.u_hi);
+            for (int pos = p_lo; pos < p_hi; ++pos) {
+                const char orig_b = mut_buf[pos];
+                for (int bi = 0; bi < 4; ++bi) {
+                    if (BASES[bi] == orig_b || BASES[bi] == (orig_b & ~32)) continue;
+                    mut_buf[pos] = BASES[bi];
+                    int n_tot_s = 0, n_rep_s = 0;
+                    uint32_t max_c_occ = hdr_h.f_rescue;
+                    extract_open_syncmers_ascii(mut_buf, a_len, kh, sh, th,
+                        [&](uint64_t ck, int /*rp*/, uint8_t /*qs*/) {
+                            ++n_tot_s;
+                            auto hh = idx.lookup(ck);
+                            if (hh.is_hyper_repeat) {
+                                ++n_rep_s;
+                            } else if (hh.count > hdr_h.f_primary) {
+                                ++n_rep_s;
+                                if (hh.count > max_c_occ) max_c_occ = hh.count;
+                            }
+                        }
+                    );
+                    if (n_tot_s > 0 && n_rep_s == n_tot_s) {
+                        int ph_p = 40;
+                        if (a_qual && pos < a_qlen) {
+                            ph_p = static_cast<int>(static_cast<unsigned char>(a_qual[pos])) - 33;
+                            if (ph_p < 0) ph_p = 0;
+                            if (ph_p > 60) ph_p = 60;
+                        }
+                        const double p_qp = std::min(0.74, std::pow(10.0, -0.1 * static_cast<double>(ph_p)));
+                        const double eps_p = std::min(0.74, ALIGNER_EPS_EFF + p_qp * (1.0 - ALIGNER_EPS_EFF));
+                        const double lam_p = std::log(3.0 * (1.0 - eps_p) / eps_p);
+                        const double cand_m = static_cast<double>(max_c_occ) * std::exp(-lam_p);
+                        if (cand_m > max_hyp_mass) max_hyp_mass = cand_m;
+                    }
+                }
+                mut_buf[pos] = orig_b;
+            }
+            m_unseen += max_hyp_mass;
+        }
     }
 
     const double sum_alt = sum_seen + m_unseen;
@@ -1276,11 +1383,12 @@ struct AlignSummary {
     std::vector<double> direct_cell_gc_moments;  // n_cells * 4
 };
 
-// Blind stream-role identification when caller provides 2 or 3 unordered FASTQ paths
+// Blind stream-role identification when caller provides 2 (bulk), 3 (scATAC), or 4 (SRA I1+R1+CB+R2) unordered FASTQ paths
 struct StreamRoles {
     int r1_idx = 0;
     int r2_idx = 1;
     int cb_idx = -1;
+    int sample_idx = -1;
     std::string reason;
 };
 
@@ -1290,7 +1398,7 @@ inline StreamRoles detect_stream_roles(
     const std::vector<WhitelistTable>& whitelists
 ) {
     const int n = static_cast<int>(fastq_paths.size());
-    if (n < 2 || n > 3) throw std::runtime_error("detect_stream_roles expects 2 or 3 FASTQ files");
+    if (n < 2 || n > 4) throw std::runtime_error("detect_stream_roles expects 2, 3, or 4 FASTQ files");
 
     // Sample first 2000 reads from each stream
     std::vector<std::vector<std::string>> samples(static_cast<size_t>(n));
@@ -1326,13 +1434,32 @@ inline StreamRoles detect_stream_roles(
     }
 
     if (n == 2) {
-        return {0, 1, -1, "2-stream bulk paired-end ATAC"};
+        return {0, 1, -1, -1, "2-stream bulk paired-end ATAC"};
     }
 
-    // 3-stream scATAC: pick CB as the stream with highest (wl_score - map_score), breaking ties by shorter length
-    int cb_idx = 0;
+    int sample_idx = -1;
+    if (n == 4) {
+        // 4-stream SRA dump (I1 + R1 + CB + R2): identify the unique short (<12 bp) sample-index stream
+        std::vector<int> short_idxs;
+        for (int s = 0; s < 4; ++s) {
+            if (mean_len[static_cast<size_t>(s)] > 0.0 && mean_len[static_cast<size_t>(s)] < 12.0 &&
+                wl_score[static_cast<size_t>(s)] < 0.05 && map_score[static_cast<size_t>(s)] < 0.05) {
+                short_idxs.push_back(s);
+            }
+        }
+        if (short_idxs.size() != 1) {
+            throw std::runtime_error(
+                "Ambiguous 4-stream FASTQ input: expected exactly one short (<12 bp) sample-index stream alongside (R1, R2, CB)"
+            );
+        }
+        sample_idx = short_idxs[0];
+    }
+
+    // 3 active streams (scATAC): pick CB as the stream with highest (wl_score - map_score), breaking ties by shorter length
+    int cb_idx = -1;
     double best_cb_score = -1e9;
-    for (int s = 0; s < 3; ++s) {
+    for (int s = 0; s < n; ++s) {
+        if (s == sample_idx) continue;
         // Biological R1/R2 have high genomic syncmer hit rate (~0.5-1.0); CB has either high wl_score or low map_score & short length
         const double sc = 3.0 * wl_score[static_cast<size_t>(s)] - 2.0 * map_score[static_cast<size_t>(s)]
             - 0.005 * mean_len[static_cast<size_t>(s)];
@@ -1342,12 +1469,17 @@ inline StreamRoles detect_stream_roles(
         }
     }
     int r1_idx = -1, r2_idx = -1;
-    for (int s = 0; s < 3; ++s) {
-        if (s == cb_idx) continue;
+    for (int s = 0; s < n; ++s) {
+        if (s == sample_idx || s == cb_idx) continue;
         if (r1_idx < 0) r1_idx = s;
         else r2_idx = s;
     }
-    return {r1_idx, r2_idx, cb_idx, "3-stream scATAC blind role detection (whitelist + genomic syncmer concordance)"};
+    return {
+        r1_idx, r2_idx, cb_idx, sample_idx,
+        (n == 4)
+            ? "4-stream SRA scATAC blind role detection (skipped <12 bp sample-index stream)"
+            : "3-stream scATAC blind role detection (whitelist + genomic syncmer concordance)"
+    };
 }
 
 // Helper: fast unsigned integer formatting to char buffer
@@ -1668,7 +1800,9 @@ inline AlignSummary run_atac_alignment(const AlignConfig& cfg) {
                             cfg.max_insert,
                             cfg.min_mapq,
                             cfg.tn5_shift,
-                            sc1, sc2
+                            sc1, sc2,
+                            b_r1[i].qual.data(), static_cast<int>(b_r1[i].qual.size()),
+                            b_r2[i].qual.data(), static_cast<int>(b_r2[i].qual.size())
                         );
                         if (!aln.mapped) continue;
                         if (cfg.exclude_organelle && contigs[static_cast<size_t>(aln.contig_id)].is_organelle) continue;

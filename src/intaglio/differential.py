@@ -194,12 +194,14 @@ def _fit_conditional_gc_p0(
     bg_leaf_w: np.ndarray,
     P_leaf: np.ndarray,
     n_gcb: int,
+    base_logit: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Conditional Binomial logistic IRLS for group-A vs group-B smooth GC log-odds."""
+    """Conditional Binomial logistic IRLS for group-A vs group-B smooth GC log-odds (with optional per-leaf offset)."""
     n_leaves = cnt_A.size
     p0_global = float(np.clip(tot_A_n / max(tot_A_n + tot_B_n, 1e-12), 1e-12, 1.0 - 1e-12))
+    off_arr = np.asarray(base_logit, dtype=np.float64) if base_logit is not None else np.full(n_leaves, np.log(p0_global / (1.0 - p0_global)), dtype=np.float64)
     if n_gcb <= 1:
-        p0_leaf = np.full(n_leaves, p0_global, dtype=np.float64)
+        p0_leaf = np.clip(1.0 / (1.0 + np.exp(-np.clip(off_arr, -15.0, 15.0))), 1e-12, 1.0 - 1e-12)
         return p0_leaf, np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64)
 
     w_m = (cnt_A + cnt_B) * bg_leaf_w
@@ -207,10 +209,9 @@ def _fit_conditional_gc_p0(
     D = P_leaf.shape[1]
     X_des = np.column_stack([np.ones(n_leaves, dtype=np.float64), P_leaf])
     beta = np.zeros(D + 1, dtype=np.float64)
-    beta[0] = np.log(p0_global / (1.0 - p0_global))
     eye_p = 1e-6 * np.eye(D + 1)
     for _ in range(15):
-        eta_lin = np.clip(X_des @ beta, -15.0, 15.0)
+        eta_lin = np.clip(off_arr + X_des @ beta, -15.0, 15.0)
         p_hat = 1.0 / (1.0 + np.exp(-eta_lin))
         grad = X_des.T @ (w_k - w_m * p_hat)
         W_irls = w_m * p_hat * (1.0 - p_hat)
@@ -219,8 +220,8 @@ def _fit_conditional_gc_p0(
         beta += step
         if float(np.max(np.abs(step))) < 1e-7:
             break
-    p0_leaf = np.clip(1.0 / (1.0 + np.exp(-np.clip(X_des @ beta, -15.0, 15.0))), 1e-12, 1.0 - 1e-12)
-    log_ratio = (P_leaf @ beta[1:]) + (beta[0] - np.log(p0_global / (1.0 - p0_global)))
+    p0_leaf = np.clip(1.0 / (1.0 + np.exp(-np.clip(off_arr + X_des @ beta, -15.0, 15.0))), 1e-12, 1.0 - 1e-12)
+    log_ratio = (P_leaf @ beta[1:]) + beta[0]
     half_lr = np.clip(0.5 * log_ratio, -6.0, 6.0)
     return p0_leaf, np.exp(half_lr), np.exp(-half_lr)
 
@@ -771,20 +772,18 @@ def differential_accessibility(
     inv_fano = 1.0 / max(float(getattr(dataset, "count_fano_scale", 1.0)), 1.0)
     n_frag = np.asarray(X_in.sum(axis=1)).ravel().astype(np.float64) * inv_fano
     col_tot = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64) * inv_fano
-    # Continuous self-triggering censored-Poisson ceiling check (zero C<=2 switch):
-    # For any observed integer maximum C >= 1, test whether the uncapped Poisson upper tail
-    # P(Pois(mu_top) > C) at the highest-rate cell*feature exceeds 1e-3 (meaning C actively censors
-    # counts, e.g. cap = 1, 2, 3, 4, ...; on uncapped real data, x_max_raw >= mu_top + 4*sqrt(mu_top)
-    # so the tail is negligible and the linear fast path is exact).
+    # Single shared column-wise Poisson missing-mass censoring detector (consistent inv_fano count scale!)
     cap_C_active = 0
+    col_max = np.zeros(X_in.shape[1], dtype=np.int64)
+    cap_scale = inv_fano
     if X_in.nnz > 0:
-        x_max_raw = float(X_in.data.max()) if not is_store else float(max((Xc.data.max() for _, _, Xc in X_in.iter_row_chunks(32768) if Xc.nnz > 0), default=0.0))
-        s_tot_all = max(float(n_frag.sum()), 1.0)
-        if x_max_raw >= 1.0 - 1e-4 and abs(x_max_raw - round(x_max_raw)) <= 1e-4:
-            c_obs = int(round(x_max_raw))
-            mu_top = (float(col_tot.max()) * float(n_frag.max())) / s_tot_all
-            if (1.0 - float(gammaincc(float(c_obs + 1), max(mu_top, 0.0)))) > 1e-3:
-                cap_C_active = c_obs
+        n_act_c = int(np.count_nonzero(n_frag > 0.0))
+        p_act_c = int(np.count_nonzero(col_tot > 0.0))
+        if n_act_c >= 2 and p_act_c >= 2:
+            from ._aj2_core import _detect_column_censoring
+            cap_C_active, col_max, _, cap_scale = _detect_column_censoring(
+                X_in, n_frag, col_tot, n_act_c, p_act_c, inv_fano=inv_fano, check_integer=True, return_scale=True
+            )
     pos_c = col_tot[col_tot > 0]
     med_c = float(np.median(pos_c)) if pos_c.size > 0 else 1.0
     bg_leaf_w = np.minimum(col_tot, med_c) / np.maximum(col_tot, 1.0)
@@ -854,10 +853,26 @@ def differential_accessibility(
     ab_depth = n_frag[i_ab]
     if cap_C_active > 0:
         ind_ab = np.zeros(n_cells, dtype=np.float64)
-        ind_ab[i_ab] = inv_fano
+        ind_ab[i_ab] = cap_scale
         cnt_ab_pool = X_in.dot_left(ind_ab) if is_store else np.asarray(ind_ab @ X_csr_ref).ravel().astype(np.float64)
+        # Compute cell depth strictly over capped columns (col_max <= cap_C_active) in the exact discrete
+        # censoring quantum (cap_scale) so uncapped chrM/repeat outliers cannot distort the nuclear depth curve!
+        if np.any(col_max > cap_C_active):
+            cap_cm = (col_max <= cap_C_active).astype(np.float64)
+            n_frag_cap = (
+                X_in.dot_right(cap_cm) if (is_store and hasattr(X_in, "dot_right"))
+                else (
+                    np.concatenate([np.asarray(Xc.dot(cap_cm), dtype=np.float64).ravel() for _, _, Xc in X_in.iter_row_chunks(32768)])
+                    if is_store
+                    else np.asarray(X_csr_ref @ cap_cm, dtype=np.float64).ravel()
+                )
+            ) * cap_scale
+            ab_depth_cap = n_frag_cap[i_ab]
+        else:
+            ab_depth_cap = ab_depth * (cap_scale / max(inv_fano, 1e-12))
+        cnt_ab_cap = np.where(col_max <= cap_C_active, cnt_ab_pool, 0.0)
         nz_c0, cell_bin_c0, g_mat_c0, l_cur_c0, c_cur_c0 = _precompute_capped_poisson_null(
-            cnt_ab_pool, ab_depth, cap_C_active, n_bins=32, return_rates=True
+            cnt_ab_cap, ab_depth_cap, cap_C_active, n_bins=32, return_rates=True
         )
         nz_pos_map = np.full(n_leaves, -1, dtype=np.int32)
         nz_pos_map[nz_c0] = np.arange(int(nz_c0.sum()), dtype=np.int32)
@@ -1086,7 +1101,6 @@ def differential_accessibility(
                     ea_leaf[cols_d] += vals_d * p0_dj
             p0_leaf = np.where(cnt_AB_leaf > 0.0, np.clip(ea_leaf / np.maximum(cnt_AB_leaf, 1e-12), 1e-12, 1.0 - 1e-12), 0.5)
         else:
-            p0_leaf, hA_leaf, hB_leaf = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb)
             if cap_cache is not None:
                 nz_cap, cell_bin_cap, g_mat_cap = cap_cache[0], cap_cache[1], cap_cache[2]
                 n_b_cap = g_mat_cap.shape[1]
@@ -1097,10 +1111,16 @@ def differential_accessibility(
                     wA_b = np.bincount(cell_bin_cap[ba_m], minlength=n_b_cap).astype(np.float64)
                     wB_b = np.bincount(cell_bin_cap[bb_m], minlength=n_b_cap).astype(np.float64)
                     with _blas_lock_if_needed():
-                        eA_c = (g_mat_cap @ wA_b) * hA_leaf[nz_cap]
-                        eB_c = (g_mat_cap @ wB_b) * hB_leaf[nz_cap]
-                    p0_leaf = np.full(n_leaves, 0.5, dtype=np.float64)
-                    p0_leaf[nz_cap] = np.clip(eA_c / np.maximum(eA_c + eB_c, 1e-15), 1e-12, 1.0 - 1e-12)
+                        eA_base = g_mat_cap @ wA_b
+                        eB_base = g_mat_cap @ wB_b
+                    p_cap = np.full(n_leaves, float(np.clip(tot_A / max(tot_A + tot_B, 1e-12), 1e-12, 1.0 - 1e-12)), dtype=np.float64)
+                    p_cap[nz_cap] = np.clip(eA_base / np.maximum(eA_base + eB_base, 1e-15), 1e-12, 1.0 - 1e-12)
+                    base_logit_cap = np.log(p_cap / (1.0 - p_cap))
+                    p0_leaf, _, _ = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb, base_logit=base_logit_cap)
+                else:
+                    p0_leaf, _, _ = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb)
+            else:
+                p0_leaf, _, _ = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb)
 
         records = []
         cell_pending = []
@@ -1248,11 +1268,19 @@ def differential_accessibility(
                             a_ls *= 0.5
                         if abs(a_ls * step_dl) <= 1e-8 * (1.0 + abs(delta)):
                             break
+                    act_d = m_d > 0.0
+                    D_act = int(np.count_nonzero(act_d))
+                    m_act = m_d[act_d]
+                    d_eff_m = (float(np.sum(m_act)) ** 2) / max(float(np.sum(m_act * m_act)), 1e-12) if D_act >= 2 else 0.0
+                    if D_act < 2 or d_eff_m < 1.5:
+                        continue
                     p1_d = np.clip(expit(logit0 + delta), 1e-12, 1.0 - 1e-12)
-                    e_d = yA_d - m_d * p1_d
-                    D_eff = float(e_d.size)
-                    v_exp_1 = float(np.sum(m_d * p1_d * (1.0 - p1_d)))
-                    phi_paired = max(1.0, (D_eff / max(D_eff - 1.0, 1.0)) * float(np.sum(e_d * e_d)) / max(v_exp_1, 1e-12))
+                    w1_d = (m_d * p1_d * (1.0 - p1_d))[act_d]
+                    v_exp_1 = float(np.sum(w1_d))
+                    # Bell-McCaffrey (2002) CR2 leverage adjustment prevents a single dominant donor from collapsing its own residual
+                    h_lev = np.clip(w1_d / max(v_exp_1, 1e-12), 0.0, 1.0 - 1e-6)
+                    e_cr2 = (yA_d - m_d * p1_d)[act_d] / np.sqrt(1.0 - h_lev)
+                    phi_paired = max(1.0, float(np.sum(e_cr2 * e_cr2)) / max(v_exp_1, 1e-12))
                     p0_strat = float(np.clip(np.sum(m_d * p0_d) / max(m_AB, 1e-12), 1e-12, 1.0 - 1e-12))
                     gz_strat = float(_signed_binom_glr_vec(np.array([k_A_d_sum]), np.array([m_AB]), np.array([p0_strat]))[0])
                     z_sand = gz_strat / np.sqrt(phi_paired)
@@ -1593,26 +1621,6 @@ def call_accessible_elements(
     min_w_bins = max(1, min_w_bp // base_step)
     L_eff_bp = float(sum(int(dataset.chrom_lengths[c]) for c in dataset.chroms))
 
-    # Unbiased iterative Poisson upper-tail trimmed background:
-    # Mask ONLY bins exceeding mu + 4*sqrt(max(mu, 1)) (P < 3e-5 on uniform Poisson, so ZERO downward
-    # bias on uniform nulls, while open chromatin peaks 5-100x above background are cleanly excluded!).
-    tot_bins_all = max(L_eff_bp / float(base_step), float(n_leaves), 1.0)
-    n_zero_bins = max(0.0, tot_bins_all - float(n_leaves))
-    lam_global = float(leaf_cnt.sum()) / tot_bins_all
-    for _ in range(4):
-        hi_cut = lam_global + 4.0 * np.sqrt(max(lam_global, 1.0))
-        bg_m = leaf_cnt <= hi_cut
-        n_bg_tot = n_zero_bins + float(bg_m.sum())
-        if n_bg_tot <= 0.0:
-            break
-        lam_new = float(leaf_cnt[bg_m].sum()) / n_bg_tot
-        if abs(lam_new - lam_global) <= 1e-6 * max(lam_global, 1.0):
-            lam_global = lam_new
-            break
-        lam_global = lam_new
-    lam_global = max(lam_global, 1e-6)
-    hi_cut_final = lam_global + 4.0 * np.sqrt(max(lam_global, 1.0))
-
     recs = []
     for cid, cname in enumerate(dataset.chroms):
         lidx = np.flatnonzero(dataset.leaf_chrom_idx == cid)
@@ -1625,22 +1633,46 @@ def call_accessible_elements(
         gb_rel = (gb - g_min).astype(np.int32)
         n_grid = int(gb_rel.max()) + 1
         g_obs = np.bincount(gb_rel, weights=c_cnt, minlength=n_grid)
-        # Local 10-kb background strictly over non-outlier bins (never diluting with closed-chromatin lam_global!)
-        win_bg = min(n_grid, max(1, int(round(10_000.0 / base_step))))
-        ker = np.ones(win_bg, dtype=np.float64)
-        chr_bg_m = g_obs <= hi_cut_final
+        from scipy.ndimage import median_filter as _median_filter
+        # 100 kb domain-scale local trimmed background (matches openness.py far reach: tracks CN/euchromatin domains
+        # without erasing 6-45 kb super-enhancers or broad accessible domains!)
+        win_bg = min(n_grid, max(1, int(round(100_000.0 / base_step))))
+        if win_bg % 2 == 0 and win_bg > 1:
+            win_bg += 1
+        loc_med = _median_filter(g_obs, size=min(win_bg, n_grid), mode="nearest") if n_grid >= 3 else g_obs.copy()
+        loc_cut = loc_med + 4.0 * np.sqrt(np.maximum(loc_med, 1.0))
+        chr_bg_m = g_obs <= loc_cut
+        # Compute local mean with a tight 10 kb kernel over the 100 kb-trimmed background mask (prevents 100 kb boxcar
+        # smearing across sharp CN/euchromatin step boundaries while falling back to the 100 kb mean inside broad domains!),
+        # and enforce the exact Chen-Rubin Poisson/NB median-mean floor (g_exp >= loc_med)!
+        win_10k = min(n_grid, max(3, int(round(10_000.0 / base_step))))
+        if win_10k % 2 == 0 and win_10k > 1:
+            win_10k += 1
+        ker_100 = np.ones(min(win_bg, n_grid), dtype=np.float64)
+        ker_10 = np.ones(min(win_10k, n_grid), dtype=np.float64)
         bg_ind = chr_bg_m.astype(np.float64)
-        bg_num = np.convolve(g_obs * bg_ind, ker, mode="same")
-        bg_den = np.convolve(bg_ind, ker, mode="same")
-        lam_chr = float(g_obs[chr_bg_m].mean()) if np.any(chr_bg_m) else lam_global
-        lam_base = max(lam_global, lam_chr)
-        g_loc = np.where(bg_den >= 1.0, bg_num / np.maximum(bg_den, 1.0), lam_base)
-        g_exp = np.maximum(lam_base, g_loc)
+        bg_num_100 = np.convolve(g_obs * bg_ind, ker_100, mode="same")
+        bg_den_100 = np.convolve(bg_ind, ker_100, mode="same")
+        bg_num_10 = np.convolve(g_obs * bg_ind, ker_10, mode="same")
+        bg_den_10 = np.convolve(bg_ind, ker_10, mode="same")
+        lam_chr = float(g_obs[chr_bg_m].mean()) if np.any(chr_bg_m) else float(np.median(g_obs))
+        lam_chr = max(lam_chr, 1e-6)
+        g_loc_100 = np.where(bg_den_100 >= 1.0, bg_num_100 / np.maximum(bg_den_100, 1.0), np.maximum(loc_med, lam_chr))
+        g_loc = np.where(bg_den_10 >= 4.0, bg_num_10 / np.maximum(bg_den_10, 1.0), g_loc_100)
+        g_exp = np.maximum(np.maximum(g_loc, loc_med), 1e-6)
+        # Unbiased Pearson moment dispersion estimator: E[(Y - mu)^2 / mu] = 1 for ALL Poisson(mu > 0) with zero discrete
+        # quantization bias (unlike median(chi2) / 0.4549 which inflates to ~1.98 on exact Poisson(2.5)!)
+        bg_pos = chr_bg_m & (g_exp >= 1.0)
+        if int(np.count_nonzero(bg_pos)) >= 20:
+            chi2_bg = ((g_obs[bg_pos] - g_exp[bg_pos]) ** 2) / g_exp[bg_pos]
+            phi_bg = max(1.0, float(np.mean(chi2_bg)))
+        else:
+            phi_bg = 1.0
+        inv_phi = 1.0 / phi_bg
 
-        # Exact 1-sample Poisson GLR limit: Bin(k, k + C*mu; 1/(1+C)) -> Pois(k; mu) as C -> inf (C=1000)
         C_pois = 1000.0
-        pref_A = np.concatenate([[0.0], np.cumsum(g_obs)])
-        pref_exp = np.concatenate([[0.0], np.cumsum(g_exp)])
+        pref_A = np.concatenate([[0.0], np.cumsum(g_obs * inv_phi)])
+        pref_exp = np.concatenate([[0.0], np.cumsum(g_exp * inv_phi)])
         pref_AB = pref_A + C_pois * pref_exp
         pref_EA = pref_AB / (1.0 + C_pois)
         pref_EAB = pref_AB
@@ -1710,8 +1742,8 @@ def call_accessible_elements(
                 st_a = (sb_a[keep_m] + g_min) * base_step
                 en_a = (eb_a[keep_m] + g_min) * base_step
                 w_k = w_a[keep_m]
-                obs_k = obs_a[keep_m]
-                exp_k = exp_a[keep_m]
+                obs_k = obs_a[keep_m] * phi_bg
+                exp_k = exp_a[keep_m] * phi_bg
                 fe_k = obs_k / np.maximum(exp_k, 1e-6)
                 tv_k = tv_a[keep_m]
                 gz_k = gz_a[keep_m]
@@ -1720,8 +1752,8 @@ def call_accessible_elements(
 
         # Pass 2: Residual rescan with Pass-1 bins masked from both obs and exp (recovers broad domains without merging isolated enhancers)
         if np.any(claimed) and not np.all(claimed):
-            g_obs_r = np.where(claimed, 0.0, g_obs)
-            g_exp_r = np.where(claimed, 0.0, g_exp)
+            g_obs_r = np.where(claimed, 0.0, g_obs * inv_phi)
+            g_exp_r = np.where(claimed, 0.0, g_exp * inv_phi)
             pA_r = np.concatenate([[0.0], np.cumsum(g_obs_r)])
             pE_r = np.concatenate([[0.0], np.cumsum(g_exp_r)])
             pAB_r = pA_r + C_pois * pE_r
@@ -1739,8 +1771,8 @@ def call_accessible_elements(
                 st_bp = int((sbi + g_min) * base_step)
                 en_bp = int((ebi + g_min) * base_step)
                 w_bp = max(base_step, en_bp - st_bp)
-                obs_i = float(pA_r[ebi] - pA_r[sbi])
-                exp_i = float(pE_r[ebi] - pE_r[sbi])
+                obs_i = float(pA_r[ebi] - pA_r[sbi]) * phi_bg
+                exp_i = float(pE_r[ebi] - pE_r[sbi]) * phi_bg
                 fe = obs_i / max(exp_i, 1e-6)
                 recs.append((cname, st_bp, en_bp, w_bp, obs_i, exp_i, fe, float(tv), float(gz)))
 

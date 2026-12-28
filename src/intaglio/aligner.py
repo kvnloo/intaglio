@@ -129,9 +129,13 @@ def detect_stream_roles(
     *,
     whitelist: Optional[Union[str, Path, Sequence[PathLike]]] = "auto",
 ) -> Dict[str, Any]:
-    """Blindly identify `(r1, r2, cb)` stream roles from 2 (bulk) or 3 (scATAC) unordered FASTQ files."""
+    """Blindly identify `(r1, r2, cb)` stream roles from 2 (bulk), 3 (scATAC), or 4 (SRA I1+R1+CB+R2) unordered FASTQ files."""
     lib = _require_aligner_lib()
     fq_list = _normalize_paths(fastqs)
+    if len(fq_list) not in (2, 3, 4):
+        raise ValueError(
+            f"detect_stream_roles expects 2 (bulk), 3 (scATAC), or 4 (SRA I1+R1+CB+R2) FASTQ files; got {len(fq_list)}."
+        )
     wl_paths, wl_names = _resolve_whitelists(whitelist)
     err = ctypes.create_string_buffer(512)
     ptr = lib.intaglio_aligner_detect_roles(
@@ -143,10 +147,16 @@ def detect_stream_roles(
         ctypes.c_int32(len(wl_paths)),
         err,
     )
-    res = _consume_json_ptr(lib, ptr, err)
+    try:
+        res = _consume_json_ptr(lib, ptr, err)
+    except RuntimeError as exc:
+        if "Ambiguous 4-stream" in str(exc):
+            raise ValueError(str(exc)) from exc
+        raise
     res["r1"] = fq_list[res["r1_idx"]]
     res["r2"] = fq_list[res["r2_idx"]]
     res["cb"] = fq_list[res["cb_idx"]] if res["cb_idx"] >= 0 else None
+    res["sample_index"] = fq_list[res["sample_idx"]] if res.get("sample_idx", -1) >= 0 else None
     return res
 
 
@@ -182,11 +192,11 @@ def _resolve_fastq_inputs(
 ) -> Tuple[List[str], List[str], List[str], Optional[Dict[str, Any]]]:
     role_info: Optional[Dict[str, Any]] = None
     if r2 is None:
-        # Unordered list of 2 (bulk) or 3 (scATAC) FASTQ files -> blind stream-role detection!
+        # Unordered list of 2 (bulk), 3 (scATAC), or 4 (SRA I1+R1+CB+R2) FASTQ files -> blind stream-role detection!
         fqs = _normalize_paths(r1)
-        if len(fqs) not in (2, 3):
+        if len(fqs) not in (2, 3, 4):
             raise ValueError(
-                f"When r2=None, r1 must be a list of 2 (bulk) or 3 (scATAC) FASTQ files; got {len(fqs)}."
+                f"When r2=None, r1 must be a list of 2 (bulk), 3 (scATAC), or 4 (SRA I1+R1+CB+R2) FASTQ files; got {len(fqs)}."
             )
         role_info = detect_stream_roles(fqs, index_path, whitelist=whitelist)
         r1_list = [role_info["r1"]]
@@ -225,7 +235,7 @@ def align_fastqs(
     """Align paired-end scATAC, 10x Multiome, combinatorial ATAC, or bulk ATAC FASTQs directly to `fragments.tsv.gz`.
 
     Drop-in native replacement for `chromap` + barcode preprocessing wrappers:
-    - Blindly detects read roles (when `r2=None` and `r1=[f1, f2, (f3)]`), 10x spacers/adapters/orientations,
+    - Blindly detects read roles (when `r2=None` and `r1=[f1, f2, (f3), (f4)]`), 10x spacers/adapters/orientations,
       mixed multi-layout runs, and combinatorial linkers in-flight with ZERO FASTQ rewriting.
     - Performs single-pass Bayesian 1-bp Hamming whitelist correction, bit-parallel short-NFR overlap/Nextera
       trimming, Myers semi-global alignment, symmetric mate rescue, exact Tn5 `+4/-5` shift, deterministic
@@ -284,6 +294,7 @@ def align_fastqs(
         max_insert=max_insert,
         tn5_shift=tn5_shift,
         exclude_organelle=exclude_organelle,
+        strict_barcode_qc=strict_barcode_qc,
     )
     if out_fragments is not None:
         meta["out_fragments"] = str(out_fragments)
@@ -567,6 +578,7 @@ def from_fastqs(
             max_insert=max_insert,
             tn5_shift=tn5_shift,
             exclude_organelle=exclude_organelle,
+            strict_barcode_qc=strict_barcode_qc,
         )
         ds.align_meta = meta  # type: ignore[attr-defined]
         ds.provenance = meta["provenance"]

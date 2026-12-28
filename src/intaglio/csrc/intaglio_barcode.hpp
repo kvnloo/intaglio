@@ -587,53 +587,70 @@ inline BarcodeChemistry detect_barcode_chemistry(
         }
     }
 
-    // Phase 2: Non-10x positional-entropy combinatorial linker detection (e.g. PRJNA1245282 40-bp linkers)
+    // Phase 2: Non-10x positional-entropy combinatorial linker detection via exact 1D Otsu bimodal split
+    //          (retires fixed 0.35/1.25 bit cutoffs; requires >= 1.0 bit cluster separation = 2x alphabet ratio)
     if (best_len >= 20 && chem.pos_entropy.size() == static_cast<size_t>(best_len)) {
-        std::vector<VariableSpan> linkers;
-        int i = 0;
-        while (i < best_len) {
-            if (chem.pos_entropy[static_cast<size_t>(i)] < 0.35) {
-                int j = i + 1;
-                while (j < best_len && chem.pos_entropy[static_cast<size_t>(j)] < 0.35) ++j;
-                if (j - i >= 4) {
-                    linkers.push_back({i, j});
-                }
-                i = j;
-            } else {
-                ++i;
+        std::vector<double> hs = chem.pos_entropy;
+        std::sort(hs.begin(), hs.end());
+        double total_h = 0.0;
+        for (double v : hs) total_h += v;
+        double best_var_b = -1.0, best_thr = -1.0, best_mu0 = 0.0, best_mu1 = 0.0;
+        double sum0 = 0.0;
+        for (int s = 1; s < best_len; ++s) {
+            sum0 += hs[static_cast<size_t>(s - 1)];
+            if (hs[static_cast<size_t>(s)] - hs[static_cast<size_t>(s - 1)] <= 1e-9) continue;
+            const double w0 = static_cast<double>(s) / static_cast<double>(best_len);
+            const double w1 = 1.0 - w0;
+            const double mu0 = sum0 / static_cast<double>(s);
+            const double mu1 = (total_h - sum0) / static_cast<double>(best_len - s);
+            const double vb = w0 * w1 * (mu1 - mu0) * (mu1 - mu0);
+            if (vb > best_var_b) {
+                best_var_b = vb;
+                best_thr = 0.5 * (hs[static_cast<size_t>(s - 1)] + hs[static_cast<size_t>(s)]);
+                best_mu0 = mu0;
+                best_mu1 = mu1;
             }
         }
-        if (!linkers.empty()) {
-            std::vector<VariableSpan> vars;
-            int cur = 0;
-            int var_bp = 0;
-            double var_H_sum = 0.0;
-            for (const auto& lk : linkers) {
-                if (lk.start > cur) {
-                    vars.push_back({cur, lk.start});
-                    for (int p = cur; p < lk.start; ++p) {
-                        var_H_sum += chem.pos_entropy[static_cast<size_t>(p)];
-                        ++var_bp;
+        // Bimodal linker/barcode split iff high-entropy cluster exceeds low-entropy cluster by >= 1.0 bit (half of 2-bit DNA)
+        if (best_thr > 0.0 && (best_mu1 - best_mu0) >= 1.0) {
+            std::vector<VariableSpan> linkers;
+            int i = 0;
+            while (i < best_len) {
+                if (chem.pos_entropy[static_cast<size_t>(i)] < best_thr) {
+                    int j = i + 1;
+                    while (j < best_len && chem.pos_entropy[static_cast<size_t>(j)] < best_thr) ++j;
+                    if (j - i >= 4) {
+                        linkers.push_back({i, j});
                     }
-                }
-                cur = lk.end;
-            }
-            if (cur < best_len) {
-                vars.push_back({cur, best_len});
-                for (int p = cur; p < best_len; ++p) {
-                    var_H_sum += chem.pos_entropy[static_cast<size_t>(p)];
-                    ++var_bp;
+                    i = j;
+                } else {
+                    ++i;
                 }
             }
-            const double mean_var_H = (var_bp > 0) ? (var_H_sum / static_cast<double>(var_bp)) : 0.0;
-            if (var_bp >= 12 && mean_var_H >= 1.25) {
-                chem.kind = ChemistryKind::COMBINATORIAL_DELINKED;
-                chem.mode_name = "combinatorial_delinked";
-                chem.effective_bc_len = var_bp;
-                chem.var_spans = std::move(vars);
-                chem.linker_spans = std::move(linkers);
-                chem.is_truncated = false;
-                return chem;
+            if (!linkers.empty()) {
+                std::vector<VariableSpan> vars;
+                int cur = 0;
+                int var_bp = 0;
+                for (const auto& lk : linkers) {
+                    if (lk.start > cur) {
+                        vars.push_back({cur, lk.start});
+                        var_bp += (lk.start - cur);
+                    }
+                    cur = lk.end;
+                }
+                if (cur < best_len) {
+                    vars.push_back({cur, best_len});
+                    var_bp += (best_len - cur);
+                }
+                if (var_bp >= 12) {
+                    chem.kind = ChemistryKind::COMBINATORIAL_DELINKED;
+                    chem.mode_name = "combinatorial_delinked";
+                    chem.effective_bc_len = var_bp;
+                    chem.var_spans = std::move(vars);
+                    chem.linker_spans = std::move(linkers);
+                    chem.is_truncated = false;
+                    return chem;
+                }
             }
         }
     }

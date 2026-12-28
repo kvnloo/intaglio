@@ -201,6 +201,7 @@ char* intaglio_aligner_detect_roles(
         os << "{\"r1_idx\":" << roles.r1_idx
            << ",\"r2_idx\":" << roles.r2_idx
            << ",\"cb_idx\":" << roles.cb_idx
+           << ",\"sample_idx\":" << roles.sample_idx
            << ",\"reason\":\"" << intaglio_aligner::json_escape(roles.reason) << "\"}";
         return intaglio_aligner::dup_cstr(os.str());
     } catch (const std::exception& ex) {

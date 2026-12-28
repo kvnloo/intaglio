@@ -3470,6 +3470,17 @@ int32_t intaglio_bh_and_grenander_f32(
         const double e_blk = M * blks[bi].dp;
         const double rr = (e_blk < k_blk) ? (e_blk / k_blk) : 1.0;
         double pf_b = (e_blk > 0.0) ? std::min(1.0, M * intaglio_gammainc_p(k_blk, e_blk)) : 0.0;
+        // Pure alpha-derived BH prefix admissibility (zero hardcoded 0.5 cliff!):
+        // Inherit cumulative prefix scan bound iff cumulative prefix clears BH FDR (e_pre <= alpha * k_pre)
+        // AND block expected rate does not exceed 1 - alpha!
+        if (blks[bi].er > 0 && rr <= (1.0 - alpha)) {
+            const double k_pre = static_cast<double>(blks[bi].er);
+            const double e_pre = M * blks[bi].p_end;
+            if (e_pre <= alpha * k_pre) {
+                const double pf_pre = (e_pre > 0.0) ? std::min(1.0, M * intaglio_gammainc_p(k_pre, e_pre)) : 0.0;
+                if (pf_pre < pf_b) pf_b = pf_pre;
+            }
+        }
         for (size_t bj = bi + 1; bj < n_blks; ++bj) {
             const double k_sup = static_cast<double>(blks[bj].er - blks[bi].sr);
             double dp_sup = blks[bj].p_end - blks[bi].p_start;

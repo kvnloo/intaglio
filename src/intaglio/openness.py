@@ -290,7 +290,16 @@ class Survey:
         self.per_bin = _middle(np.array([0.5 * float(t.cuts[-1]) for t in self.tracks]) / bins, bins)          # fragments per bin
         self.typical = _middle(np.array([float(t.count.sum(dtype=np.int64)) for t in self.tracks]) / bins, bins)      # and per window
         self._learn_unevenness()
-        self.around = in_parallel(lambda i: self._surroundings(self.tracks[i]), len(self.tracks))
+        # Per-chromosome EB-shrunk typical rate (supports haploid chrX/chrY and aneuploid contigs while shrinking tiny scaffolds to self.typical!)
+        seen_from = self.typical / max(self.per_bin, 1e-12)
+        prior_frags = 10.0
+        self.chr_typical = np.array([
+            self.typical * (float(t.count.sum(dtype=np.int64)) / max(seen_from, 1e-12) + prior_frags)
+            / (self.typical * float(t.count.size) / max(seen_from, 1e-12) + prior_frags)
+            for t in self.tracks
+        ], dtype=np.float64)
+        self.chr_level = self.chr_typical.copy()
+        self.around = in_parallel(lambda i: self._surroundings(self.tracks[i], float(self.chr_typical[i])), len(self.tracks))
         self.liked, self.exponent, self.scale, self.dispersion, self.shape, self.telling = None, 0.0, 1.0, 1.0, np.inf, None
         places, change = self._find(), np.inf
         while change > 0.01:                                         # what is open and what closed DNA holds are learned in turns
@@ -322,24 +331,24 @@ class Survey:
         rate = [self.per_bin * (n + self.even_far) / (self.per_bin * k + self.even_far) for n, k in zip(far, far_bins)]
         self.even_near = evenness(near, [np.repeat(r, 10)[:k.size] * k for r, k in zip(rate, near_bins)])
 
-    def _surroundings(self, track: Track) -> np.ndarray:
+    def _surroundings(self, track: Track, base_typical: Optional[float] = None) -> np.ndarray:
         """Fragments each window would hold if it were like the windows around it that share no bin with it; NaN if these hold none within 10 kb.
 
-        The rate within 10 kb is drawn towards the rate within 100 kb, and that one towards the genome's, each as far
-        as its own count is uncertain.
+        The rate within 10 kb is drawn towards the rate within 100 kb, and that one towards the chromosome's EB rate,
+        each as far as its own count is uncertain.
         """
         total, place = _running_sum(track.count), np.arange(track.count.size + 1)
         own, own_windows = _window_sum(total, 2 * self.reach), _window_sum(place, 2 * self.reach)
         seen_from = self.typical / self.per_bin                      # windows that see a fragment, on average
-        rate = np.full(track.count.size, self.typical)
+        rate = np.full(track.count.size, self.typical if base_typical is None else base_typical)
         for reach, even in ((5 * NEAR_BINS, self.even_far), (NEAR_BINS // 2, self.even_near)):
             around, windows = (_window_sum(total, reach) - own) / seen_from, (_window_sum(place, reach) - own_windows) / seen_from
             rate *= (around + even) / (rate * windows + even)
         return np.where(around > 0, rate, np.nan).astype(np.float32)
 
     def _expected(self, i: int, bins: np.ndarray) -> np.ndarray:
-        """Fragments that closed windows would hold there: as many as their surroundings, or the genome on average if that is more, and more where the enzyme likes the sequence better."""
-        expected = np.fmax(self.around[i][bins].astype(np.float64), self.typical)
+        """Fragments that closed windows would hold there: as many as their surroundings, or the chromosome's EB baseline if that is more, and more where the enzyme likes the sequence better."""
+        expected = np.fmax(self.around[i][bins].astype(np.float64), float(self.chr_typical[i]))
         return expected if self.liked is None else expected * self.scale * np.exp(self.exponent * self.liked[i][bins].astype(np.float64))
 
     # ---- places ----
@@ -350,10 +359,12 @@ class Survey:
 
     def _runs(self, i: int) -> pd.DataFrame:
         """Runs of windows of one chromosome that chance does not explain."""
-        count, around = self.tracks[i].count, np.fmax(self.around[i], np.float32(self.typical))
+        chr_typ = float(self.chr_typical[i])
+        count, around = self.tracks[i].count, np.fmax(self.around[i], np.float32(chr_typ))
         centre = np.flatnonzero(count > around)
         n, mu = count[centre].astype(np.float64), around[centre].astype(np.float64)
-        return self._best_windows(i, centre[_chance(n, mu, self.dispersion) <= self.alpha])
+        disp_i = (1.0 + float(self.chr_level[i]) / self.shape) if self.shape < np.inf else self.dispersion
+        return self._best_windows(i, centre[_chance(n, mu, disp_i) <= self.alpha])
 
     def _best_windows(self, i: int, centre: np.ndarray) -> pd.DataFrame:
         """Places made of these bins, and what their best windows hold. The sequence has no say in their edges, only in which window is best."""
@@ -417,7 +428,7 @@ class Survey:
         """
         track, largest = self.tracks[i], int(BLOCKS[-1])
         size, cuts = track.count.size, np.pad(track.cuts.astype(np.int64), largest, mode="edge")
-        around = np.fmax(self.around[i].astype(np.float64), self.typical) * (self.per_bin / self.typical)
+        around = np.fmax(self.around[i].astype(np.float64), float(self.chr_typical[i])) * (self.per_bin / self.typical)
         density = (BLOCKS.size - 1) * math.log(2.0) - np.log1p(largest * around)
         for k, block in enumerate(BLOCKS.tolist()):
             def says(fragments: np.ndarray) -> np.ndarray:
@@ -465,9 +476,12 @@ class Survey:
         for what it is, rates that follow a Gamma distribution, and so knows how high the highest of them are.
         """
         expected = places["expected"].to_numpy(dtype=np.float64)
-        chance = _chance(count, expected, self.dispersion)
+        chr_typ = float(self.chr_typical[i])
+        chr_lvl = float(self.chr_level[i]) if self.shape < np.inf else self.typical
+        disp_i = (1.0 + chr_lvl / self.shape) if self.shape < np.inf else self.dispersion
+        chance = _chance(count, expected, disp_i)
         if self.shape < np.inf:
-            level = self.level * expected / np.fmax(self.around[i][places["best"].to_numpy()].astype(np.float64), self.typical)
+            level = chr_lvl * expected / np.fmax(self.around[i][places["best"].to_numpy()].astype(np.float64), chr_typ)
             chance = np.maximum(chance, betainc(count, self.shape, level / (level + self.shape)))
         return chance
 
@@ -525,6 +539,18 @@ class Survey:
         count, expected, _, times = _kinds_of_windows(np.concatenate(count), np.concatenate(expected) * held, np.zeros(int(windows.sum())))
         self.shape = _shape_of_scatter(count, expected, times)
         self.dispersion = 1.0 + self.level / self.shape
+        # Per-chromosome EB-shrunk closed level (scales baseline by chr_typical/typical so haploid chrX keeps its
+        # true 0.5x closed level even when peak-free autosomes push far -> self.bins and exclude chrX from away!)
+        chr_base_lvl = self.level * (self.chr_typical / max(self.typical, 1e-12))
+        self.chr_level = chr_base_lvl.copy()
+        prior_w_cl = 10.0
+        chr_cnt = np.zeros(len(self.tracks), dtype=np.float64)
+        chr_win = np.zeros(len(self.tracks), dtype=np.float64)
+        for i_c, c_bins in closed:
+            chr_cnt[i_c] += float(self.tracks[i_c].count[c_bins].sum(dtype=np.int64))
+            chr_win[i_c] += float(c_bins.size)
+        has_cl = chr_win > 0.0
+        self.chr_level[has_cl] = (chr_cnt[has_cl] + prior_w_cl * chr_base_lvl[has_cl]) / (chr_win[has_cl] + prior_w_cl)
         self._learn_lengths(own, plain)
 
     def _learn_lengths(self, dense: List[pd.DataFrame], closed: List[np.ndarray]) -> None:
