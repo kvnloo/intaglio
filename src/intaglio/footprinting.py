@@ -12,7 +12,7 @@ import scipy.sparse as sp
 from scipy.stats import norm, t as student_t
 
 from ._native import get_native_lib
-from .differential import call_accessible_elements
+from .elements import call_accessible_elements
 from .fragments import ChromatinDataset, read_chrom_sequence, read_chrom_shard
 from .io import MotifPWM, compute_exact_pwm_threshold, recalibrate_motifs_for_gc
 from .openness import lies_within

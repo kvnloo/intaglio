@@ -1,733 +1,1111 @@
-"""Continuous multi-scale peak-free differential accessibility and one-sample accessible-element calling."""
+"""Where does chromatin differ between two groups of cells?
+
+A place is seen twice. The fragments of A and B tell its difference directly. And since A and B lie at different spots of the
+main axes along which cells of the sample vary, all cells together tell how the place changes on the way from one to the other.
+Some places stand still, some move along the axes, some have something of their own. How many of each, and how strongly, is
+learned from all places by likelihood. Units are what was sampled independently: donors, or cells if there is one donor.
+"""
+
 from __future__ import annotations
 
-import ctypes
-import threading
 import warnings
-from typing import List, Optional, Tuple
+from functools import cached_property
+from typing import Callable, List, NamedTuple, Optional, Tuple
 
-import os
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-from scipy.special import expit, gammainc, gammaincc
-from scipy.stats import norm
+from scipy.optimize import minimize_scalar
+from scipy.special import betainc, betaln, digamma, expit, gammainc, gammaincc, gammaln, log_expit, log_ndtr, ndtri, polygamma, stdtr, xlogy
 
-from ._native import _blas_lock_if_needed, _single_thread_blas, get_native_lib
-from .fragments import ChromatinDataset
-from .openness import BIN_BP, Survey, Track, in_parallel, pointers, window_reach
+from ._aj2_core import _make_csr_i64, _mm_f64, _require_lib, _transpose_csr
+from ._native import _single_thread_blas, get_native_lib
+from .elements import call_accessible_elements
+from .footprinting import _dedup_frags_96bit
+from .fragments import ChromatinDataset, _estimate_noise_variance_function, _try_fast_admit_csr, read_chrom_shard
+from .openness import in_parallel
 from .store import CompactChromatinStore
-from .tn5_bias import _BASE_LUT, GC_BINS, _build_gc_partition, _eval_stieltjes_deg2, tn5_cut_shifts
+
+DIFFERENCE_COLUMNS = ["chrom", "start", "end", "width_bp", "log2fc", "counts_a", "counts_b", "lfsr", "qvalue", "significant"]
+GRID = 8.0 * np.sinh(np.linspace(-6.5, 6.5, 121)) / np.sinh(6.5)     # log ratios, dense around 0
+AROUND = 8.0 * np.sinh(np.linspace(-4.2, 4.2, 37)) / np.sinh(4.2)    # the same, more even
+PIECE = 65536                                                        # cells of which the counts are turned to the order of the places at once
+BLOCK, SHORT, CLOSE = 16, 0.1, 1e-5                                  # the search for the axes: directions in a step; how much longer
+                                                                     # than noise one may be that it misses; how exact those found are
+TIMES = 2.0 ** (np.arange(17) / 2.0)                                 # how much more a place can scatter than the law of all places
+KNOTS = 8                                                            # of the curve over GC content, at most
+WIDTH = 0.25                                                         # spread of differences of about one size, as a share of it
 
 
-def _signed_binom_glr_vec(k: np.ndarray, m: np.ndarray, p0: np.ndarray) -> np.ndarray:
-    """Signed Binomial Generalized Likelihood Ratio: sign(k - m*p0) * sqrt(2 * GLR_Bin(k, m; p0))."""
-    k = np.asarray(k, dtype=np.float64)
-    m = np.asarray(m, dtype=np.float64)
-    p0 = np.clip(np.asarray(p0, dtype=np.float64), 1e-12, 1.0 - 1e-12)
-    valid = m > 0.0
-    mu = m * p0
-    p_hat = np.where(valid, np.clip(k / np.maximum(m, 1e-12), 0.0, 1.0), p0)
-    glr = np.zeros_like(m, dtype=np.float64)
-    m1 = valid & (k > 0.0)
-    glr[m1] += k[m1] * np.log(np.maximum(p_hat[m1], 1e-15) / p0[m1])
-    r = m - k
-    m2 = valid & (r > 0.0)
-    glr[m2] += r[m2] * np.log(np.maximum(1.0 - p_hat[m2], 1e-15) / (1.0 - p0[m2]))
-    glr = np.maximum(glr, 0.0)
-    z = np.sqrt(2.0 * glr)
-    return np.where(k >= mu, z, -z)
+# ---- small tools --------------------------------------------------------------------------------------------------------
 
 
-def _run_rw_scan_1d(
-    pref_A: np.ndarray,
-    pref_AB: np.ndarray,
-    pref_EA: np.ndarray,
-    pref_EAB: np.ndarray,
-    step_bp: float,
-    L_eff_bp: float,
-    min_w_bins: int,
-    max_w_bins: int,
-    screen_thresh: float = 0.0,
-    max_out: Optional[int] = None,
-    minimal_first: bool = False,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Run Rivera-Walther sparse continuous interval scan with Dumbgen-Spokoiny scale calibration.
+def _typical(like: Callable, weight: Callable) -> float:
+    """The log ratio at the typical fragment, by the true log ratios and not by those that chance has blurred.
 
-    When `max_out=None`, sizes the output buffer dynamically (up to 262,144 intervals/chrom) so dense contrasts are never silently truncated.
+    The law of the true ones over all places is found by maximum likelihood on a grid, the second time around the first result.
+    Then each place counts by its fragments at all log ratios that it may have. ``like(x)``: log likelihood of each place if its
+    log ratio is x. ``weight(x)``: how many fragments it then has in both groups, as geometric mean, so that it counts as much if
+    it is up as if it is down.
     """
-    n_bins = pref_A.size - 1
-    if n_bins < min_w_bins:
-        e_i = np.zeros(0, dtype=np.int32)
-        e_f = np.zeros(0, dtype=np.float64)
-        return e_i, e_i, e_f, e_f
-
-    cap_out = int(max_out) if max_out is not None else max(8192, min(n_bins // max(1, min_w_bins) + 1, 262144))
-
-    lib = get_native_lib()
-    if lib is not None:
-        pA = np.ascontiguousarray(pref_A, dtype=np.float64)
-        pAB = np.ascontiguousarray(pref_AB, dtype=np.float64)
-        pEA = np.ascontiguousarray(pref_EA, dtype=np.float64)
-        pEAB = np.ascontiguousarray(pref_EAB, dtype=np.float64)
-        out_s = np.empty(cap_out, dtype=np.int32)
-        out_e = np.empty(cap_out, dtype=np.int32)
-        out_t = np.empty(cap_out, dtype=np.float64)
-        out_z = np.empty(cap_out, dtype=np.float64)
-        n_hit = lib.intaglio_rivera_walther_scan(
-            pA.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            pAB.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            pEA.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            pEAB.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.c_int32(n_bins),
-            ctypes.c_double(step_bp),
-            ctypes.c_double(L_eff_bp),
-            ctypes.c_int32(min_w_bins),
-            ctypes.c_int32(max_w_bins),
-            ctypes.c_double(screen_thresh),
-            ctypes.c_int32(cap_out),
-            ctypes.c_int32(1 if minimal_first else 0),
-            out_s.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            out_e.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            out_t.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            out_z.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        )
-        return out_s[:n_hit], out_e[:n_hit], out_t[:n_hit], out_z[:n_hit]
-
-    cands = []
-    w = max(1, min_w_bins)
-    max_w = min(max_w_bins, n_bins)
-    while w <= max_w:
-        stride = max(1, w // 4)
-        pen = float(np.sqrt(2.0 * np.log(max(np.e, np.e * L_eff_bp / (w * step_bp)))))
-        starts = np.arange(0, n_bins - w + 1, stride, dtype=np.int32)
-        ends = starts + w
-        m = pref_AB[ends] - pref_AB[starts]
-        nz = m >= 3.0
-        if np.any(nz):
-            s_v, e_v, m_v = starts[nz], ends[nz], m[nz]
-            k_v = pref_A[e_v] - pref_A[s_v]
-            eA_v = pref_EA[e_v] - pref_EA[s_v]
-            eAB_v = pref_EAB[e_v] - pref_EAB[s_v]
-            p0_v = np.where(eAB_v > 1e-12, eA_v / np.maximum(eAB_v, 1e-12), 0.5)
-            z_v = _signed_binom_glr_vec(k_v, m_v, p0_v)
-            t_v = np.where(z_v >= 0.0, z_v - pen, z_v + pen)
-            hit = np.where(z_v >= 0.0, t_v >= screen_thresh, (-t_v) >= screen_thresh)
-            for sv, ev, tv, zv in zip(s_v[hit], e_v[hit], t_v[hit], z_v[hit]):
-                cands.append((int(sv), int(ev), float(tv), float(zv)))
-        nw = int(np.floor(w * 1.25 + 0.5))
-        w = max(w + 1, nw)
-
-    if minimal_first:
-        cands.sort(key=lambda x: (x[1] - x[0], -abs(x[2]), x[0]))
-    else:
-        cands.sort(key=lambda x: (-abs(x[2]), x[0], x[1]))
-    kept = []
-    for s, e, t_ms, gz in cands:
-        if len(kept) >= cap_out:
-            break
-        if any(s < ke and ks < e for ks, ke, _, _ in kept):
-            continue
-        kept.append((s, e, t_ms, gz))
-
-    if not kept:
-        e_i = np.zeros(0, dtype=np.int32)
-        e_f = np.zeros(0, dtype=np.float64)
-        return e_i, e_i, e_f, e_f
-    return (
-        np.array([x[0] for x in kept], dtype=np.int32),
-        np.array([x[1] for x in kept], dtype=np.int32),
-        np.array([x[2] for x in kept], dtype=np.float64),
-        np.array([x[3] for x in kept], dtype=np.float64),
-    )
+    centre = 0.0
+    for _ in range(2):
+        L, W = (np.column_stack(in_parallel(lambda i: f(centre + AROUND[i]), AROUND.size)) for f in (like, weight))
+        mass = (_posterior(L, _shares(L, first=AROUND.size // 2)) * W).sum(0)
+        below, above = (np.cumsum(m) - 0.5 * m for m in (mass, mass[::-1]))                          # from either end, so that A and B are treated alike
+        centre += 0.5 * float(np.interp(0.5 * mass.sum(), below, AROUND) + np.interp(0.5 * mass.sum(), above, AROUND[::-1]))
+    return centre
 
 
-def _pooled_permutation_qvalues(
-    obs_abs_scores: np.ndarray,
-    null_abs_scores: np.ndarray,
-    n_mirrors: int,
-    null_max_scores: Optional[np.ndarray] = None,
-    alpha: float = 0.05,
-) -> np.ndarray:
-    """Pooled label-permutation q-values with +1 finite-sample pseudo-count and Westfall-Young top-hit guard:
-      FDP_hat(t) = (1 + sum_{m=1}^M #{null_m >= t}) / (M * max(1, #{obs >= t})).
-    When `null_max_scores` is supplied and `M` has sufficient resolution (`1 / (M + 1) <= alpha`),
-    floors `q` by the exact global-null Westfall-Young p-value `(1 + sum_m 1[max_m >= s_o[0]]) / (M + 1)`
-    so `R = 2, V = 1` at `M = 20` cannot falsely reject the global null.
+def _level(k: np.ndarray, h: np.ndarray, weight: np.ndarray, odds: Callable, basis: np.ndarray, calm: np.ndarray, w: Optional[np.ndarray] = None) -> np.ndarray:
+    """Where the typical fragment lies: the combination of the columns of ``basis`` (log ratios of the rates) at which as much
+    weight is on places with more of A than expected as on places with less.
+
+    A place with counts k and h tells by its chance of fewer than k plus half that of just k. Where nothing differs this is 1/2
+    on average however few the counts, which a log ratio of counts is not. ``odds``: expected log odds of the counts at a log
+    ratio of the rates, and their slope. The sum of these chances is the slope of a convex function; Newton steps from ``w``, or
+    from the least squares of the log ratios, find its zero. ``calm``: slope of what decides where the data say nothing.
     """
-    n_obs = obs_abs_scores.size
-    if n_obs == 0:
-        return np.zeros(0, dtype=np.float64)
-    M = max(1, int(n_mirrors))
-    ord_o = np.argsort(obs_abs_scores, kind="stable")[::-1]
-    s_o = obs_abs_scores[ord_o]
-    s_n = np.sort(null_abs_scores)
-    idx_n = np.searchsorted(s_n, s_o, side="left")
-    v_sum = (s_n.size - idx_n).astype(np.float64)
-    ranks = np.arange(1, n_obs + 1, dtype=np.float64)
-    fdp = (1.0 + v_sum) / (float(M) * ranks)
-    q_sorted = np.minimum(1.0, np.minimum.accumulate(fdp[::-1])[::-1])
-    if null_max_scores is not None and null_max_scores.size == M and (1.0 / float(M + 1)) <= float(alpha):
-        p_wy_top = (1.0 + float(np.sum(null_max_scores >= s_o[0]))) / float(M + 1)
-        q_sorted = np.maximum(q_sorted, min(1.0, p_wy_top))
-    q_out = np.empty(n_obs, dtype=np.float64)
-    q_out[ord_o] = q_sorted
-    return q_out
+    parts = [slice(i, i + 20000) for i in range(0, k.size, 20000)]
 
+    def slopes(w: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        odds_all, slope_all = odds(basis @ w)
 
-# Backward-compatible alias
+        def of(part: int) -> Tuple[np.ndarray, np.ndarray]:
+            a, b, o, slope, v, B = (each[parts[part]] for each in (k, h, odds_all, slope_all, weight, basis))
+            x, y, p, in_a, in_b = np.maximum(a, 1e-12), np.maximum(b, 1e-12), expit(o), log_expit(o), log_expit(-o)
+            tail = 0.5 * (betainc(x, b + 1.0, p) + betainc(a + 1.0, y, p)) - 0.5
+            just = np.exp(x * in_a + (b + 1.0) * in_b - betaln(x, b + 1.0)) + np.exp((a + 1.0) * in_a + y * in_b - betaln(a + 1.0, y))
+            return B.T @ (v * tail), (B * (v * 0.5 * slope * just)[:, None]).T @ B
+        down, bend = zip(*in_parallel(of, len(parts)))
+        return sum(down) + calm @ w, sum(bend) + calm
 
-
-def _with_blas_lock(fn):
-    def _wrapped(*args, **kwargs):
-        with _blas_lock_if_needed():
-            return fn(*args, **kwargs)
-    return _wrapped
-
-
-@_with_blas_lock
-def _fit_conditional_gc_p0(
-    cnt_A: np.ndarray,
-    cnt_B: np.ndarray,
-    tot_A_n: float,
-    tot_B_n: float,
-    bg_leaf_w: np.ndarray,
-    P_leaf: np.ndarray,
-    n_gcb: int,
-    base_logit: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Conditional Binomial logistic IRLS for group-A vs group-B smooth GC log-odds (with optional per-leaf offset)."""
-    n_leaves = cnt_A.size
-    p0_global = float(np.clip(tot_A_n / max(tot_A_n + tot_B_n, 1e-12), 1e-12, 1.0 - 1e-12))
-    off_arr = np.asarray(base_logit, dtype=np.float64) if base_logit is not None else np.full(n_leaves, np.log(p0_global / (1.0 - p0_global)), dtype=np.float64)
-    if n_gcb <= 1:
-        p0_leaf = np.clip(1.0 / (1.0 + np.exp(-np.clip(off_arr, -15.0, 15.0))), 1e-12, 1.0 - 1e-12)
-        return p0_leaf, np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64)
-
-    w_m = (cnt_A + cnt_B) * bg_leaf_w
-    w_k = cnt_A * bg_leaf_w
-    D = P_leaf.shape[1]
-    X_des = np.column_stack([np.ones(n_leaves, dtype=np.float64), P_leaf])
-    beta = np.zeros(D + 1, dtype=np.float64)
-    eye_p = 1e-6 * np.eye(D + 1)
-    for _ in range(15):
-        eta_lin = np.clip(off_arr + X_des @ beta, -15.0, 15.0)
-        p_hat = 1.0 / (1.0 + np.exp(-eta_lin))
-        grad = X_des.T @ (w_k - w_m * p_hat)
-        W_irls = w_m * p_hat * (1.0 - p_hat)
-        H = (X_des.T * W_irls) @ X_des + eye_p
-        step = np.linalg.solve(H, grad)
-        beta += step
-        if float(np.max(np.abs(step))) < 1e-7:
+    plain = (basis * weight[:, None]).T @ basis
+    if w is None:
+        w = np.linalg.lstsq(plain + calm, basis.T @ (weight * (np.log((k + 0.5) / (h + 0.5)) - odds(np.zeros(k.size))[0])), rcond=1e-12)[0]
+    down, bend = slopes(w)
+    for _ in range(100):
+        step = np.linalg.lstsq(bend + 1e-3 * plain, down, rcond=1e-12)[0]      # damped, for places that show all their cells and tell nothing
+        ahead, size = step @ down, 1.0
+        if ahead < 1e-8 * weight.sum():                                # what is left to gain
             break
-    p0_leaf = np.clip(1.0 / (1.0 + np.exp(-np.clip(off_arr + X_des @ beta, -15.0, 15.0))), 1e-12, 1.0 - 1e-12)
-    log_ratio = (P_leaf @ beta[1:]) + beta[0]
-    half_lr = np.clip(0.5 * log_ratio, -6.0, 6.0)
-    return p0_leaf, np.exp(half_lr), np.exp(-half_lr)
+        while True:
+            after = slopes(w - size * step)
+            if step @ after[0] > -0.5 * ahead or size < 1e-6:              # not far beyond the zero
+                break
+            size *= 0.5
+        w, (down, bend) = w - size * step, after
+    return w
 
 
-def _solve_1d_armijo_offset(
-    logit0_v: np.ndarray,
-    m_v: np.ndarray,
-    k_v: np.ndarray,
-    eps_reg: float = 1e-6,
-) -> float:
-    """Exact 1D Armijo-backtracking damped Newton for donor offset balancing sum(m * expit(logit0 + dl)) = sum(k)."""
-    tot_m = float(np.sum(m_v))
-    tot_k = float(np.sum(k_v))
-    if tot_m <= 0.0:
-        return 0.0
-    def _nll(dl: float) -> float:
-        et = logit0_v + dl
-        return float(np.sum(m_v * np.logaddexp(0.0, et))) - tot_k * dl + 0.5 * eps_reg * dl * dl
-    dl = 0.0
-    cur = _nll(dl)
+def _spline(x: np.ndarray, at: np.ndarray) -> np.ndarray:
+    """Natural cubic splines with knots ``at`` (ascending), evaluated at x; the first is a constant."""
+    if at.size == 1:
+        return np.ones((x.size, 1))
+    at, x = (at - at[0]) / (at[-1] - at[0]), (x - at[0]) / (at[-1] - at[0])
+    cube = [(np.maximum(x - t, 0.0) ** 3 - np.maximum(x - 1.0, 0.0) ** 3) / (1.0 - t) for t in at[:-1]]
+    return np.column_stack([np.ones(x.size), x, *(c - cube[-1] for c in cube[:-1])])
+
+
+def _curve(x: np.ndarray, top: np.ndarray, bottom: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
+    """The ratio of the sums of ``top`` and of ``bottom`` along x: of groups of places that each hold the same share of ``bottom`` or a
+    little more, at most as many as the cube root of the number of places, with straight lines between them. From one group to the
+    next it moves as a random walk does, with steps of the size that makes the ratios seen most likely, so where they are noisy, the
+    neighbours decide. How noisy a ratio is, its places tell: by how far it moves if one of them is left out. Places with the same x
+    stay together, so that their order does not matter."""
+    x = np.round(x, 9)                                                 # equal but for the rounding of sums is equal
+    order, held, edges, reached = np.argsort(x, kind="stable"), np.maximum(bottom, 0.0), [], 0.0
+    if not held.any():
+        return lambda new: np.zeros(new.size)
+    along, so_far = x[order], np.cumsum(held[order])
+    share = so_far[-1] / np.ceil(x.size ** (1.0 / 3.0)) * (1.0 - 1e-9)
+    while so_far[-1] - reached >= 2.0 * share:
+        edges.append(along[np.searchsorted(so_far, reached + share)])
+        reached = so_far[np.searchsorted(along, edges[-1], side="right") - 1]
+    group = np.searchsorted(edges, x, side="left")
+    total = lambda v: np.bincount(group, v, len(edges) + 1)
+    whole, weight = total(bottom), total(held)
+    others = whole[group] - bottom                                     # of the group without this place
+    tells = (total(others <= 0) == 0) & (whole > 0)
+    if not tells.any():                                                # one place holds nearly all
+        return lambda new: np.full(new.size, top.sum() / bottom.sum() if bottom.sum() > 0 else 0.0)
+    value, at = (total(v) / np.where(tells, w, 1.0) for v, w in ((top, whole), (x * held, weight)))
+    noise = total(np.divide(top - value[group] * bottom, others, out=np.zeros(x.size), where=tells[group]) ** 2)
+    value, at, noise = value[tells], at[tells], np.maximum(noise, 1e-12 * noise.max() + 1e-300)[tells]
+    # Forth along the groups for all sizes of the steps at once, then back for the most likely one.
+    step = np.median(noise) / ((at[-1] - at[0]) or 1.0) * 2.0 ** np.arange(-10, 40)
+    mean, unsure, like, way = np.full(step.size, value[0]), np.full(step.size, noise[0]), np.zeros(step.size), []
+    for i in range(1, at.size):
+        ahead = unsure + step * (at[i] - at[i - 1])
+        way.append((mean, unsure / ahead))
+        off, spread = value[i] - mean, ahead + noise[i]
+        like -= 0.5 * (np.log(spread) + off ** 2 / spread)
+        mean, unsure = mean + ahead / spread * off, ahead * noise[i] / spread
+    best = int(np.argmax(like))
+    curve = [mean[best]]
+    for mean, back in way[::-1]:
+        curve.append(mean[best] + back[best] * (curve[-1] - mean[best]))
+    return lambda new: np.interp(new, at, curve[::-1])
+
+
+def _shares(like: np.ndarray, gain: float = 0.01, first: int = 0) -> np.ndarray:
+    """Shares of the kinds (columns) by maximum likelihood, from the log likelihood of each place under each kind.
+
+    An interior point method: it ends when no other shares could gain more than ``gain`` over all places together. One more
+    place of kind ``first`` decides where the data say nothing.
+    """
+    G = np.vstack([np.exp(like - like.max(1, keepdims=True)), np.eye(1, like.shape[1], first)])
+    (n, kinds), S = G.shape, np.empty_like(G)
+    w, z = np.full(kinds, 1.0 / kinds), np.ones(kinds)                # least of sum(w) - mean(log(G w)); z: its multipliers
+    for _ in range(200):
+        np.divide(G, (G @ w)[:, None], out=S)
+        slope, gap = 1.0 - S.mean(0), w @ z
+        if n * max(gap, np.abs(slope - z).max()) < gain:
+            break
+        aim = 0.1 * gap / kinds
+        dw = np.linalg.solve(S.T @ S / n + np.diag(z / w), aim / w - slope)
+        dz = aim / w - z - z / w * dw
+        w, z = (v + min(1.0, 0.99 / max(np.max(-dv / v), 1e-9)) * dv for v, dv in ((w, dw), (z, dz)))
+    return w / w.sum()
+
+
+def _fair(less: np.ndarray, times: np.ndarray) -> np.ndarray:
+    """Log likelihood that is less than the best by ``less`` if the counts scatter as usual. How many times more they do is known
+    from few units, so all TIMES count, each as likely as ``times`` says for the place (in rows)."""
+    less, usual = np.maximum(less, 0.0), times @ TIMES
+    usual = usual if less.ndim == 1 else usual[:, None]
+    total = np.zeros_like(less)
+    for t, share in zip(TIMES, times.T):
+        total += (share if less.ndim == 1 else share[:, None]) * np.sqrt(usual / t) * np.exp(-less * usual / t)
+    return np.log(np.maximum(total, 1e-300))
+
+
+def _posterior(like: np.ndarray, shares: np.ndarray) -> np.ndarray:
+    P = np.exp(like - like.max(1, keepdims=True)) * shares
+    return P / P.sum(1, keepdims=True)
+
+
+# ---- the two groups and their units -------------------------------------------------------------------------------------
+
+
+class Sample:
+    """The counts of all cells, in both orders, so that sums over the cells and sums over the places are equally fast. The second
+    order is in pieces of cells, so that what a sum takes of each cell of a piece fits into the fast memory of a processor."""
+
+    def __init__(self, counts: sp.csr_matrix):
+        self.lib = _require_lib()
+        data, places, at = (x.astype(kind, copy=False) for x, kind in ((counts.data, np.float32), (counts.indices, np.int32), (counts.indptr, np.int64)))
+        self.by_cell, self.by_place = _make_csr_i64(data, places, at, counts.shape), []
+        for start in range(0, counts.shape[0], PIECE):
+            cells = slice(start, min(start + PIECE, counts.shape[0]))
+            part, ends = slice(at[cells.start], at[cells.stop]), at[cells.start : cells.stop + 1]
+            piece = _make_csr_i64(data[part], places[part], ends - ends[0], (cells.stop - cells.start, counts.shape[1]))
+            self.by_place.append((cells, _transpose_csr(self.lib, piece)))
+
+    def over_cells(self, weight: np.ndarray) -> np.ndarray:
+        """For each place, the sum over the cells of their counts, weighted in each of these ways (columns)."""
+        weight = weight.reshape(self.by_cell.shape[0], -1)
+        return sum(_mm_f64(self.lib, M, weight[cells]) for cells, M in self.by_place)
+
+    def over_places(self, weight: np.ndarray) -> np.ndarray:
+        return _mm_f64(self.lib, self.by_cell, weight.reshape(self.by_cell.shape[1], -1))
+
+    def squares(self, weight: np.ndarray) -> np.ndarray:
+        """For each place, the sum over the cells of the squares of their counts, weighted in this way."""
+        def of(block: int) -> np.ndarray:
+            total = 0.0
+            for cells, M in self.by_place:
+                at = M.indptr[4096 * block : 4096 * (block + 1) + 1]
+                part = slice(at[0], at[-1])
+                total = total + sp.csr_matrix((M.data[part].astype(np.float64) ** 2, M.indices[part], at - at[0]), shape=(at.size - 1, M.shape[1])) @ weight[cells]
+            return total
+
+        return np.concatenate(in_parallel(of, -(-self.by_cell.shape[1] // 4096)))
+
+
+class Group:
+    """One of the two groups: counts of its units at each place, weighted such that chance moves their sum as it moves a plain sum."""
+
+    def __init__(self, sample: Sample, cells: np.ndarray, depth: np.ndarray, unit: np.ndarray, weight: np.ndarray):
+        """cells: its rows of the sample. depth, unit: of each of these. weight: of each unit, 0 for those without cells here."""
+        self.sample, self.cells, self.units = sample, cells, np.flatnonzero(weight > 0)
+        self.of_unit = np.searchsorted(self.units, unit)
+        w, of_cell, depth = weight[self.units] / weight[self.units].sum(), depth, np.bincount(self.of_unit, depth)
+        self.weight, self.total = w, 1.0 / np.sum(w ** 2 / depth)
+        self.factor, self.depth = w * self.total / depth, w * self.total
+        s = [np.sum(w ** i) for i in range(6)]
+        self.s2, left = s[2], s[2] - 2.0 * s[3] + s[2] ** 2              # what units that differ by themselves add to the variance of their mean, and to squares around it
+        self.left, self.by_unit = max(left, 1e-15), s[2] / max(left, 1e-15)
+        # Degrees of freedom of such squares: n - 1 for n units alike, fewer if some weigh more, down to one.
+        freedom = left ** 2 / max(s[4] - 4.0 * s[5] + 4.0 * s[2] * s[4] + 2.0 * s[3] ** 2 - 4.0 * s[2] ** 2 * s[3] + s[2] ** 4, 1e-300)
+        self.freedom = float(np.clip(freedom, 1.0, max(w.size - 1.0, 1.0)))
+        # Squares of the units around the mean of the group; those of the cells around the mean of their unit, and what of them
+        # Poisson counts let expect. A cell that is a unit by itself has none.
+        share = of_cell / depth[self.of_unit]
+        alone = 1.0 - np.bincount(self.of_unit, share ** 2)
+        self.count, of_depth, self.within_due = self.sums(np.ones(w.size), self.depth, self.factor * alone)
+        squares = sample.squares(self.in_sample(self.factor[self.of_unit] ** 2))
+        self.within = np.zeros(squares.size)
+        if w.size < cells.size:
+            column, each = lambda M: np.asarray(M.sum(0), dtype=np.float64).ravel(), self.each.multiply(self.each)
+            self.within = squares - 2.0 * column(self.each.multiply(self.of_units(share * self.factor[self.of_unit]))) + column(sp.diags(1.0 - alone) @ each)
+            squares = column(each)
+        rate = self.count / self.total
+        self.squares = squares - 2.0 * rate * of_depth + rate ** 2 * np.sum(self.depth ** 2)
+
+    def in_sample(self, of_cells: np.ndarray) -> np.ndarray:
+        """These values of its cells, and 0 for all others."""
+        full = np.zeros(self.sample.by_cell.shape[0])
+        full[self.cells] = of_cells
+        return full
+
+    def of_units(self, weight: np.ndarray) -> sp.csr_matrix:
+        """Counts of its units at each place, each cell times its ``weight``."""
+        return (sp.csr_matrix((weight, (self.of_unit, self.cells)), shape=(self.units.size, self.sample.by_cell.shape[0])) @ self.sample.by_cell).tocsr()
+
+    @cached_property
+    def each(self) -> sp.csr_matrix:
+        return self.of_units(self.factor[self.of_unit])
+
+    def sums(self, *weights: np.ndarray) -> np.ndarray:
+        """The sum of ``each`` over the units, weighted in each of these ways."""
+        return self.sample.over_cells(np.column_stack([self.in_sample((w * self.factor)[self.of_unit]) for w in weights])).T
+
+
+def _weights(depth_a: np.ndarray, depth_b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Weights of the units after Mantel and Haenszel: a unit with cells in both groups is compared with itself, all others together."""
+    both = (depth_a > 0) & (depth_b > 0)
+    a, b = depth_a[~both].sum(), depth_b[~both].sum()
+    own = np.where(both, depth_a * depth_b / np.maximum(depth_a + depth_b, 1e-300), 0.0)
+    rest = a * b / max(a + b, 1e-300)
+    return np.where(both, own, depth_a * rest / max(a, 1e-300)), np.where(both, own, depth_b * rest / max(b, 1e-300))
+
+
+def _overlap(a: Group, b: Group) -> float:
+    """1 if A and B come from the same units in the same shares, 0 if they have none in common."""
+    _, ia, ib = np.intersect1d(a.units, b.units, return_indices=True)
+    return float(a.weight[ia] @ b.weight[ib]) / np.sqrt(a.s2 * b.s2)
+
+
+class Counting:
+    """What the counts of A and B show of their rates. No cell shows more than ``cap``, the largest count in the data. Where that
+    binds, as in matrices of 0 and 1, deep cells show less than their share, and counts scatter less than Poisson counts.
+
+    ``cells``: depth of each cell of A and of B, and the factor of its counts.
+    """
+
+    def __init__(self, cells: List[Tuple[np.ndarray, np.ndarray]], cap: float):
+        depth, weight, second = [], [], []
+        for d, w in cells:                                             # cells of similar depth together
+            parts = np.array_split(np.argsort(d, kind="stable"), min(d.size, 32))
+            depth.append(np.array([d[i].mean() for i in parts]))
+            weight.append(np.array([w[i].sum() for i in parts]))
+            second.append(np.array([(w[i] ** 2).sum() for i in parts]))
+        lowest = 0.5 / sum(w @ d for w, d in zip(weight, depth))
+        highest = 50.0 * cap / min(d[d > 0].min() for d in depth) * np.exp(0.5 * GRID[-1])       # where all cells show the cap
+        rate = np.geomspace(lowest * np.exp(-0.5 * GRID[-1]), max(highest, 2.0 * lowest), 400)
+        self.most = cap * sum(w.sum() for w in weight)
+        self.at, self.total = np.linspace(-GRID[-1], GRID[-1], 65), np.linspace(self.fill(0.5), self.fill(self.most), 400)
+        self.table, self.bend = np.empty((2, self.at.size, self.total.size))          # by the log ratio of the rates and by the total count
+        self.scatter = np.empty((2, *self.table.shape))
+        for i, shift in enumerate(self.at):
+            x = [d[:, None] * rate * np.exp(s * shift) for d, s in zip(depth, (0.5, -0.5))]
+            mean, square = ([self.seen(v, cap, power) for v in x] for power in (1, 2))
+            A, B = (np.maximum(w @ m, 1e-300) for w, m in zip(weight, mean))
+            total = self.fill(A + B)
+            self.table[i] = np.interp(self.total, total, np.log(A / B))
+            # If the rates vary among cells, more counts are cut. The same total count then comes from higher rates. For the log ratio of
+            # the counts, both together make half the variance of the rates times this.
+            lost = [w @ np.exp(xlogy(cap + 1.0, v) - v - gammaln(cap)) for w, v in zip(weight, x)]
+            gain = [w @ (v * gammaincc(cap, v)) for w, v in zip(weight, x)]
+            higher = sum(lost) / np.maximum(sum(gain), 1e-300)
+            self.bend[i] = np.interp(self.total, total, (gain[0] * higher - lost[0]) / A - (gain[1] * higher - lost[1]) / B)
+            for g, (w, m, s) in enumerate(zip(second, mean, square)):
+                self.scatter[g, i] = np.interp(self.total, total, np.clip(w @ (s - m ** 2) / np.maximum(w @ m, 1e-300), 1e-6, None))
+
+    def fill(self, count: np.ndarray) -> np.ndarray:
+        """Total counts on a scale that is even in the logarithm of the rate, from no count to all that the cells can show."""
+        return np.log(-np.log1p(-np.clip(count / self.most, 1e-300, 1.0 - 1e-9)))
+
+    @staticmethod
+    def seen(x: np.ndarray, cap: float, power: int = 1) -> np.ndarray:
+        """Mean, or mean square, of a Poisson count of mean x that is cut at cap."""
+        x = np.maximum(x, 1e-300)
+        below = x * gammaincc(cap - 1.0, x) if cap > 1.0 else 0.0 * x
+        if power == 2:
+            below = below + (x ** 2 * gammaincc(cap - 2.0, x) if cap > 2.0 else 0.0 * x)
+        return below + cap ** power * gammainc(cap, x)
+
+    def odds(self, count: np.ndarray, shift: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Log ratio of the counts at places with this total count, if the log ratio of the rates is ``shift``; and its slope."""
+        value, step = self.look_up(self.table, count, shift)
+        return value, np.maximum(step, 0.0) / (self.at[1] - self.at[0])
+
+    def chance(self, count: np.ndarray, shift: np.ndarray) -> np.ndarray:
+        """How many times as much as Poisson counts those of A and of B then scatter by chance alone. No count is surer than by one."""
+        least = 1.0 / np.maximum(count, 1.0)
+        return np.stack([np.maximum(self.look_up(s, count, shift)[0], least) for s in self.scatter])
+
+    def look_up(self, table: np.ndarray, count: np.ndarray, shift: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        i = np.clip((shift - self.at[0]) / (self.at[1] - self.at[0]), 0.0, self.at.size - 1.001)
+        j = np.clip((self.fill(count) - self.total[0]) / (self.total[1] - self.total[0]), 0.0, self.total.size - 1.001)
+        a, b = i.astype(np.int64), j.astype(np.int64)
+        low, high = (table[a + s, b] * (1.0 - j + b) + table[a + s, b + 1] * (j - b) for s in (0, 1))
+        return low + (i - a) * (high - low), high - low
+
+
+def _cap(counts: sp.csr_matrix) -> float:
+    """The count at which the data are cut, as matrices of 0 and 1 are at 1: less than half as many counts go beyond it as those that
+    reach it let expect. A few may do so all the same. Counts that come in clumps of any size, as cuts in pairs, always keep more
+    than half. If the data are not cut, the largest count."""
+    depth, total = (np.asarray(counts.sum(axis), dtype=np.float64).ravel() for axis in (1, 0))
+    classes = []                                                       # cells of about the same depth, and places of about the same rate
+    for x in (depth, total):
+        edges = np.unique(np.quantile(x[x > 0], np.linspace(0.0, 1.0, 65)[1:-1]))
+        at = np.searchsorted(edges, x, side="right")
+        classes.append((at, np.bincount(at, x, edges.size + 1) / np.maximum(np.bincount(at, x > 0, edges.size + 1), 1.0)))
+    (of_cell, depths), (of_place, totals) = classes
+    levels, groups = 257, depths.size * totals.size                    # nothing is cut higher than this
+    blocks = np.unique(np.searchsorted(counts.indptr, np.arange(0, counts.nnz + 4_000_000, 4_000_000)).clip(0, counts.shape[0]))
+
+    def of(block: int) -> np.ndarray:
+        first, last = blocks[block], blocks[block + 1]
+        part = slice(counts.indptr[first], counts.indptr[last])
+        group = np.repeat(of_cell[first:last], np.diff(counts.indptr[first : last + 1])) * totals.size + of_place[counts.indices[part]]
+        return np.bincount(np.minimum(counts.data[part], levels - 1).astype(np.int64) * groups + group, minlength=levels * groups)
+    many = sum(in_parallel(of, blocks.size - 1)).reshape(levels, groups)
+    reach = np.cumsum(many[::-1], axis=0)[::-1]                        # how many counts are at least this large
+    mean = np.outer(depths, totals).ravel() / depth.sum()
+    for size in range(1, levels - 1):
+        at_least = gammainc(size, mean)
+        beyond = np.where(at_least > 0, gammainc(size + 1, mean) / np.maximum(at_least, 1e-300), mean / (size + 1))
+        if reach[size + 1].sum() < 0.5 * (reach[size] @ beyond):
+            return float(size)
+    return float(counts.data.max(initial=1.0))
+
+
+def _depth(of_cells: np.ndarray, of_places: np.ndarray, cap: float) -> np.ndarray:
+    """The depth of cells, told by the sums of their counts and of the places. No count exceeds ``cap``, so that deep cells show less
+    than their share and the sum of their counts falls short of their depth: that is where the places, each at the rate that
+    explains its sum, show the sum of the cell. Where no count comes near the cap, it is just this sum."""
+    depth, rate = of_cells.astype(np.float64), of_places / max(of_places.sum(), 1e-300)
+    cells, places = depth > 0, rate > 0
+    if not cells.any():
+        return depth
+
+    def shown(x: np.ndarray, others: np.ndarray) -> np.ndarray:        # the share of x * others that is seen
+        parts = np.array_split(np.sort(others), min(others.size, 256))
+        size, other = np.array([p.size for p in parts]), np.array([p.mean() for p in parts])
+        grid = np.geomspace(x.min(), x.max(), 256)
+        return np.interp(np.log(x), np.log(grid), Counting.seen(grid[:, None] * other, cap) @ size / (grid * (size @ other)))
+
     for _ in range(50):
-        p = expit(logit0_v + dl)
-        g = tot_k - float(np.sum(m_v * p)) - eps_reg * dl
-        if abs(g) <= 1e-7 * (1.0 + tot_m):
+        rate[places] = of_places[places] / shown(rate[places], depth[cells])
+        rate /= rate.sum()
+        before, depth[cells] = depth[cells], of_cells[cells] / shown(depth[cells], rate[places])
+        if np.abs(np.log(depth[cells] / before)).max() < 1e-4:
             break
-        h = float(np.sum(m_v * p * (1.0 - p))) + eps_reg
-        step = g / h
-        dir_d = -g * step
-        if dir_d >= 0.0:
-            break
-        a_ls = 1.0
-        acc = False
-        for _ls in range(30):
-            cand = dl + a_ls * step
-            c_nll = _nll(cand)
-            if c_nll <= cur + 1e-4 * a_ls * dir_d:
-                dl = cand
-                cur = c_nll
-                acc = True
-                break
-            a_ls *= 0.5
-        if not acc or abs(a_ls * step) <= 1e-8 * (1.0 + abs(dl)):
-            break
-    return float(dl)
+    return depth
 
 
-@_with_blas_lock
-def _solve_censored_gc_block(
-    l_base_b: np.ndarray,
-    c_bin: np.ndarray,
-    eta_gc_b: np.ndarray,
-    wA_tot: np.ndarray,
-    wB_tot: np.ndarray,
-    target_b: np.ndarray,
-    cap_C: int,
-    w_dA_T: np.ndarray,
-    w_dB_T: np.ndarray,
-    need_jac: bool = False,
-) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
-    """Solve per-leaf censored rates on one bounded leaf block and project directly to (n_blk, n_donors).
+def _scatter(a: Group, b: Group, rate: np.ndarray, capped: np.ndarray, odds: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """How many times more than Poisson counts those of A and B vary at each place: in all, and by chance alone, as cells of one unit
+    do; the variance that is left, by which the units differ, for the logarithms of both rates; how likely each of TIMES is, by
+    which the place scatters more than usual; and the degrees of freedom of a difference between the groups.
 
-    Memory is O(n_blk * n_bins) (~4 MiB for n_blk=16,384, n_bins=32) instead of O(n_leaves * n_bins),
-    and inner Newton updates only unconverged rows so unsaturated bins finish in 1 step!
+    What counts is the scatter of the log ratio: what a unit adds to both groups alike does not disturb their comparison. Places of
+    the same openness together tell the law; the units at the place then tell whether it scatters more. If A and B are alike, a count
+    lies in A at these log ``odds``, and counts vary ``capped`` times as much as Poisson counts by chance.
     """
-    n_blk = l_base_b.size
-    half_e = 0.5 * eta_gc_b
-    hA = np.exp(np.minimum(half_e, 40.0))
-    hB = np.exp(np.minimum(-half_e, 40.0))
-    nA_s = float(np.sum(wA_tot)); nB_s = float(np.sum(wB_tot))
-    mix_h = np.maximum((nA_s * hA + nB_s * hB) / max(nA_s + nB_s, 1e-12), 1e-12)
-    l_t = np.maximum(l_base_b / mix_h, 1e-12)
+    _, ia, ib = np.intersect1d(a.units, b.units, return_indices=True)
+    alike, seen = _overlap(a, b), rate > 0
+    both = lambda f, va, vb: 1.0 / (f ** 2 / va + (1.0 - f) ** 2 / vb + 2.0 * alike * f * (1.0 - f) / np.sqrt(va * vb))
+    column = lambda M: np.asarray(M.sum(0), dtype=np.float64).ravel()
+    s2, left, total, free = (np.array([[x], [y]]) for x, y in ((a.s2, b.s2), (a.left, b.left), (a.total, b.total), (a.freedom, b.freedom)))
+    k, squares, size = np.stack([a.count, b.count]), np.stack([a.squares, b.squares]), total / total.sum()
+    c, shared = np.where(k > 0, k, 1.0), np.zeros(rate.size)
+    if ia.size:
+        A, B, w = a.each[ia], b.each[ib], a.weight[ia]
+        shared = column(A.multiply(B)) - (A.T @ w) * b.count - (B.T @ w) * a.count + (w @ w) * a.count * b.count
+        left_both = w @ w - 2.0 * np.sum(w ** 3) + (w @ w) ** 2        # what units that differ in both groups alike add to it, as a share of both counts
+    # What chance lets expect, for k and for the squares: linear in the counts, so on average it holds however much the units differ.
+    tell = [(g.factor, g.factor * (1.0 - 2.0 * g.weight + g.s2)) for g in (a, b)]
+    alone = [np.isin(g.units, h.units, invert=True).astype(np.float64) for g, h in ((a, b), (b, a))]          # units in one group only
+    of_k, due, of_alone = np.stack([g.sums(*t, v) for g, t, v in zip((a, b), tell, alone)], 1)
+    of_k, due = capped * of_k, capped * due
+    # At a single place, the counts of a unit with few cells tell little of what to expect of it. Its fragments in both groups tell
+    # more, and its depth if it is in one group only.
+    likely = [[own * ((v * g.weight) @ u) / max(v @ g.weight, 1e-300) for u in t] for g, t, v, own in zip((a, b), tell, alone, of_alone)]
+    if ia.size:
+        N = (sp.diags(1.0 / a.factor[ia]) @ A + sp.diags(1.0 / b.factor[ib]) @ B).tocsr()
+        unit, level = np.repeat(np.arange(ia.size), np.diff(N.indptr)), k / total + 1e-9 * rate
+        parts = [(g.depth[i] / g.factor[i])[unit] * v[N.indices] for (g, i), v in zip(((a, ia), (b, ib)), level)]
+        for (g, i), t, part, sums in zip(((a, ia), (b, ib)), tell, parts, likely):
+            its = N.data * part / (parts[0] + parts[1]) * g.factor[i][unit]
+            for j, u in enumerate(t):
+                sums[j] = sums[j] + np.bincount(N.indices, its * u[i][unit], minlength=rate.size)
+    chance, due_here = capped * np.where(k > 0, np.stack([v[0] for v in likely]) / c, 1.0), capped * np.stack([v[1] for v in likely])
+    tells = due_here > 1e-6 * chance * c                               # one unit alone tells nothing about scatter
 
-    def _eval_rows(lv, hAv, hBv):
-        muA = (lv * hAv)[:, None] * c_bin[None, :]
-        muB = (lv * hBv)[:, None] * c_bin[None, :]
-        if cap_C == 1:
-            eA = np.exp(-muA); gA = 1.0 - eA; dgA = eA
-            eB = np.exp(-muB); gB = 1.0 - eB; dgB = eB
-        else:
-            gA, dgA = _censored_poisson_g_dg(muA, cap_C)
-            gB, dgB = _censored_poisson_g_dg(muB, cap_C)
-        return muA, muB, gA, dgA, gB, dgB
+    # Places of the same openness together. Those with few counts or none count, too: only those with more would tell of less scatter
+    # than there is, as a chance clump of counts makes a place seem open.
+    by_chance, by_units, by_both = np.ones(rate.size), np.zeros(rate.size), np.zeros(rate.size)
+    if due.any():
+        at, per = np.log(np.maximum(rate, 1e-300)), 1.0 / np.maximum(rate, 1e-300)
+        of_law = lambda top, bottom: _curve(at[seen], top[seen], bottom[seen])(at)
+        # Cells of one unit tell chance; if each unit is one cell, all of them.
+        single = max(a.within_due.max(), b.within_due.max()) < 1e-9
+        cells = (squares, due) if single else (np.stack([a.within, b.within]), np.stack([a.within_due, b.within_due]) * capped)
+        by_chance = of_law(*((size[::-1] ** 2 * per * v).sum(0) for v in cells))
+        if single:
+            # But what cells differ by grows with openness, and chance is what they scatter at least. That shows only where the other
+            # group tells how open a place is: a place with a single count has no clump, whatever chance does.
+            told = np.log(np.maximum(k[::-1] / total[::-1], 0.1 * rate[seen].min())).ravel()
+            by_chance = np.minimum(by_chance, _curve(told, squares.ravel(), due.ravel())(told).min())
+        by_chance = np.maximum(by_chance, 0.05)
+        # What units scatter more grows with the square of what is expected. The scatter in A counts by the rate of B, and that in B
+        # by the rate of A. So what a unit adds to both alike cancels out where these rates differ, too.
+        other = size[::-1] * k[::-1] / total[::-1] * per
+        inside = other ** 2 * per
+        more = (inside * (squares - by_chance * due)).sum(0) - 2.0 * other[0] * other[1] * per * shared
+        by_units = np.maximum(of_law(more, (inside * left * (k ** 2 - by_chance * of_k)).sum(0)), 0.0)
+        if ia.size:
+            alike_in_both = other[0] * other[1] * per
+            by_both = np.maximum(of_law(alike_in_both * shared, alike_in_both * k[0] * k[1] * left_both), 0.0)
 
-    muA, muB, gA, dgA, gB, dgB = _eval_rows(l_t, hA, hB)
-    f = (gA @ wA_tot) + (gB @ wB_tot) - target_b
-    df = np.maximum(((dgA * c_bin[None, :]) @ wA_tot) * hA + ((dgB * c_bin[None, :]) @ wB_tot) * hB, 1e-15)
-    l_new = np.maximum(l_t - f / df, 1e-12)
-    rel = np.abs(l_new - l_t) / np.maximum(l_t, 1e-12)
-    l_t = l_new
-    act = np.flatnonzero(rel > 1e-7)
-    for _ in range(5):
-        if act.size == 0:
-            break
-        muAa, muBa, gAa, dgAa, gBa, dgBa = _eval_rows(l_t[act], hA[act], hB[act])
-        gA[act] = gAa; dgA[act] = dgAa; muA[act] = muAa
-        gB[act] = gBa; dgB[act] = dgBa; muB[act] = muBa
-        fa = (gAa @ wA_tot) + (gBa @ wB_tot) - target_b[act]
-        dfa = np.maximum(((dgAa * c_bin[None, :]) @ wA_tot) * hA[act] + ((dgBa * c_bin[None, :]) @ wB_tot) * hB[act], 1e-15)
-        l_na = np.maximum(l_t[act] - fa / dfa, 1e-12)
-        ra = np.abs(l_na - l_t[act]) / np.maximum(l_t[act], 1e-12)
-        l_t[act] = l_na
-        act = act[ra > 1e-7]
-    if act.size > 0:
-        muAa, muBa, gAa, dgAa, gBa, dgBa = _eval_rows(l_t[act], hA[act], hB[act])
-        gA[act] = gAa; dgA[act] = dgAa; muA[act] = muAa
-        gB[act] = gBa; dgB[act] = dgBa; muB[act] = muBa
-    # Rows with rel <= 1e-7 are already converged (|dg| <= |rel| <= 1e-7); only refresh if iter-0 moved > 1e-5!
-    elif float(np.max(rel)) > 1e-5:
-        moved = np.flatnonzero(rel > 1e-5)
-        muAm, muBm, gAm, dgAm, gBm, dgBm = _eval_rows(l_t[moved], hA[moved], hB[moved])
-        gA[moved] = gAm; dgA[moved] = dgAm; muA[moved] = muAm
-        gB[moved] = gBm; dgB[moved] = dgBm; muB[moved] = muBm
-
-    eA_d = gA @ w_dA_T
-    eB_d = gB @ w_dB_T
-    if not need_jac:
-        return eA_d, eB_d, None, None
-    sA_m = muA * dgA
-    sB_m = muB * dgB
-    sA_d = sA_m @ w_dA_T
-    sB_d = sB_m @ w_dB_T
-    SA_t = sA_m @ wA_tot
-    SB_t = sB_m @ wB_tot
-    S_den = np.maximum(SA_t + SB_t, 1e-15)
-    fA = (SB_t / S_den)[:, None]
-    fB = (SA_t / S_den)[:, None]
-    J_exact = (sA_d / np.maximum(eA_d, 1e-15)) * fA + (sB_d / np.maximum(eB_d, 1e-15)) * fB
-    return eA_d, eB_d, J_exact, None
+    # What the units add grows with the count that is expected if A and B are alike: that at hand, less the one count by which
+    # chance makes places seem more open than they are.
+    share = np.stack([expit(odds), expit(-odds)])
+    if_alike = np.maximum(k.sum(0) - by_chance * chance, 0.0) * share
+    law = by_chance * chance + by_units * s2 * if_alike
+    freedom, expected, square = 2.0 / (2.0 / free + law / c), np.where(tells, by_chance * due_here / c ** 2 + by_units * left, 0.0), squares / c ** 2
+    if ia.size:
+        # Units in both groups tell by the difference between them: how much it scatters if A and B are alike, since that decides how
+        # far chance moves them apart. If they are not, what a unit adds to both alike is left in it, by the difference of the rates.
+        times_open = k / np.maximum(k.sum(0) * share, 1e-300)
+        expected, square = expected * times_open ** 2, square * times_open ** 2
+        whole = np.maximum(expected.sum(0) + (times_open[0] - times_open[1]) ** 2 * by_both * left_both, 1e-300)
+        freedom, tells = both(expected[0] / np.maximum(expected.sum(0), 1e-300), *freedom)[None], tells.any(0)[None]
+        expected, square = whole[None], (square.sum(0) - 2.0 * times_open[0] * times_open[1] * shared / (c[0] * c[1]))[None]
+    like = np.zeros((rate.size, TIMES.size))
+    for t, f, own, usual in zip(tells, freedom, square, expected):
+        like -= 0.5 * np.where(t, f, 0.0)[:, None] * (np.log(TIMES) + np.where(t, own / np.maximum(usual, 1e-300), 0.0)[:, None] / TIMES)
+    times = _posterior(like, _shares(like))
+    # The axes compare cells of one unit. So what a unit in both groups has of its own is in them, too, but not that of others.
+    usual = times @ TIMES
+    return law * usual, (law - alike * by_units * s2 * if_alike) * usual, alike * by_units * usual * s2, times, float(both(a.s2 / (a.s2 + b.s2), a.freedom, b.freedom))
 
 
-@_with_blas_lock
-def _fit_conditional_gc_p0_paired(
-    X_dA: sp.spmatrix,
-    X_dAB: sp.spmatrix,
-    n_dA: np.ndarray,
-    n_dB: np.ndarray,
-    bg_leaf_w: np.ndarray,
-    P_leaf: np.ndarray,
-    n_gcb: int,
-    cap_args: Optional[Tuple] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
-    """Donor-stratified conditional Binomial damped Newton for within-donor GC log-odds and offsets.
+# ---- what the axes of the sample tell -----------------------------------------------------------------------------------
 
-    - Uncapped (`cap_args is None`): fits shared GC tilt and donor offsets via block-Schur Armijo damped Newton.
-    - Capped / binary (`cap_args is not None`): streams leaves in 16,384-leaf blocks (O(1) RAM regardless of
-      n_leaves!), places `(beta_0, beta_gc)` inside the exact censored-Poisson rate `g_C` with its exact
-      saturation Jacobian for any cap C >= 1, and balances each donor's offset with unit weights via 1D Armijo
-      backtracking damped Newton. Returns `(hA_leaf, hB_leaf, delta_d_full, beta_cap)` (zero full tables!).
+
+def _solve(M: np.ndarray) -> np.ndarray:
+    return np.linalg.pinv(M, rcond=1e-10, hermitian=True)
+
+
+def _positive(mean: np.ndarray, sd: np.ndarray) -> np.ndarray:
+    """What is known as ``mean`` with the error ``sd`` and cannot be negative: the mean of a normal law cut at 0."""
+    t = mean / sd
+    lift = np.exp(-0.5 * t * t - 0.5 * np.log(2.0 * np.pi) - log_ndtr(t))
+    return sd * np.where(t > -100.0, t + lift, -1.0 / np.minimum(t, -1.0))          # far below 0 the two terms cancel, and -1 / t is left
+
+
+class Way(NamedTuple):
+    """The way from B to A along independent axes, on each of which chance moves it by 1."""
+
+    e: np.ndarray                                                      # how far A and B seem to lie apart
+    noise: np.ndarray                                                  # covariance of what of this does not move the cells
+    back: np.ndarray                                                   # from these axes to those of the sample
+    moves: np.ndarray                                                  # probability that A and B as such lie apart on the axis
+    believe: np.ndarray                                                # if so, how far, over e; and the variance of this distance
+    spread: np.ndarray
+
+    def hand(self) -> np.ndarray:
+        """How far the units at hand lie apart."""
+        return self.e - self.noise @ ((1.0 - self.moves * self.believe) * self.e)
+
+    def places(self, slope: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """What it means for places with these slopes: how far the units at hand lie apart and the variance of that; the probability
+        that A and B as such lie apart on the axis that matters most for the place; and in rows for if so and if not, how far
+        A and B as such lie apart, over how far the units at hand do, and the variance of the error of this."""
+        slope, part = slope @ self.back, self.moves * self.believe
+        at_hand, moved = slope @ self.hand(), slope * self.e
+        shared = slope @ self.noise
+        of_hand = np.maximum(np.sum(shared * slope, 1) - np.sum(shared ** 2 * (1.0 - part), 1), 0.0)
+        variance = self.moves * (self.spread + (1.0 - self.moves) * (self.believe * self.e) ** 2)
+        rows, most = np.arange(slope.shape[0]), np.abs(moved).argmax(1)
+        square, believe, error = at_hand ** 2 + of_hand, np.empty((2, rows.size)), np.empty((2, rows.size))
+        for i, (this, its) in enumerate(((self.believe[most], self.spread[most]), (0.0, 0.0))):          # the main axis moves, or not; the others on average
+            as_such = moved @ part + moved[rows, most] * (this - part[most])
+            both = np.sum(shared * slope * part, 1) + (shared * slope)[rows, most] * (this - part[most])
+            alone = slope ** 2 @ variance + slope[rows, most] ** 2 * (its - variance[most])
+            believe[i] = (at_hand * as_such + both) / np.maximum(square, 1e-12 * (as_such ** 2 + alone) + 1e-300)
+            error[i] = np.maximum(as_such ** 2 + alone - believe[i] ** 2 * square, 0.0)
+        return at_hand, of_hand, self.moves[most], believe, error
+
+
+def _longest(noise: np.ndarray, n: int) -> float:
+    """The largest squared singular value that noise alone gives a matrix of n rows whose entries vary by ``noise``, one for each
+    column: the edge of the law of Marchenko and Pastur, or (sqrt(n) + sqrt(columns)) ** 2 if all vary by 1."""
+    size, many = np.unique(np.round(np.log(noise), 3), return_counts=True)
+    size = np.exp(size)
+    of = lambda z: n / expit(z) + many @ (size / (1.0 - size / size[-1] * expit(z) * (1.0 - 1e-12))) / size[-1]
+    return float(size[-1] * minimize_scalar(of, bounds=(-40.0, 20.0), method="bounded", options={"xatol": 1e-6}).fun)
+
+
+def _independent(M: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Q and R with M = Q @ R, where Q has orthonormal columns, no more than M has independent ones. Some rows at a time, then what
+    is left of them."""
+    rows = [slice(i, i + 8192) for i in range(0, M.shape[0], 8192)]
+    with _single_thread_blas():
+        parts = in_parallel(lambda i: np.linalg.qr(M[rows[i]]), len(rows))
+        Q, R = np.linalg.qr(np.vstack([r for _, r in parts]))
+        U, size, V = np.linalg.svd(R, full_matrices=False)
+        ok = size > 1e-10 * size.max(initial=1e-300)
+        turn = np.split(Q @ U[:, ok], np.cumsum([r.shape[0] for _, r in parts])[:-1])
+        return np.concatenate(in_parallel(lambda i: parts[i][0] @ turn[i], len(rows))), size[ok, None] * V[ok]
+
+
+def _long_axes(image_of: Callable[[np.ndarray], np.ndarray], start: np.ndarray, edge: float) -> np.ndarray:
+    """Eigenvectors, times the root of their eigenvalues, of the symmetric matrix by which ``image_of`` multiplies: all with
+    eigenvalues above ``edge``. The images of a few directions, the images of these, and so on, soon hold them (block Lanczos)."""
+    enough = np.arccosh(np.sqrt(start.shape[0] / start.shape[1])) / (2.0 * np.sqrt(SHORT))          # so many steps show every one above (1 + SHORT) * edge
+    new, back = _independent(start)
+    basis, T, steps = np.empty((start.shape[0], 4 * BLOCK), order="F"), np.zeros((0, 0)), 0
+    while True:
+        n, last, steps = T.shape[0], T.shape[0] - back.shape[1] if steps else 0, steps + 1
+        here = slice(n, n + new.shape[1])
+        if here.stop > basis.shape[1]:
+            basis = np.concatenate([basis, np.empty_like(basis)], axis=1)
+        basis[:, here], T = new, np.pad(T, (0, new.shape[1]))
+        if n:
+            T[here, last:n], T[last:n, here] = back, back.T
+        new = image_of(new)
+        T[here, here] = basis[:, here].T @ new
+        T[here, here] = 0.5 * (T[here, here] + T[here, here].T)
+        for known in (basis[:, last : here.stop], basis[:, : here.stop]):          # all of it lies in the last two blocks, but for rounding
+            new = new - known @ (known.T @ new)
+        size, way = np.linalg.eigh(T)
+        size, way = size[size > edge], way[:, size > edge]
+        new, back = _independent(new)
+        # How far they are from being eigenvectors. One that is hardly longer than noise hardly counts.
+        off = np.linalg.norm(back @ way[n:], axis=0) / size * (1.0 - edge / size)
+        if np.abs(back).max(initial=0.0) <= 1e-9 * edge or (steps >= enough and off.max(initial=0.0) < CLOSE):
+            return basis[:, : here.stop] @ (way * np.sqrt(size))
+
+
+class Axes:
+    """The main axes along which cells of one group and one donor vary, and how the rate of each place changes along them.
+
+    How A and B differ is left out, since the axes are to judge it: an axis that A and B make themselves would fit every chance
+    difference of theirs. The units are such that chance counts move a group as far along each axis.
     """
-    n_leaves = P_leaf.shape[0]
-    n_donors = X_dA.shape[0]
-    delta_d_full = np.zeros(n_donors, dtype=np.float64)
-    D = P_leaf.shape[1]
 
-    if cap_args is None:
-        X_dA_csr = X_dA.tocsr(); X_dAB_csr = X_dAB.tocsr()
-        X_dA_csr.sort_indices(); X_dAB_csr.sort_indices()
-        raw_donors = []
-        for d in range(n_donors):
-            r0, r1 = int(X_dAB_csr.indptr[d]), int(X_dAB_csr.indptr[d + 1])
-            if r1 <= r0 or n_dA[d] <= 0.0 or n_dB[d] <= 0.0:
-                continue
-            cols = X_dAB_csr.indices[r0:r1]
-            m_raw = X_dAB_csr.data[r0:r1].astype(np.float64)
-            a0, a1 = int(X_dA_csr.indptr[d]), int(X_dA_csr.indptr[d + 1])
-            k_raw = np.zeros(cols.size, dtype=np.float64)
-            if a1 > a0:
-                pos = np.searchsorted(cols, X_dA_csr.indices[a0:a1])
-                k_raw[pos] = X_dA_csr.data[a0:a1].astype(np.float64)
-            w_bg = bg_leaf_w[cols]
-            raw_donors.append((d, cols, k_raw * w_bg, m_raw * w_bg, float(np.log(n_dA[d] / n_dB[d]))))
+    def __init__(self, sample: Sample, depth: np.ndarray, alike: np.ndarray, noise: Tuple[float, float], seed: int):
+        """alike: number of the group and donor of each cell. noise: if the mean of a count is m, its variance is noise[0] * m + noise[1] * m ** 2."""
+        by_group = lambda of_cells: sp.csr_matrix((of_cells, (alike, np.arange(depth.size))))
+        self.sample, self.depth, self.alike = sample, depth, by_group(np.ones(depth.size))
+        self.per_depth = np.divide(1.0, depth, out=np.zeros_like(depth), where=depth > 0)
+        self.rate = sample.over_cells(np.ones(depth.size))[:, 0] / depth.sum()
+        seen, times = self.rate > 0, noise[0] + noise[1] * self.rate * (depth @ depth) / depth.sum()
+        self.variance = self.rate * times                              # of the rate, per depth of a typical cell
+        self.per_count = np.divide(1.0, self.variance, out=np.zeros_like(self.rate), where=seen)
+        # What a cell tells grows with its depth, but no further where its counts scatter by more than chance.
+        self.worth = depth / (noise[0] * np.mean(1.0 / times[seen]) + noise[1] * np.mean(self.rate[seen] / times[seen]) * depth)
+        self.share, self.depths = self.worth * self.per_depth, np.maximum(self.alike @ self.worth, 1e-300)
+        self.sums = (by_group(self.share) @ sample.by_cell).tocsr()          # of the rates in each group, each cell by what it tells
+        free, n_seen = max(int(np.count_nonzero(depth)) - self.depths.size, 0), np.count_nonzero(seen)
+        self.least = (np.sqrt(free) + np.sqrt(n_seen)) ** 2 / self.worth.sum()          # variance of the cells along the longest axis that noise alone makes
+        spot = self._found(self.variance.sum() / np.sqrt(max(free, 1) * n_seen), free, seed)
+        self.any = spot.shape[1] > 0
+        if not self.any:
+            return
+        # Where each cell lies by its counts, and from this how the places change. But the counts of a place are a part of what
+        # places its cells. Without this part, its slope is what it shares with the others.
+        ahead = self.even(self._sums(spot))[0]
+        spot = self.spots(ahead)
+        cells = self.within(spot)
+        total, shape = self._sums(cells), (cells * self.worth[:, None]).T @ cells
+        itself = sample.squares(self.share / np.maximum(depth, 1.0)) - self.sums.multiply(self.sums).T @ (1.0 / self.depths)
+        slope, units = self.even((total - (itself * self.per_count)[:, None] * ahead) @ _solve(shape))
+        # Turned to the main axes of the cells; length: their variance along each. Some may turn out no longer than noise.
+        length, main = np.linalg.eigh(units.T @ shape @ units / self.worth.sum())
+        main, self.length = main[:, length > self.least], length[length > self.least]
+        self.slope, self.cells, self.any = slope @ main, cells @ units @ main, self.length.size > 0
+        self.spread = _solve(np.diag(self.length)) / self.worth.sum()          # errors of the slopes: this times the variance of the place
+        # The slopes with the differences between the groups. Two groups that are alone in the sample may differ along no other axis.
+        means = (self.alike @ (spot * self.worth[:, None])) / self.depths[:, None] - self.worth @ spot / self.worth.sum()
+        self.slope_with_groups = self.even((total + self.sums.T @ means) @ _solve(shape + (means * self.depths[:, None]).T @ means))[0]
 
-        if n_gcb <= 1 or not raw_donors:
-            for d, _c, k_bg, m_bg, logit_unc in raw_donors:
-                tot_m = float(np.sum(m_bg))
-                if tot_m > 0.0:
-                    p_bg = (float(np.sum(k_bg)) + 0.5) / (tot_m + 1.0)
-                    delta_d_full[d] = float(np.log(p_bg / (1.0 - p_bg)) - logit_unc)
-            return np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64), delta_d_full, None
+    def _found(self, more: float, free: int, seed: int) -> np.ndarray:
+        """Where the cells lie along all axes that are longer than noise alone makes any.
 
-        n_act = len(raw_donors)
-        beta_gc = np.zeros(D, dtype=np.float64)
-        delta_d = np.zeros(n_act, dtype=np.float64)
-        eye_d = np.eye(D, dtype=np.float64)
-        eps_reg = 1e-6
-        tot_m_all = float(sum(float(np.sum(it[3])) for it in raw_donors))
+        A place tells of an axis as far as its slope is sure, and that depends on its fragments. So rare places count less, as if
+        the variance of every place were larger by ``more``. This is the best weight for the weakest axis that can be seen at all,
+        if all rates change by like shares: their relative variance along it times all fragments is sqrt(cells * places).
+        """
+        root, seen = np.sqrt(self.worth)[:, None], self.variance > 0
+        back, tell = np.divide(1.0, root, out=np.zeros_like(root), where=root > 0), np.where(seen, 1.0 / (self.variance + more), 0.0)
+        image_of = lambda Y: root * self.within(self.sample.over_places(self._sums(back * Y) * tell[:, None]) * self.per_depth[:, None])
+        start = np.empty((self.depth.size, BLOCK))                     # random directions; the order of the cells does not matter
+        start[np.lexsort((self.sample.over_places(self.rate)[:, 0], self.depth))] = np.random.default_rng(seed).normal(size=start.shape)
+        start = root * self.within(start[:, : max(free, 1)])
+        return back * _long_axes(image_of, start, _longest((self.variance * tell)[seen], free))
 
-        def _neg_loglik_unc(del_v: np.ndarray, bet_v: np.ndarray) -> float:
-            nll = 0.5 * eps_reg * (float(np.dot(del_v, del_v)) + float(np.dot(bet_v, bet_v)))
-            for idx_d, (_d, cols, k_v, m_v, logit0_d) in enumerate(raw_donors):
-                eta = logit0_d + del_v[idx_d] + P_leaf[cols] @ bet_v
-                nll += float(np.sum(m_v * np.logaddexp(0.0, eta) - k_v * eta))
-            return nll
+    def within(self, Y: np.ndarray) -> np.ndarray:
+        """Differences from the mean of the cells of the same group and donor."""
+        return Y - self.alike.T @ ((self.alike @ (Y * self.worth[:, None])) / self.depths[:, None])
 
-        cur_nll = _neg_loglik_unc(delta_d, beta_gc)
-        for _ in range(100):
-            g_b = -eps_reg * beta_gc; H_bb = eps_reg * eye_d
-            d_info = []; raw_grad_b = -eps_reg * beta_gc; grad_inf = 0.0
-            for idx_d, (_d, cols, k_v, m_v, logit0_d) in enumerate(raw_donors):
-                Pd = P_leaf[cols]
-                eta = logit0_d + delta_d[idx_d] + Pd @ beta_gc
-                p_hat = expit(eta)
-                res = k_v - m_v * p_hat
-                w = m_v * p_hat * (1.0 - p_hat)
-                h_aa = float(np.sum(w)) + eps_reg
-                g_a = float(np.sum(res)) - eps_reg * delta_d[idx_d]
-                grad_inf = max(grad_inf, abs(g_a))
-                h_ab = Pd.T @ w; g_b_d = Pd.T @ res
-                raw_grad_b = raw_grad_b + g_b_d
-                g_b = g_b + g_b_d - (h_ab * (g_a / h_aa))
-                H_bb = H_bb + (Pd.T * w) @ Pd - np.outer(h_ab, h_ab) / h_aa
-                d_info.append((g_a, h_aa, h_ab))
-            grad_inf = max(grad_inf, float(np.max(np.abs(raw_grad_b))) if D > 0 else 0.0)
-            if grad_inf <= 1e-7 * (1.0 + tot_m_all):
+    def even(self, slope: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """The same axes in units in which chance counts move a group as far along each; and what turns positions into these."""
+        size, way = np.linalg.eigh((slope * self.per_count[:, None]).T @ slope)
+        ok = size > 1e-10 * size.max(initial=0.0)
+        size, way = np.sqrt(size[ok]), way[:, ok]
+        return slope @ (way / size), way * size
+
+    def _sums(self, D: np.ndarray) -> np.ndarray:
+        """The sums of the counts over the cells, each times what it tells and its row of D."""
+        return self.sample.over_cells(D * self.share[:, None])
+
+    def spots(self, slope: np.ndarray) -> np.ndarray:
+        """Where the cells lie on axes in even units: at the spots whose slopes explain their rates best. This is linear in the
+        counts, so what is no change of the rates, as less depth, moves nothing."""
+        by = slope * self.per_count[:, None]
+        return self.sample.over_places(by) * self.per_depth[:, None] - self.rate @ by
+
+    def scatter(self, a: Group, b: Group, freedom: float) -> Tuple[np.ndarray, float]:
+        """What the choice of the units gives to the way between A and B, as their scatter tells it: its covariance, and the degrees
+        of freedom of that. Donors are few, so the directions in which their cells scatter help."""
+        ids, at_places = np.union1d(a.units, b.units), lambda C: np.sum((self.slope @ C) * self.slope, 1)
+        at, apart, together = self.spots(self.slope), np.zeros((ids.size, self.slope.shape[1])), 0.0
+        within, tells, drawn, n_within = [], [], [], a.cells.size + b.cells.size - a.units.size - b.units.size
+        for sign, g in ((1.0, a), (-1.0, b)):
+            depth, cells = self.depth[g.cells], at[g.cells]
+            of_unit = np.bincount(g.of_unit, depth)
+            x = sp.csr_matrix((depth / of_unit[g.of_unit], (g.of_unit, np.arange(depth.size)))) @ cells
+            own = (x - g.weight @ x) * (g.weight * np.sqrt(g.by_unit))[:, None]
+            apart[np.searchsorted(ids, g.units)] += sign * own         # what moves both alike does not move them apart
+            together = together + g.freedom / (a.freedom + b.freedom) * (a.s2 + b.s2) / g.s2 * np.sum(own ** 2, 0)
+            cells = cells - x[g.of_unit]
+            within.append((cells * depth[:, None]).T @ cells)
+            tells.append(depth.sum() - np.sum(np.bincount(g.of_unit, depth ** 2) / of_unit))
+            drawn.append(np.sum((g.weight / of_unit) ** 2 * np.bincount(g.of_unit, depth ** 2)))
+        apart = apart.T @ apart
+        # A small group may lack a rare kind of cells by chance. Then it scatters less than it should, and the units of both groups
+        # together tell better. This is so as far as the groups have different units.
+        more = np.sqrt(1.0 + (1.0 - _overlap(a, b)) * np.maximum(together / np.maximum(np.diag(apart), 1e-300) - 1.0, 0.0))
+        apart = apart * np.outer(more, more)
+        if n_within < 2:                                               # the cells are the units
+            return apart, freedom
+        of_cell = [C / o if o > 0 else sum(within) / max(sum(tells), 1e-300) for C, o in zip(within, tells)]
+        cells, draws = (sum(x * C for x, C in zip(share, of_cell)) for share in ((a.s2, b.s2), drawn))
+        by_unit, by_cell = at_places(apart), at_places(cells)
+        weight = by_cell * self.per_count
+        ok = weight > 0
+        if not ok.any():
+            return apart, freedom
+        ratio = np.log(np.maximum(by_unit[ok], 1e-300) / by_cell[ok])
+        ratio = ratio - np.average(ratio, weights=weight[ok])
+        # The more the places differ in it than chance lets them, the less the cells help. They are as many as they are; and how
+        # much the units scatter in all, the units alone tell, in as many directions as the cells scatter.
+        more = np.average(ratio ** 2, weights=weight[ok]) - float(polygamma(1, 0.5 * freedom))
+        directions = np.trace(cells) ** 2 / np.sum(cells ** 2)
+        help_ = 1.0 / (0.5 / _inverse_trigamma(more) + 1.0 / n_within + 1.0 / (freedom * directions))
+        known = (freedom * apart + help_ * (self.per_count @ by_unit) / weight.sum() * cells) / (freedom + help_)
+        # The cells of a unit are a random draw, so by chance A and B lie apart at least as far as such draws do.
+        more = np.sqrt(np.maximum(np.diag(draws) / np.maximum(np.diag(known), 1e-300), 1.0))
+        return known * np.outer(more, more), freedom + help_
+
+    def movement(self, way: np.ndarray, chance: np.ndarray, noise: np.ndarray, known: np.ndarray, freedom: float) -> "Way":
+        """What the ``way`` from B to A is worth, of which chance gives the covariance ``chance``, known with ``freedom``. In it is
+        ``noise``: what does not move the cells, as chance counts and what single places have of their own. ``known``: more such
+        noise, whose covariance is known."""
+        # In units of chance, and turned only as much as makes it independent between the axes. What few units tell of its
+        # correlations is mostly noise, so these are drawn toward none.
+        sd, others = np.sqrt(np.maximum(np.diag(chance), 1e-300)), 1.0 - np.eye(way.size)
+        related = others * chance / np.outer(sd, sd)
+        keep = np.eye(way.size) + others * max(1.0 - np.sum(others * (1.0 - related ** 2) ** 2) / max(freedom * np.sum(related ** 2), 1e-300), 0.0)
+        chance, noise = keep * chance + known, keep * noise + known
+        sd = np.sqrt(np.maximum(np.diag(chance), 1e-300))
+        size, turn = np.linalg.eigh(chance / np.outer(sd, sd))
+        size = np.sqrt(np.maximum(size, 1e-6))
+        back, to = (turn * size) @ turn.T, (turn / size) @ turn.T / sd
+        e, noise, back = to @ way, to @ noise @ to.T, sd[:, None] * back
+        # Any number of axes, from none to all, is as likely to move. Then it is as far as makes the squares 1 / u times what chance
+        # does, with u evenly spread between 0 and 1. Only as much of an axis as is longer than noise counts.
+        share = ((np.arange(50) + 0.5) / 50.0)[:, None] * np.maximum(1.0 - self.least / np.maximum(self.length, 1e-300), 0.0)
+        log_u = np.arange(-0.1, -30.0, -0.2)[:, None, None]
+        less = np.exp(log_u)
+        gain = np.log(np.maximum(share, 1e-300)) + 0.5 * (log_u + (1.0 + freedom) * (np.log1p(e ** 2 / freedom) - np.log1p(e ** 2 * less / freedom)))
+        of_axis = np.logaddexp(np.log1p(-share), gain)
+        like = of_axis.sum(2, keepdims=True) + log_u
+        weight = np.exp(like - like.max())
+        weight = weight / weight.sum() * np.exp(gain - of_axis)
+        moves = weight.sum((0, 1))
+        believe, twice = ((weight * (1.0 - less) ** power).sum((0, 1)) / np.maximum(moves, 1e-300) for power in (1, 2))
+        return Way(e, noise, back, moves, believe, believe + e ** 2 * (twice - believe ** 2))
+
+    def word(self, middle: np.ndarray, way: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """What the axes say of each place if A and B lie this ``way`` apart around this ``middle``: (A - B) / (A + B) of its rates; the
+        variance of that by the errors of the slopes; and the mean of the two rates, or its error if that is larger."""
+        ways, both, middles = (u @ self.spread @ v for u, v in ((way, way), (way, middle), (middle, middle)))
+        error = 2.0 * np.sqrt(self.variance * max(middles, 0.0)) + 1e-9 * self.rate.max()
+        total = _positive(2.0 * (self.rate + self.slope @ middle), error)
+        T = np.clip(self.slope @ way / total, -1.5, 1.5)
+        t = np.clip(T, -1.0, 1.0)
+        return T, np.maximum(self.variance * (ways - 4.0 * t * both + 4.0 * t ** 2 * middles) / total ** 2, 1e-12), 0.5 * np.hypot(total, error)
+
+    def there(self, way: np.ndarray) -> np.ndarray:
+        """How many times its mean rate a place has where the cells lie that tell how places change along this ``way``. As many times
+        larger is the variance."""
+        tell = self.worth * (self.cells @ (self.spread @ way)) ** 2
+        tell /= max(tell.sum(), 1e-300)
+        rate = np.asarray(self.sums.T @ ((self.alike @ tell) / self.depths)).ravel() + self.slope @ (tell @ self.cells)
+        error = np.sqrt(self.variance * np.sum(tell ** 2 / np.maximum(self.worth, 1e-300)))
+        return np.divide(_positive(rate, error + 1e-9 * self.rate.max()), self.rate, out=np.zeros_like(rate), where=self.rate > 0)
+
+
+def _inverse_trigamma(value: float) -> float:
+    if value <= 0:
+        return 5e5
+    y = 0.5 + 1.0 / value
+    for _ in range(50):
+        y += polygamma(1, y) * (1.0 - polygamma(1, y) / value) / polygamma(2, y)
+    return float(np.clip(y, 5e-4, 5e5))
+
+
+# ---- both views together ------------------------------------------------------------------------------------------------
+
+
+def _beta(centre: np.ndarray, spread: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """The beta law of a share whose log odds have this centre and variance."""
+    r = np.clip(expit(centre), 1e-9, 1.0 - 1e-9)
+    first, second = 1.0 / (r * (1.0 - r)), 1.0 / r ** 2 + 1.0 / (1.0 - r) ** 2
+    size = np.minimum((first + np.sqrt(first ** 2 + 2.0 * second * spread)) / (2.0 * np.maximum(spread, 1e-12)), 1e9)
+    return r * size, (1.0 - r) * size
+
+
+def _log_ratio(T: np.ndarray) -> np.ndarray:
+    return 2.0 * np.arctanh(np.clip(T, -0.999, 0.999))
+
+
+def _straying(k: np.ndarray, h: np.ndarray, o: np.ndarray, T: np.ndarray, noise: np.ndarray, still: float, rate: np.ndarray) -> np.ndarray:
+    """How far places of about the same openness stray from what the axes say, by what they have of their own: the variance of the
+    log ratio. The counts tell it: by how much their squares around the word of the axes are larger than chance and the ``noise``
+    of the word let expect."""
+    T = np.clip(T, -0.999, 0.999)
+    p, n = expit(o + _log_ratio(T) - still), k + h
+    info = n * p * (1.0 - p)
+    due = info * (1.0 + info * (2.0 * noise / (1.0 - T ** 2)) ** 2)
+    weight, at = (info / due) ** 2, np.log(rate)
+    return np.maximum(_curve(at, weight * ((k - n * p) ** 2 - due), weight * info ** 2)(at), 0.0)
+
+
+def _kinds(k, h, o, k_here, h_here, o_here, less, times, T, noise, own, still, scales, sizes) -> Tuple[np.ndarray, Tuple[np.ndarray, ...], Tuple[np.ndarray, ...]]:
+    """Log likelihood of both views for each kind of place: still; along the axes, by scale; moved by the axes but not in the counts,
+    by scale; with something of its own instead, by size.
+
+    ``k``, ``h``: counts over all their scatter, for what holds beyond these units. ``k_here``, ``h_here``: over chance alone, which has
+    the share ``less`` in it, for what these units show; the axes come from the same units, so they share what these have of their own.
+
+    Then for the places along the axes: how many fragments in A and in B would tell of these units as much as both views together;
+    and the log ratio that the axes give, and its variance. For the last kind, by size: what the place has of its own, and the
+    chance that it is up less that it is down.
+    """
+    step = np.gradient(GRID)
+    noise = np.maximum(noise, 0.25 * np.interp(_log_ratio(T) - still, GRID, step) * (1.0 - np.minimum(T ** 2, 1.0)))          # the grid tells no finer than half a step
+    prior = np.exp(-0.5 * (GRID / scales[:, None]) ** 2) * step
+    prior = (prior / prior.sum(1, keepdims=True)).T
+    axes = -0.5 * ((T[:, None] - np.tanh(0.5 * (GRID + still))) / noise[:, None]) ** 2
+    top = axes.max(1, keepdims=True)
+    G = np.exp(axes - top)
+    e = G @ prior + 1e-300
+    m = (G * GRID) @ prior / e
+    v = np.maximum((G * GRID ** 2) @ prior / e - m * m, 0.0)
+    moves, rests = np.log(e) + top, (-0.5 * ((T - np.tanh(0.5 * still)) / noise) ** 2)[:, None]
+    k, h, o, k_here, h_here, o_here, less, own = (x[:, None] for x in (k, h, o, k_here, h_here, o_here, less, own))
+
+    def counts(k, h, centre, spread):                                  # their log likelihood, and the beta law that they lead to
+        x, y = _beta(centre, spread)
+        best = xlogy(k, k / (k + h)) + xlogy(h, h / (k + h))
+        return _fair(best - betaln(x + k, y + h) + betaln(x, y), times), x + k, y + h
+
+    none = _fair(xlogy(k, k / (k + h)) + xlogy(h, h / (k + h)) - k * log_expit(o) - h * log_expit(-o), times)
+    follows, *follow = counts(k_here, h_here, o_here + m, v + own)
+    (up, *of_up), (down, *of_down) = (counts(k, h, o + way * sizes, (WIDTH * sizes) ** 2) for way in (1.0, -1.0))
+    is_up = expit(up - down)
+    alone = is_up * (digamma(of_up[0]) - digamma(of_up[1])) + (1.0 - is_up) * (digamma(of_down[0]) - digamma(of_down[1])) - o
+    like = np.hstack([rests + none, moves + follows - 0.5 * np.log(less), moves + none, rests + np.logaddexp(up, down) - np.log(2.0)])
+    return like, (*follow, m, v), (alone, 2.0 * is_up - 1.0)
+
+
+def _judge(P, times, o, own, units, follow, alone, chance, believe, variance, freedom) -> Tuple[np.ndarray, np.ndarray]:
+    """Log ratio of each place, and the probability that its sign is right less that it is wrong.
+
+    First what the units at hand show, with the log odds ``o`` if nothing differs. Other units would differ from them: by the
+    variances ``units`` of the logarithms of both rates; and in how far A and B lie apart on the axes. ``chance``: the
+    probability that A and B as such do so on the axis that matters most for the place. In rows for if so and if not, ``believe``:
+    how far they do at the place, over how far the units at hand do; ``variance``: of (A - B) / (A + B) by the error of this.
+    What a place has beside the axes, by the variance ``own``, is a difference in any case.
+    """
+    ratio, sign = ((P[:, P.shape[1] - alone[0].shape[1] :] * x).sum(1) for x in alone)
+    for j, (x, y, m, v) in enumerate(zip(*(u.T for u in follow))):     # as sure as x fragments in A and y in B make it
+        beside = own / (v + own + 1e-300)                              # this share of what the counts add to the word of the axes is the place's own
+        found, more = np.log(x / y) - o - m, digamma(x) - digamma(y) - o - m
+        for b, unsure, weight in zip(believe, variance, (chance, 1.0 - chance)):
+            keep = b * (1.0 - beside) + beside
+            told, rest = b * m + keep * found, 0.5 * (1.0 - b) ** 2 * beside * v
+            size, up = np.abs(told), told > 0
+            in_a, in_b = (keep ** 2 / n + rest + unit for n, unit in zip((x, y), units))
+            high, low = (1.0 / np.maximum(u, 1e-9) for u in (np.where(up, in_a, in_b), np.where(up, in_b, in_a)))
+            wrong = np.clip(betainc(high, low, expit(np.log(high / low) - size)), 1e-300, 0.5 - 1e-9)
+            seen = ndtri(wrong) ** -2.0                                # squared error over squared size, by both views and by what units differ in at the place
+            moving = unsure / np.maximum(np.tanh(0.5 * size), 1e-12) ** 2         # and by how they lie on the axes
+            error, sure = seen + moving, 4.0 + 2.0 / np.maximum(times @ TIMES ** 2 / (times @ TIMES) ** 2 - 1.0, 2e-6)
+            freed = np.clip(error ** 2 / (seen ** 2 / sure + moving ** 2 / freedom), 1.0, 1e8)
+            ratio += weight * P[:, 1 + j] * (b * m + keep * more)
+            sign += weight * P[:, 1 + j] * np.sign(told) * (1.0 - 2.0 * stdtr(freed, -1.0 / np.sqrt(error)))
+    return ratio, sign * np.sign(ratio)
+
+
+def compare(counts: sp.csr_matrix, in_a: np.ndarray, in_b: np.ndarray, unit: np.ndarray, gc: np.ndarray, seed: int = 0) -> Tuple[np.ndarray, np.ndarray]:
+    """Log ratio of A over B at each place (column), and the chance that there is none or that it has the other sign.
+
+    unit: number of the donor of each cell in A and B, or of the cell itself. gc: GC content of the places. seed: of the random
+    directions from which the search for the axes starts.
+    """
+    rows, n_units, cap = [np.flatnonzero(in_a), np.flatnonzero(in_b)], int(unit.max()) + 1, _cap(counts)
+    if counts.data.max(initial=0.0) > cap:
+        counts = sp.csr_matrix((np.minimum(counts.data, cap), counts.indices, counts.indptr), shape=counts.shape)
+    sample = Sample(counts)
+    depth, (of_all, of_both) = sample.over_places(np.ones(counts.shape[1]))[:, 0], sample.over_cells(np.column_stack([np.ones(in_a.size), in_a | in_b])).T
+    for cells, of_places in ((in_a | in_b, of_both), (~(in_a | in_b), of_all - of_both)):
+        depth[cells] = _depth(depth[cells], of_places, cap)
+    weights = _weights(*(np.bincount(unit[c], depth[c], n_units) for c in rows))
+    rows = [c[w[unit[c]] > 0] for c, w in zip(rows, weights)]          # without donors that have nothing to be compared with
+    a, b = (Group(sample, c, depth[c], unit[c], w) for c, w in zip(rows, weights))
+    count = a.count + b.count
+    use = np.flatnonzero(count > 0)
+    ratio, doubt = np.zeros(count.size), np.ones(count.size)
+    if use.size == 0:
+        return ratio, doubt
+
+    factor = [np.zeros(n_units), np.zeros(n_units)]
+    for f, g in zip(factor, (a, b)):
+        f[g.units] = g.factor
+    counting = Counting([(depth[c], f[unit[c]]) for c, f in zip(rows, factor)], cap)
+    rate = of_all / depth.sum()
+    scatter = lambda shift: _scatter(a, b, rate, counting.chance(count, shift), counting.odds(count, shift)[0])
+    phi, by_chance, by_units, times, free = scatter(np.zeros(count.size))
+    k, h, lean = a.count / phi[0], b.count / phi[1], np.log(phi[0] / phi[1])
+
+    def level(basis: np.ndarray, known: np.ndarray, start: Optional[np.ndarray] = None) -> np.ndarray:      # so that the typical fragment lies at a place that does not differ
+        def odds(shift: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            o, slope = counting.odds(count[use], known[use] + shift)
+            return o - lean[use], slope
+        return _level(k[use], h[use], count[use], odds, basis[use], calm, start)
+
+    curve = _spline(gc, np.unique(np.quantile(gc[use], np.linspace(0.0, 1.0, min(KNOTS, int(np.ceil(use.size ** (1.0 / 3.0))))))))
+    calm = np.atleast_2d(np.cov(curve[use], rowvar=False, bias=True)) * count[use].mean()          # as one more place that shows no such curve
+    w = level(curve, np.zeros(count.size))                             # what follows GC content smoothly is technical ...
+    phi, by_chance, by_units, times, free = scatter(curve @ w)
+    k, h, lean = a.count / phi[0], b.count / phi[1], np.log(phi[0] / phi[1])
+    moments = _try_fast_admit_csr(counts)
+    alike = np.where(in_a, 1, np.where(in_b, 2, 0)) + 3 * (unit if n_units < depth.size else 0)
+    axes = Axes(sample, depth, np.unique(alike, return_inverse=True)[1], _estimate_noise_variance_function(counts, precomputed=moments and moments[:2]), seed)
+    T, noise, still = np.zeros(count.size), np.full(count.size, 1e3), 0.0
+    chance, believe, variance, freedom = np.zeros(count.size), np.zeros((2, count.size)), np.zeros((2, count.size)), 1.0
+    if axes.any:
+        apart, freedom = axes.scatter(a, b, free)
+        # The rates of like cells vary, and how much is not known. Where counts are cut and one group is deeper, this moves the groups apart
+        # on the axes, though no cell lies elsewhere. So it is noise, by a variance of the rates of about 1, or less, that places of about
+        # the same openness share.
+        openness = np.log2(np.maximum(count, 1.0))
+        near = np.maximum(1.0 - np.abs(openness[:, None] - np.arange(openness.max() + 1.0)), 0.0)
+        bent = 0.5 * counting.look_up(counting.bend, count, np.zeros(count.size))[0] * count / count.sum()
+        cut = (bent[:, None] * near).T @ (axes.slope * axes.per_count[:, None])
+        cut = cut.T @ cut
+        trust, say, say_groups = None, axes.slope * axes.per_count[:, None], axes.slope_with_groups * axes.per_count[:, None]
+        for i in range(20):                                            # ... unless A and B lie apart on the axes even so
+            by, more = counting.odds(count, curve @ w)                 # such a bias moves the cells on the axes, too: take the rates without it
+            more = more[:, None] * curve
+            rates = [g.count * np.exp(sign * by) for g, sign in ((a, -0.5), (b, 0.5))]
+            rates = [r / r.sum() for r in rates]
+            x = [(r - axes.rate) @ say for r in rates]
+            # What the axes leave unexplained is chance counts, and what places have of their own. The units scatter by it, too, so not less.
+            beside = say * (rates[0] - rates[1] - axes.slope @ (x[0] - x[1]))[:, None]
+            beside = beside.T @ beside
+            least = np.sqrt(np.maximum(np.diag(beside) / np.maximum(np.diag(apart), 1e-300), 1.0))
+            way = axes.movement(x[0] - x[1], apart * np.outer(least, least), beside, cut, freedom)
+            hand, groups = way.back @ way.hand(), way.back @ (way.moves * way.believe * way.e)
+            T, noise, mean = axes.word(0.5 * (x[0] + x[1]), hand)
+            # The curve gives way to what the axes know of the difference between A and B, as far as this can be trusted.
+            trust = float(np.clip(hand @ groups / max(hand @ hand, 1e-300), 0.0, 1.0)) if trust is None else trust
+            moved = axes.slope_with_groups @ (say_groups.T @ sum(0.5 * r[:, None] * (more - r @ more) for r in rates)) / mean[:, None]
+            known = _log_ratio(axes.slope_with_groups @ (say_groups.T @ (rates[0] - rates[1])) / (2.0 * mean))
+            better = level(curve - trust * moved, trust * (known + moved @ w), w)
+            if i == 19 or np.abs(curve @ (better - w)).max() < 1e-3:   # keep w, to which T and the rest belong
                 break
-            ridge = max(1e-12, 1e-10 * float(np.trace(H_bb)) / float(max(D, 1)))
-            try:
-                step_b = np.linalg.solve(H_bb + ridge * eye_d, g_b)
-            except np.linalg.LinAlgError:
-                step_b = np.linalg.lstsq(H_bb + ridge * eye_d, g_b, rcond=None)[0]
-            step_a = np.array([(g_a - float(np.dot(h_ab, step_b))) / h_aa for g_a, h_aa, h_ab in d_info], dtype=np.float64)
-            dir_deriv = -(float(np.dot(raw_grad_b, step_b)) + sum(d_info[i][0] * float(step_a[i]) for i in range(n_act)))
-            if dir_deriv >= 0.0:
-                break
-            alpha_ls = 1.0; accepted = False
-            for _ls in range(30):
-                cand_d = delta_d + alpha_ls * step_a; cand_b = beta_gc + alpha_ls * step_b
-                cand_nll = _neg_loglik_unc(cand_d, cand_b)
-                if cand_nll <= cur_nll + 1e-4 * alpha_ls * dir_deriv:
-                    delta_d = cand_d; beta_gc = cand_b; cur_nll = cand_nll; accepted = True
-                    break
-                alpha_ls *= 0.5
-            if not accepted:
-                break
-            step_inf = max(float(np.max(np.abs(alpha_ls * step_b))) if D > 0 else 0.0, float(np.max(np.abs(alpha_ls * step_a))))
-            param_inf = max(float(np.max(np.abs(beta_gc))) if D > 0 else 0.0, float(np.max(np.abs(delta_d))))
-            if step_inf <= 1e-8 * (1.0 + param_inf):
-                break
-        for idx_d, it in enumerate(raw_donors):
-            delta_d_full[it[0]] = delta_d[idx_d]
-        half_lr = 0.5 * (P_leaf @ beta_gc)
-        return np.exp(half_lr), np.exp(-half_lr), delta_d_full, None
+            w = better
+        at_hand, of_hand, chance, believe, variance = way.places(axes.slope)
+        variance, noise = variance / (4.0 * mean ** 2), np.sqrt(noise * axes.there(hand) + of_hand / (4.0 * mean ** 2))          # of T
+    # The typical fragment lies at a place that does not differ.
+    shift, best = curve @ w, xlogy(k, k / np.maximum(k + h, 1e-300)) + xlogy(h, h / np.maximum(k + h, 1e-300))
+    odds = lambda x: counting.odds(count[use], shift[use] + x)[0]
 
-    # ---- CAPPED / BINARY STREAMING PATH (bounded 16,384-leaf blocks -> ~15 MiB per thread even on 2.38M bins!) ----
-    nz_cap_m, nz_pm_c, gmat_c, l_base_c, c_bin_c, cap_C_c, target_nz_c, wdA_c, wdB_c = cap_args
-    nz_idx = np.flatnonzero(nz_cap_m)
-    n_nz = int(nz_idx.size)
-    act_d = np.flatnonzero((n_dA > 0.0) & (n_dB > 0.0))
-    if n_nz == 0 or act_d.size == 0:
-        return np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64), delta_d_full, None
+    def by_counts(x: float) -> np.ndarray:
+        at = odds(x) - lean[use]
+        return _fair(best[use] - k[use] * log_expit(at) - h[use] * log_expit(-at), times[use])
 
-    X_dA_nz = X_dA.tocsr()[act_d][:, nz_idx].tocsc()
-    X_dAB_nz = X_dAB.tocsr()[act_d][:, nz_idx].tocsc()
-    wdA_act_T = np.ascontiguousarray(wdA_c[act_d].T, dtype=np.float64)
-    wdB_act_T = np.ascontiguousarray(wdB_c[act_d].T, dtype=np.float64)
-    wA_tot_c = np.sum(wdA_c, axis=0)
-    wB_tot_c = np.sum(wdB_c, axis=0)
-    n_act_d = int(act_d.size)
-    BLK = 16384
+    def fragments(x: float) -> np.ndarray:
+        at = odds(x)
+        return count[use] * np.exp(0.5 * (log_expit(at) + log_expit(-at)))
 
-    def _eval_block_e(b0: int, b1: int, bet_v: Optional[np.ndarray], need_jac: bool):
-        if bet_v is None or not np.any(bet_v):
-            g_b = gmat_c[b0:b1]
-            eA_d = g_b @ wdA_act_T
-            eB_d = g_b @ wdB_act_T
-            if not need_jac:
-                return eA_d, eB_d, None, None
-            mu_b = l_base_c[b0:b1, None] * c_bin_c[None, :]
-            if cap_C_c == 1:
-                dg_b = np.exp(-mu_b)
-            else:
-                _, dg_b = _censored_poisson_g_dg(mu_b, cap_C_c)
-            s_b = mu_b * dg_b
-            sA_d = s_b @ wdA_act_T; sB_d = s_b @ wdB_act_T
-            SA_t = s_b @ wA_tot_c; SB_t = s_b @ wB_tot_c
-            S_den = np.maximum(SA_t + SB_t, 1e-15)
-            J_z = (sA_d / np.maximum(eA_d, 1e-15)) * (SB_t / S_den)[:, None] + (sB_d / np.maximum(eB_d, 1e-15)) * (SA_t / S_den)[:, None]
-            return eA_d, eB_d, J_z, None
-        bl = nz_idx[b0:b1]
-        eta_b = bet_v[0] + P_leaf[bl] @ bet_v[1:]
-        return _solve_censored_gc_block(
-            l_base_c[b0:b1], c_bin_c, eta_b, wA_tot_c, wB_tot_c,
-            target_nz_c[b0:b1], cap_C_c, wdA_act_T, wdB_act_T, need_jac=need_jac,
-        )
+    o = counting.odds(count, shift + _typical(by_counts, fragments))[0] - lean
+    own, here = np.zeros(count.size), (a.count / by_chance[0], b.count / by_chance[1], o + lean - np.log(by_chance[0] / by_chance[1]))
+    less = (k * by_chance[1] / phi[1] + h * by_chance[0] / phi[0]) / np.maximum(k + h, 1e-300)
+    if axes.any:
+        still = _typical(lambda x: -0.5 * ((T[use] - np.tanh(0.5 * x)) / noise[use]) ** 2, fragments)
+        own[use] = _straying(*(v[use] for v in (*here, T, noise)), still, rate[use])
+    r = expit(o[use])
+    finest = min(np.floor(-0.5 * np.log2(np.max((k + h)[use] * r * (1.0 - r)))), 1.0)          # what the best place could tell
+    sizes = 2.0 ** np.arange(finest - 1.0, 3.5, 0.5)
+    scales = 2.0 ** np.arange(finest, 2.0) if axes.any else np.zeros(0)          # without axes, no place follows them
+    parts = np.array_split(use, use.size // 20000 + 1)
+    with _single_thread_blas():
+        seen = in_parallel(lambda i: _kinds(*(v[parts[i]] for v in (k, h, o, *here, less, times, T, noise, own)), still, scales, sizes), len(parts))
+    shares = _shares(np.concatenate([s[0] for s in seen]))
 
-    def _cap_logit_mat(eA_d: np.ndarray, eB_d: np.ndarray) -> np.ndarray:
-        return np.where(
-            (eA_d > 0.0) & (eB_d > 0.0),
-            np.log(np.maximum(eA_d, 1e-300) / np.maximum(eB_d, 1e-300)),
-            np.where(eA_d > 0.0, 30.0, -30.0),
-        )
+    def judged(i):
+        j, (like, follow, alone) = parts[i], seen[i]
+        return _judge(_posterior(like, shares), times[j], here[2][j], own[j], by_units[:, j], follow, alone, chance[j], believe[:, j], variance[:, j], freedom)
 
-    beta_cap: Optional[np.ndarray] = None
-    if n_gcb > 1:
-        D_cap = D + 1
-        beta_cap = np.zeros(D_cap, dtype=np.float64)
-        eye_cap = np.eye(D_cap, dtype=np.float64)
-        eps_reg = 1e-6
+    for j, (value, sign) in zip(parts, in_parallel(judged, len(parts))):
+        ratio[j], doubt[j] = value, np.clip(1.0 - sign, 0.0, 1.0)
+    return ratio, doubt
 
-        def _stream_nll_grad_hess(bet_v: np.ndarray, need_gh: bool):
-            nll = 0.5 * eps_reg * float(np.dot(bet_v, bet_v))
-            g_b = -eps_reg * bet_v if need_gh else None
-            H_bb = eps_reg * eye_cap if need_gh else None
-            tot_m_bg = 0.0
-            for b0 in range(0, n_nz, BLK):
-                b1 = min(n_nz, b0 + BLK)
-                bl = nz_idx[b0:b1]
-                M_blk = X_dAB_nz[:, b0:b1].toarray().T.astype(np.float64)
-                K_blk = X_dA_nz[:, b0:b1].toarray().T.astype(np.float64)
-                w_bg = bg_leaf_w[bl][:, None]
-                M_bg = M_blk * w_bg; K_bg = K_blk * w_bg
-                tot_m_bg += float(np.sum(M_bg))
-                eA_d, eB_d, J_m, _ = _eval_block_e(b0, b1, bet_v, need_jac=need_gh)
-                l0_m = _cap_logit_mat(eA_d, eB_d)
-                nll += float(np.sum(M_bg * np.logaddexp(0.0, l0_m) - K_bg * l0_m))
-                if need_gh:
-                    p_m = expit(l0_m)
-                    res_m = (K_bg - M_bg * p_m) * J_m
-                    w_m = (M_bg * p_m * (1.0 - p_m)) * (J_m * J_m)
-                    res_leaf = np.sum(res_m, axis=1)
-                    w_leaf = np.sum(w_m, axis=1)
-                    P_blk = np.empty((b1 - b0, D_cap), dtype=np.float64)
-                    P_blk[:, 0] = 1.0
-                    P_blk[:, 1:] = P_leaf[bl]
-                    g_b += P_blk.T @ res_leaf
-                    H_bb += (P_blk.T * w_leaf) @ P_blk
-            return nll, g_b, H_bb, tot_m_bg
 
-        cur_nll, g_b, H_bb, tot_m_all = _stream_nll_grad_hess(beta_cap, need_gh=True)
-        for _ in range(30):
-            if float(np.max(np.abs(g_b))) <= 1e-6 * (1.0 + tot_m_all):
-                break
-            ridge = max(1e-10, 1e-8 * float(np.trace(H_bb)) / float(D_cap))
-            try:
-                step_b = np.linalg.solve(H_bb + ridge * eye_cap, g_b)
-            except np.linalg.LinAlgError:
-                step_b = np.linalg.lstsq(H_bb + ridge * eye_cap, g_b, rcond=None)[0]
-            dir_deriv = -float(np.dot(g_b, step_b))
-            if dir_deriv >= 0.0:
-                break
-            alpha_ls = 1.0; accepted = False
-            cand_g = cand_H = None
-            for _ls in range(20):
-                cand_b = beta_cap + alpha_ls * step_b
-                # At alpha_ls == 1.0 (accepted ~99% of Newton steps), compute (nll, g, H) in ONE fused pass!
-                want_gh = (_ls == 0)
-                cand_nll, cg, cH, c_tot = _stream_nll_grad_hess(cand_b, need_gh=want_gh)
-                if cand_nll <= cur_nll + 1e-4 * alpha_ls * dir_deriv:
-                    beta_cap = cand_b; cur_nll = cand_nll; accepted = True
-                    if want_gh:
-                        cand_g, cand_H, tot_m_all = cg, cH, c_tot
-                    break
-                alpha_ls *= 0.5
-            if not accepted:
-                break
-            if float(np.max(np.abs(alpha_ls * step_b))) <= 1e-4 * (1.0 + float(np.max(np.abs(beta_cap)))):
-                break
-            if cand_g is not None:
-                g_b, H_bb = cand_g, cand_H
-            else:
-                cur_nll, g_b, H_bb, tot_m_all = _stream_nll_grad_hess(beta_cap, need_gh=True)
+# ---- the table for the user ---------------------------------------------------------------------------------------------
 
-    # Re-solve each donor's offset on ALL counts with UNIT weights via 1D Armijo damped Newton!
-    if n_nz <= 262144:
-        M_all = np.empty((n_nz, n_act_d), dtype=np.float64)
-        K_all = np.empty((n_nz, n_act_d), dtype=np.float64)
-        L0_all = np.empty((n_nz, n_act_d), dtype=np.float64)
-        for b0 in range(0, n_nz, BLK):
-            b1 = min(n_nz, b0 + BLK); bl = nz_idx[b0:b1]
-            M_all[b0:b1] = X_dAB_nz[:, b0:b1].toarray().T
-            K_all[b0:b1] = X_dA_nz[:, b0:b1].toarray().T
-            eA_d, eB_d, _, _ = _eval_block_e(b0, b1, beta_cap, need_jac=False)
-            L0_all[b0:b1] = _cap_logit_mat(eA_d, eB_d)
-        for idx_d, d in enumerate(act_d):
-            delta_d_full[int(d)] = _solve_1d_armijo_offset(L0_all[:, idx_d], M_all[:, idx_d], K_all[:, idx_d])
+
+def _fragments_in(dataset: ChromatinDataset, where: pd.DataFrame) -> sp.csr_matrix:
+    """How many fragments of each cell (row) have a cut in each of these places (columns).
+
+    Of fragments with the same start, end and cell one counts: the others are PCR duplicates.
+    """
+    chrom, start, end = (where[c].to_numpy() for c in ("chrom", "start", "end"))
+    n_cells, lib = dataset.X_leaf.shape[0], get_native_lib()
+    columns = [np.flatnonzero(chrom == name) for name in dataset.chroms] + [np.flatnonzero(~np.isin(chrom, dataset.chroms))]
+
+    def of_chromosome(cid: int) -> sp.csr_matrix:
+        own = columns[cid]
+        counts = sp.csr_matrix((n_cells, own.size), dtype=np.float32)
+        if cid == len(dataset.chroms) or own.size == 0:
+            return counts
+        fragments = np.array(read_chrom_shard(dataset.shard_dir, cid, len(dataset.chroms))[:, :3], dtype=np.int32, order="C", copy=True)
+        fragments = _dedup_frags_96bit(fragments, lib)
+        left, right, cell = fragments[:, 0], fragments[:, 1] - 1, fragments[:, 2]
+        holding = _holding(start[own], end[own])
+        for cut in (left, right):
+            place, of = holding(cut)
+            if cut is right:                                           # its left cut may lie in the same place
+                new = left[of] < start[own][place]
+                place, of = place[new], of[new]
+            counts = counts + sp.csr_matrix((np.ones(of.size, dtype=np.float32), (cell[of], place)), shape=counts.shape)
+        return counts
+
+    counts = sp.hstack(in_parallel(of_chromosome, len(columns)), format="csr")
+    counts.indices = np.concatenate(columns).astype(counts.indices.dtype)[counts.indices]          # back into the order of the places
+    counts.has_sorted_indices = False
+    return counts
+
+
+def _holding(start: np.ndarray, end: np.ndarray) -> Callable[[np.ndarray], Tuple[np.ndarray, np.ndarray]]:
+    """For positions: the numbers of all intervals that hold them, and which position each of these belongs to."""
+    edges = np.unique(np.concatenate([start, end]))                    # between two edges, all bases lie in the same intervals
+    first = np.searchsorted(edges, start)
+    size = np.searchsorted(edges, end) - first
+    holds = sp.csr_matrix((np.ones(size.sum(), dtype=np.int8), (_ranges(first, size), np.repeat(np.arange(start.size), size))), shape=(edges.size, start.size))
+    many = np.diff(holds.indptr)
+
+    def holding(position: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        at = np.searchsorted(edges, position, side="right") - 1
+        at, ok = np.maximum(at, 0), np.flatnonzero((at >= 0) & (many[at] > 0))
+        return holds.indices[_ranges(holds.indptr[at[ok]], many[at[ok]])], np.repeat(ok, many[at[ok]])
+
+    return holding
+
+
+def _ranges(first: np.ndarray, size: np.ndarray) -> np.ndarray:
+    """first[0], first[0] + 1, ... (size[0] numbers), then the same for first[1], and so on."""
+    return np.repeat(first - np.cumsum(size) + size, size) + np.arange(size.sum())
+
+
+def _places(dataset: ChromatinDataset, elements: Optional[pd.DataFrame]) -> Tuple[sp.csr_matrix, pd.DataFrame, np.ndarray]:
+    """Counts of the cells at each place, where the places are, and their GC content.
+
+    If places are given, the others that do not touch them follow, without a row in the table: they tell what is usual.
+    """
+    X, names = dataset.X_leaf, np.asarray(dataset.chroms, dtype=object)
+    chrom, start, width, gc = dataset.leaf_chrom_idx, dataset.leaf_start_bp, dataset.leaf_width_bp, dataset.leaf_gc.astype(np.float64)
+    if dataset.shard_dir is None:                                      # a matrix: its columns are the places
+        if elements is None:
+            return X.tocsr().astype(np.float32, copy=False), pd.DataFrame({"chrom": names[chrom], "start": start, "end": start + width}), gc
+        where = _in_order(elements, names)
+        M = _leaves_in(dataset, where)
+        columns = pd.DataFrame({"chrom": names[chrom], "start": start, "end": start + width})
+        rest = np.flatnonzero((np.diff(M.indptr) == 0) & ~_touch(columns, where))
+        M = sp.hstack([M, sp.csr_matrix((np.ones(rest.size, dtype=np.float32), (rest, np.arange(rest.size))), shape=(X.shape[1], rest.size))], format="csr")
+        counts = sp.vstack([part @ M for _, _, part in X.iter_row_chunks()], format="csr") if isinstance(X, CompactChromatinStore) else (X.tocsr() @ M).tocsr()
     else:
-        # Compact float32 L0_f32 (~57 MiB on 2.38M bins x 6 donors) -> 1 single streaming pass!
-        L0_f32 = np.empty((n_nz, n_act_d), dtype=np.float32)
-        for b0 in range(0, n_nz, BLK):
-            b1 = min(n_nz, b0 + BLK)
-            eA_d, eB_d, _, _ = _eval_block_e(b0, b1, beta_cap, need_jac=False)
-            L0_f32[b0:b1] = _cap_logit_mat(eA_d, eB_d).astype(np.float32)
-        X_dA_csr = X_dA.tocsr(); X_dAB_csr = X_dAB.tocsr()
-        X_dA_csr.sort_indices(); X_dAB_csr.sort_indices()
-        for idx_d, d in enumerate(act_d):
-            d_i = int(d)
-            r0, r1 = int(X_dAB_csr.indptr[d_i]), int(X_dAB_csr.indptr[d_i + 1])
-            if r1 <= r0:
-                continue
-            cols = X_dAB_csr.indices[r0:r1]
-            m_raw = X_dAB_csr.data[r0:r1].astype(np.float64)
-            a0, a1 = int(X_dA_csr.indptr[d_i]), int(X_dA_csr.indptr[d_i + 1])
-            k_raw = np.zeros(cols.size, dtype=np.float64)
-            if a1 > a0:
-                pos = np.searchsorted(cols, X_dA_csr.indices[a0:a1])
-                k_raw[pos] = X_dA_csr.data[a0:a1].astype(np.float64)
-            loc_d = nz_pm_c[cols]
-            l0_v = np.where(loc_d >= 0, L0_f32[np.maximum(loc_d, 0), idx_d].astype(np.float64), float(np.log(n_dA[d_i] / n_dB[d_i])))
-            delta_d_full[d_i] = _solve_1d_armijo_offset(l0_v, m_raw, k_raw)
-        del L0_f32
-
-    if beta_cap is not None:
-        half_lr = 0.5 * (beta_cap[0] + P_leaf @ beta_cap[1:])
-        return np.exp(half_lr), np.exp(-half_lr), delta_d_full, beta_cap
-    return np.ones(n_leaves, dtype=np.float64), np.ones(n_leaves, dtype=np.float64), delta_d_full, None
-
-def _censored_poisson_g_dg(mu: np.ndarray, C: int) -> Tuple[np.ndarray, np.ndarray]:
-    """Exact censored-Poisson expectation g_C(mu) = E[min(Pois(mu), C)] and derivative g_C'(mu) for any integer C >= 1.
-
-    Uses the exact incomplete-gamma identities (no series truncation, no overflow for any mu >= 0):
-      - C == 1: g_1(mu) = -expm1(-mu),  g_1'(mu) = exp(-mu)
-      - C >= 2: g_C(mu) = mu * gammaincc(C - 1, mu) + C * gammainc(C, mu),  g_C'(mu) = gammaincc(C, mu)
-    """
-    mu_p = np.maximum(np.asarray(mu, dtype=np.float64), 0.0)
-    if C == 1:
-        return -np.expm1(-mu_p), np.exp(-mu_p)
-    q_cm1 = np.clip(gammaincc(float(C), mu_p), 0.0, 1.0)
-    q_cm2 = np.clip(gammaincc(float(C - 1), mu_p), 0.0, 1.0)
-    p_ge_c = np.clip(gammainc(float(C), mu_p), 0.0, 1.0)
-    return mu_p * q_cm2 + float(C) * p_ge_c, q_cm1
+        rest = call_accessible_elements(dataset)
+        rest = where = _in_order(rest[rest["significant"]], names)
+        if elements is not None:
+            where = _in_order(elements, names)
+            rest = rest[~_touch(rest, where)]
+            rest = pd.concat([where, rest], ignore_index=True)
+        M, counts = _leaves_in(dataset, rest), _fragments_in(dataset, rest)
+    total = np.asarray(M.T @ width).ravel()
+    return counts.astype(np.float32, copy=False), where, np.where(total > 0, np.asarray(M.T @ (gc * width)).ravel() / np.maximum(total, 1), 0.5)
 
 
-def _precompute_capped_poisson_null(
-    cnt_AB: np.ndarray,
-    ab_depth: np.ndarray,
-    cap_C: int,
-    n_bins: int = 32,
-    return_rates: bool = False,
-):
-    """Precompute exact censored-Poisson expected count table g_C(lam_j * c_b) ONCE for all cells in A U B.
+def _in_order(elements: pd.DataFrame, names: np.ndarray) -> pd.DataFrame:
+    """chrom, start and end of the places, in the order of the chromosomes ``names``; those on others come last."""
+    where = pd.DataFrame({"chrom": elements["chrom"].astype(str).to_numpy(dtype=object), "start": elements["start"].to_numpy(np.int64), "end": elements["end"].to_numpy(np.int64)})
+    if (where["end"] <= where["start"]).any():
+        raise ValueError("elements must end after they start.")
+    rank = where["chrom"].map({name: c for c, name in enumerate(names)}).fillna(names.size).to_numpy(np.int64)
+    return where.iloc[np.lexsort((where["start"].to_numpy(), rank))].reset_index(drop=True)
 
-    Because the pooled cell set A U B and pooled counts cnt_AB are invariant across every permutation mirror,
-    precomputing `g_mat` (n_nz, n_b) once makes each mirror contrast a single O(P * n_b) matvec (~10 ms)
-    instead of re-solving Newton 21 times (20x faster and strictly order-symmetric between A-vs-B and B-vs-A!).
-    Returns (nz_mask, cell_bin_idx, g_mat).
-    """
-    _g_dg = _censored_poisson_g_dg
 
-    pos_m = ab_depth > 0.0
-    n_pos = int(pos_m.sum())
-    nz = cnt_AB > 0.0
-    if n_pos == 0 or not np.any(nz):
-        empty_g = np.zeros((0, 1), dtype=np.float64)
-        if return_rates:
-            return nz, np.zeros(ab_depth.size, dtype=np.int32), empty_g, np.zeros(0, dtype=np.float64), np.ones(1, dtype=np.float64)
-        return nz, np.zeros(ab_depth.size, dtype=np.int32), empty_g
+def _touch(these: pd.DataFrame, those: pd.DataFrame) -> np.ndarray:
+    """Which of these places share a base with any of those? Both in order."""
+    touch = np.zeros(len(these), dtype=bool)
+    for name, own in these.groupby("chrom", sort=False).indices.items():
+        other = those[those["chrom"] == name]
+        if len(other):
+            before = np.searchsorted(other["start"].to_numpy(), these["end"].to_numpy()[own])          # how many of those start before this one ends
+            reach = np.concatenate([[-1], np.maximum.accumulate(other["end"].to_numpy())])
+            touch[own] = reach[before] > these["start"].to_numpy()[own]
+    return touch
 
-    # Bin all cells in A U B by depth into n_b quantile bins (same bins for every mirror!)
-    pos_d = ab_depth[pos_m]
-    edges = np.unique(np.quantile(pos_d, np.linspace(0.0, 1.0, min(int(n_bins), n_pos) + 1)))
-    if edges.size < 2:
-        cell_bin = np.zeros(ab_depth.size, dtype=np.int32)
-        c_bin = np.array([float(pos_d.mean())], dtype=np.float64)
-        w_bin = np.array([float(n_pos)], dtype=np.float64)
-    else:
-        cell_bin = np.clip(np.searchsorted(edges[1:-1], ab_depth, side="right"), 0, edges.size - 2).astype(np.int32)
-        cell_bin[~pos_m] = -1
-        n_b = int(edges.size - 1)
-        w_bin = np.bincount(cell_bin[pos_m], minlength=n_b).astype(np.float64)
-        s_bin = np.bincount(cell_bin[pos_m], weights=pos_d, minlength=n_b).astype(np.float64)
-        ok_b = w_bin > 0.0
-        # Remap to non-empty bins
-        b_remap = np.full(n_b, -1, dtype=np.int32)
-        b_remap[ok_b] = np.arange(int(ok_b.sum()), dtype=np.int32)
-        cell_bin = np.where(cell_bin >= 0, b_remap[np.maximum(cell_bin, 0)], -1)
-        w_bin = w_bin[ok_b]
-        c_bin = s_bin[ok_b] / w_bin
 
-    c_scale = max(float(np.sum(w_bin * c_bin)) / max(float(w_bin.sum()), 1.0), 1e-12)
-    c_cur = c_bin / c_scale
-    target_bin_sum = c_bin.copy()
-    tot_c = max(float(np.sum(w_bin * c_cur)), 1e-12)
-    l_cur = cnt_AB[nz] / tot_c
-    max_cap_sum = float(cap_C) * float(w_bin.sum())
-    target = np.minimum(cnt_AB[nz], max_cap_sum * (1.0 - 1e-7))
-
-    for _outer in range(50):
-        l_prev = l_cur.copy()
-        c_prev = c_cur.copy()
-        for _ in range(8):
-            mu = l_cur[:, None] * c_cur[None, :]
-            g, dg = _g_dg(mu, cap_C)
-            f_val = (g @ w_bin) - target
-            df_val = np.maximum((dg * c_cur[None, :]) @ w_bin, 1e-15)
-            step_l = f_val / df_val
-            l_cur = np.maximum(l_cur - step_l, 1e-12)
-            if float(np.max(np.abs(step_l) / np.maximum(l_cur, 1e-12))) < 1e-10:
-                break
-        for _ in range(4):
-            mu = l_cur[:, None] * c_cur[None, :]
-            g, dg = _g_dg(mu, cap_C)
-            fb = g.sum(axis=0) - target_bin_sum
-            dfb = np.maximum((dg * l_cur[:, None]).sum(axis=0), 1e-15)
-            step_c = fb / dfb
-            c_cur = np.maximum(c_cur - step_c, 1e-9)
-            if float(np.max(np.abs(step_c) / np.maximum(c_cur, 1e-9))) < 1e-10:
-                break
-        rel_l = float(np.max(np.abs(l_cur - l_prev) / np.maximum(l_cur, 1e-12)))
-        rel_c = float(np.max(np.abs(c_cur - c_prev) / np.maximum(c_cur, 1e-9)))
-        if max(rel_l, rel_c) < 1e-10:
-            break
-
-    g_mat, _ = _g_dg(l_cur[:, None] * c_cur[None, :], cap_C)
-    if return_rates:
-        return nz, cell_bin, g_mat, l_cur, c_cur
-    return nz, cell_bin, g_mat
+def _leaves_in(dataset: ChromatinDataset, where: pd.DataFrame) -> sp.csr_matrix:
+    """Leaves (rows) x places: a leaf belongs to the places that hold its middle; a place that holds no middle takes the leaves at its own."""
+    start, end = dataset.leaf_start_bp, dataset.leaf_start_bp + dataset.leaf_width_bp
+    leaf, place = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.int64)]
+    for c, name in enumerate(dataset.chroms):
+        own, leaves = np.flatnonzero((where["chrom"] == name).to_numpy()), np.flatnonzero(dataset.leaf_chrom_idx == c)
+        if own.size == 0 or leaves.size == 0:
+            continue
+        s, e = where["start"].to_numpy()[own], where["end"].to_numpy()[own]
+        hit, of = _holding(s, e)((start[leaves] + end[leaves]) // 2)
+        narrow = np.setdiff1d(np.arange(own.size), hit)
+        at, small = _holding(start[leaves], end[leaves])((s[narrow] + e[narrow]) // 2)
+        leaf += [leaves[of], leaves[at]]
+        place += [own[hit], own[narrow[small]]]
+    leaf, place = np.concatenate(leaf), np.concatenate(place)
+    return sp.csr_matrix((np.ones(leaf.size, dtype=np.float32), (leaf, place)), shape=(start.size, len(where)))
 
 
 def differential_accessibility(
@@ -736,1057 +1114,68 @@ def differential_accessibility(
     group_b: Optional[np.ndarray] = None,
     donor_labels: Optional[np.ndarray] = None,
     alpha: float = 0.05,
-    n_mirrors: Optional[int] = None,
-    min_width_bp: Optional[int] = None,
-    max_width_bp: Optional[int] = None,
+    *,
+    elements: Optional[pd.DataFrame] = None,
     seed: int = 0,
+    **former: object,
 ) -> pd.DataFrame:
-    """Two-stage continuous multi-scale peak-free differential accessibility.
+    """Places whose accessibility differs between two groups of cells.
 
-    - Zero-copy CSR group sums (`indicator @ X_leaf`) & batched sparse Stage-2 interval projection
-      (eliminates 450 GB full-matrix CSC copies at 1M cells!).
-    - Derives `n_mirrors = max(20, ceil(1 / alpha) - 1)` automatically when `n_mirrors=None`.
-    - Scans Rivera-Walther ladder up to full chromosome length when `max_width_bp=None` (broad-mark safe!).
+    Parameters
+    ----------
+    group_a, group_b : masks over the cells. ``group_b=None``: all cells that are not in A. A cell in both belongs to A.
+    donor_labels : donor of each cell. With it, donors are what varies by chance: differences hold for donors like these. Needs
+        two donors in each group. If some are in both groups, those in A only are used if there are others in B only, and the
+        other way round. Without it, differences hold for the cells of this sample.
+    elements : places to test (``chrom``, ``start``, ``end``), as few as you like. None: the open places of all cells together
+        (``call_accessible_elements``), or the columns of a matrix that came without fragments. Those that do not touch the
+        given ones are counted, too, since they tell what is usual, but not reported.
+    seed : of the random directions from which the search for the main axes of the cells starts. It hardly changes the result.
+    former : ``n_mirrors``, ``min_width_bp`` and ``max_width_bp`` of earlier versions; they have no effect.
+
+    Returns
+    -------
+    One row per place: first the significant ones, the largest difference first. ``counts_a``, ``counts_b``: of all cells of the
+    group. ``log2fc``: A over B against the place of the typical fragment, drawn toward what the place can show. ``lfsr``: a
+    bound on the chance that the place does not differ or differs the other way, in which the other way counts twice.
+    ``qvalue``: mean ``lfsr`` of this row and all surer ones, so ``qvalue <= alpha`` (``significant``) keeps the expected share
+    of false calls below ``alpha``.
     """
-    cols_out = [
-        "chrom", "start", "end", "width_bp", "log2fc",
-        "counts_a", "counts_b", "score", "z_sandwich", "qvalue", "significant",
-    ]
-    X_in = dataset.X_leaf
-    is_store = isinstance(X_in, CompactChromatinStore)
-    n_cells, n_leaves = X_in.shape
-
-    mask_a = np.asarray(group_a, dtype=bool).ravel()
-    if mask_a.size != n_cells:
-        raise ValueError(f"group_a length {mask_a.size} != n_cells {n_cells}.")
-    mask_b = (~mask_a) if group_b is None else (np.asarray(group_b, dtype=bool).ravel() & (~mask_a))
-
-    idx_a = np.flatnonzero(mask_a)
-    idx_b = np.flatnonzero(mask_b)
-    if idx_a.size < 2 or idx_b.size < 2:
-        return pd.DataFrame(columns=cols_out)
-
-    # Derive permutation mirror count directly from requested alpha
-    eff_mirrors = int(n_mirrors) if n_mirrors is not None else max(20, int(np.ceil(1.0 / max(float(alpha), 1e-4))) - 1)
-
-    inv_fano = 1.0 / max(float(getattr(dataset, "count_fano_scale", 1.0)), 1.0)
-    n_frag = np.asarray(X_in.sum(axis=1)).ravel().astype(np.float64) * inv_fano
-    col_tot = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64) * inv_fano
-    # Single shared column-wise Poisson missing-mass censoring detector (consistent inv_fano count scale!)
-    cap_C_active = 0
-    col_max = np.zeros(X_in.shape[1], dtype=np.int64)
-    cap_scale = inv_fano
-    if X_in.nnz > 0:
-        n_act_c = int(np.count_nonzero(n_frag > 0.0))
-        p_act_c = int(np.count_nonzero(col_tot > 0.0))
-        if n_act_c >= 2 and p_act_c >= 2:
-            from ._aj2_core import _detect_column_censoring
-            cap_C_active, col_max, _, cap_scale = _detect_column_censoring(
-                X_in, n_frag, col_tot, n_act_c, p_act_c, inv_fano=inv_fano, check_integer=True, return_scale=True
-            )
-    pos_c = col_tot[col_tot > 0]
-    med_c = float(np.median(pos_c)) if pos_c.size > 0 else 1.0
-    bg_leaf_w = np.minimum(col_tot, med_c) / np.maximum(col_tot, 1.0)
-    gc_arr = dataset.leaf_gc.astype(np.float64)
-    _, _, hist_P, st_params = _build_gc_partition(gc_arr, col_tot * bg_leaf_w, n_bins=GC_BINS)
-    n_gcb = hist_P.shape[0]
-    P_leaf = _eval_stieltjes_deg2(gc_arr, st_params)
-
-    i_ab = np.concatenate([idx_a, idx_b])
-    is_a_ab = np.concatenate([np.ones(idx_a.size, dtype=bool), np.zeros(idx_b.size, dtype=bool)])
-    ord_ab = np.argsort(i_ab, kind="stable")
-    i_ab = i_ab[ord_ab]
-    is_a_ab = is_a_ab[ord_ab]
-
-    design = "cell"
+    if unknown := set(former) - {"n_mirrors", "min_width_bp", "max_width_bp"}:
+        raise TypeError(f"differential_accessibility() has no argument {sorted(unknown)[0]!r}.")
+    if former:
+        warnings.warn("n_mirrors, min_width_bp and max_width_bp have no effect since v0.16.0: places are given, not searched for.", FutureWarning, stacklevel=2)
+    n_cells = dataset.X_leaf.shape[0]
+    in_a = np.asarray(group_a, dtype=bool).ravel()
+    in_b = ~in_a if group_b is None else np.asarray(group_b, dtype=bool).ravel()
+    if in_a.size != n_cells or in_b.size != n_cells:
+        raise ValueError(f"group_a and group_b must have one entry for each of the {n_cells} cells.")
+    in_b = in_b & ~in_a
+    unit = np.arange(n_cells)
     if donor_labels is not None:
-        d_raw = np.asarray(donor_labels)[i_ab]
-        uniq_d, d_inv = np.unique(d_raw, return_inverse=True)
-        n_donors = uniq_d.size
-        cnt_a_d = np.bincount(d_inv, weights=is_a_ab.astype(np.int64), minlength=n_donors)
-        cnt_b_d = np.bincount(d_inv, weights=(~is_a_ab).astype(np.int64), minlength=n_donors)
-        paired_d = (cnt_a_d >= 1) & (cnt_b_d >= 1)
-        pure_a_d = (cnt_a_d >= 1) & (cnt_b_d == 0)
-        pure_b_d = (cnt_b_d >= 1) & (cnt_a_d == 0)
-        if int(paired_d.sum()) >= 2:
-            design = "paired_donor"
-            keep_d_ids = np.flatnonzero(paired_d)
-            d_remap = np.full(n_donors, -1, dtype=np.int32)
-            d_remap[keep_d_ids] = np.arange(keep_d_ids.size, dtype=np.int32)
-            cell_d = d_remap[d_inv]
-            ok_c = cell_d >= 0
-            i_ab = i_ab[ok_c]
-            is_a_ab = is_a_ab[ok_c]
-            cell_d = cell_d[ok_c]
-            n_donors_eff = int(keep_d_ids.size)
-            donor_cells = [np.flatnonzero(cell_d == d) for d in range(n_donors_eff)]
-            donor_n_a = [int(is_a_ab[dc].sum()) for dc in donor_cells]
-        elif int(pure_a_d.sum()) >= 2 and int(pure_b_d.sum()) >= 2:
-            design = "nested_donor"
-            keep_d_ids = np.flatnonzero(pure_a_d | pure_b_d)
-            d_remap = np.full(n_donors, -1, dtype=np.int32)
-            d_remap[keep_d_ids] = np.arange(keep_d_ids.size, dtype=np.int32)
-            cell_d = d_remap[d_inv]
-            ok_c = cell_d >= 0
-            i_ab = i_ab[ok_c]
-            is_a_ab = is_a_ab[ok_c]
-            cell_d = cell_d[ok_c]
-            n_donors_eff = int(keep_d_ids.size)
-            U_d = sp.csr_matrix(
-                (np.full(i_ab.size, np.float32(inv_fano), dtype=np.float32), (cell_d, i_ab)),
-                shape=(n_donors_eff, n_cells),
-            )
-            if is_store:
-                X_unit_csc = sp.csc_matrix(np.vstack([X_in.dot_left(U_d[d].toarray().ravel()) for d in range(n_donors_eff)]), dtype=np.float32)
-            else:
-                X_unit_csc = (U_d @ X_in).tocsc()
-            unit_depth = np.asarray(X_unit_csc.sum(axis=1)).ravel().astype(np.float64)
-            unit_is_a_obs = pure_a_d[keep_d_ids]
-        else:
-            raise ValueError(
-                f"donor_labels has neither >=2 paired donors nor >=2 pure-A and >=2 pure-B donors "
-                f"(paired={int(paired_d.sum())}, pure_A={int(pure_a_d.sum())}, pure_B={int(pure_b_d.sum())})."
-            )
+        labels = np.asarray(donor_labels).ravel()
+        if labels.size != n_cells:
+            raise ValueError(f"donor_labels must have one entry for each of the {n_cells} cells.")
+        if missing := np.count_nonzero(pd.isna(labels) & (in_a | in_b)):
+            raise ValueError(f"donor_labels are missing for {missing} of the cells in A and B.")
+        unit = np.unique(labels.astype(str), return_inverse=True)[1]
+    counts, table, gc = _places(dataset, elements)
+    counts.sum_duplicates()
+    covered = np.asarray(counts.sum(1)).ravel() > 0
+    a, b = in_a & covered, in_b & covered
+    if len(table) == 0 or min(a.sum(), b.sum()) < 2:
+        return pd.DataFrame(columns=DIFFERENCE_COLUMNS)
+    if donor_labels is not None:
+        n_donors = [np.unique(unit[c]).size for c in (a, b)]
+        if min(n_donors) < 2:
+            raise ValueError(f"donor_labels need at least two donors in each group, found {n_donors[0]} in A and {n_donors[1]} in B.")
+    ratio, doubt = compare(counts, a, b, unit, gc, seed)
 
-    cap_cache = None
-    X_csr_ref = None if is_store else (X_in if (sp.isspmatrix_csr(X_in) and X_in.dtype == np.float32) else X_in.tocsr().astype(np.float32))
-    ab_depth = n_frag[i_ab]
-    if cap_C_active > 0:
-        ind_ab = np.zeros(n_cells, dtype=np.float64)
-        ind_ab[i_ab] = cap_scale
-        cnt_ab_pool = X_in.dot_left(ind_ab) if is_store else np.asarray(ind_ab @ X_csr_ref).ravel().astype(np.float64)
-        # Compute cell depth strictly over capped columns (col_max <= cap_C_active) in the exact discrete
-        # censoring quantum (cap_scale) so uncapped chrM/repeat outliers cannot distort the nuclear depth curve!
-        if np.any(col_max > cap_C_active):
-            cap_cm = (col_max <= cap_C_active).astype(np.float64)
-            n_frag_cap = (
-                X_in.dot_right(cap_cm) if (is_store and hasattr(X_in, "dot_right"))
-                else (
-                    np.concatenate([np.asarray(Xc.dot(cap_cm), dtype=np.float64).ravel() for _, _, Xc in X_in.iter_row_chunks(32768)])
-                    if is_store
-                    else np.asarray(X_csr_ref @ cap_cm, dtype=np.float64).ravel()
-                )
-            ) * cap_scale
-            ab_depth_cap = n_frag_cap[i_ab]
-        else:
-            ab_depth_cap = ab_depth * (cap_scale / max(inv_fano, 1e-12))
-        cnt_ab_cap = np.where(col_max <= cap_C_active, cnt_ab_pool, 0.0)
-        nz_c0, cell_bin_c0, g_mat_c0, l_cur_c0, c_cur_c0 = _precompute_capped_poisson_null(
-            cnt_ab_cap, ab_depth_cap, cap_C_active, n_bins=32, return_rates=True
-        )
-        nz_pos_map = np.full(n_leaves, -1, dtype=np.int32)
-        nz_pos_map[nz_c0] = np.arange(int(nz_c0.sum()), dtype=np.int32)
-        max_cap_sum_c0 = float(cap_C_active) * float(np.sum(ab_depth > 0.0))
-        target_nz_c0 = np.minimum(cnt_ab_pool[nz_c0], max_cap_sum_c0 * (1.0 - 1e-7))
-        cap_cache = (nz_c0, cell_bin_c0, g_mat_c0, nz_pos_map, l_cur_c0, c_cur_c0, cap_C_active, target_nz_c0)
-
-    L_eff_bp = float(sum(int(dataset.chrom_lengths[c]) for c in dataset.chroms))
-    base_step = max(1, int(dataset.physics.leaf_bp))
-    min_w_bp = int(min_width_bp) if min_width_bp is not None else max(base_step, int(dataset.physics.nfr_upper_bp))
-    min_w_bins = max(1, min_w_bp // base_step)
-
-    chr_meta = []
-    for cid, cname in enumerate(dataset.chroms):
-        lidx = np.flatnonzero(dataset.leaf_chrom_idx == cid)
-        if lidx.size == 0:
-            continue
-        st = dataset.leaf_start_bp[lidx].astype(np.int64)
-        ord_l = np.argsort(st, kind="stable")
-        lidx = lidx[ord_l]; st = st[ord_l]
-        gb = (st // base_step).astype(np.int64)
-        g_min = int(gb.min())
-        gb_rel = (gb - g_min).astype(np.int32)
-        n_grid = int(gb_rel.max()) + 1
-        chr_meta.append((cid, cname, lidx, st, gb_rel, g_min, n_grid))
-
-    def _cell_group_sums(c_is_a: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, float]:
-        """Zero-copy O(nnz) CSR group sums using indicator @ X (never copies the full matrix!)."""
-        ind_a = np.zeros(n_cells, dtype=np.float64)
-        ind_b = np.zeros(n_cells, dtype=np.float64)
-        ind_a[i_ab[c_is_a]] = inv_fano
-        ind_b[i_ab[~c_is_a]] = inv_fano
-        if is_store:
-            cnt_a = X_in.dot_left(ind_a)
-            cnt_b = X_in.dot_left(ind_b)
-        else:
-            cnt_a = np.asarray(ind_a @ X_csr_ref).ravel().astype(np.float64)
-            cnt_b = np.asarray(ind_b @ X_csr_ref).ravel().astype(np.float64)
-        return cnt_a, cnt_b, float(ab_depth[c_is_a].sum()), float(ab_depth[~c_is_a].sum())
-
-    def _cell_interval_fano_batched(
-        iv_items: List[Tuple[np.ndarray, float, float]],
-        c_is_a: np.ndarray,
-        w_A_full: np.ndarray,
-        w_B_full: np.ndarray,
-        bess_A: float,
-        bess_B: float,
-        is_a_full: np.ndarray,
-        is_b_full: np.ndarray,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Compute exact per-interval cell-level Fano factors across all chroms in ONE streaming pass."""
-        n_iv = len(iv_items)
-        if n_iv == 0:
-            return np.ones(0, dtype=np.float64), np.ones(0, dtype=np.float64)
-
-        rows_m, cols_m = [], []
-        k_A_arr = np.empty(n_iv, dtype=np.float64)
-        k_B_arr = np.empty(n_iv, dtype=np.float64)
-        for j_iv, (iv_leaves, k_A, k_B) in enumerate(iv_items):
-            k_A_arr[j_iv] = k_A
-            k_B_arr[j_iv] = k_B
-            rows_m.append(iv_leaves.astype(np.int32, copy=False))
-            cols_m.append(np.full(iv_leaves.size, j_iv, dtype=np.int32))
-        all_rows_m = np.concatenate(rows_m)
-        all_cols_m = np.concatenate(cols_m)
-        M_iv = sp.csc_matrix(
-            (np.full(all_rows_m.size, np.float32(inv_fano), dtype=np.float32), (all_rows_m, all_cols_m)),
-            shape=(n_leaves, n_iv),
-            dtype=np.float32,
-        )
-
-        sum_y2_A = np.zeros(n_iv, dtype=np.float64)
-        sum_yw_A = np.zeros(n_iv, dtype=np.float64)
-        sum_y2_B = np.zeros(n_iv, dtype=np.float64)
-        sum_yw_B = np.zeros(n_iv, dtype=np.float64)
-        sum_w2_A = float(np.sum(w_A_full * w_A_full))
-        sum_w2_B = float(np.sum(w_B_full * w_B_full))
-
-        chunk_sz = 4096
-        if is_store:
-            chunk_iter = X_in.iter_row_chunks(chunk_sz, dtype=np.float32)
-        else:
-            chunk_iter = (
-                (s0, min(n_cells, s0 + chunk_sz), X_csr_ref if (s0 == 0 and n_cells <= chunk_sz) else X_csr_ref[s0 : min(n_cells, s0 + chunk_sz)])
-                for s0 in range(0, n_cells, chunk_sz)
-            )
-        for s0, s1, Xc in chunk_iter:
-            ma = is_a_full[s0:s1]
-            mb = is_b_full[s0:s1]
-            if not (np.any(ma) or np.any(mb)):
-                continue
-            Yc = (Xc @ M_iv).tocsr()
-            if np.any(ma):
-                Ya = Yc[ma]
-                Ya2 = Ya.astype(np.float64); Ya2.data = Ya2.data ** 2
-                sum_y2_A += np.asarray(Ya2.sum(axis=0)).ravel()
-                sum_yw_A += np.asarray(w_A_full[s0:s1][ma] @ Ya).ravel()
-            if np.any(mb):
-                Yb = Yc[mb]
-                Yb2 = Yb.astype(np.float64); Yb2.data = Yb2.data ** 2
-                sum_y2_B += np.asarray(Yb2.sum(axis=0)).ravel()
-                sum_yw_B += np.asarray(w_B_full[s0:s1][mb] @ Yb).ravel()
-
-        num_A = np.maximum(0.0, sum_y2_A - 2.0 * k_A_arr * sum_yw_A + (k_A_arr ** 2) * sum_w2_A)
-        num_B = np.maximum(0.0, sum_y2_B - 2.0 * k_B_arr * sum_yw_B + (k_B_arr ** 2) * sum_w2_B)
-        phi_A = np.where(k_A_arr >= 1.0, bess_A * num_A / np.maximum(k_A_arr, 1.0), 1.0)
-        phi_B = np.where(k_B_arr >= 1.0, bess_B * num_B / np.maximum(k_B_arr, 1.0), 1.0)
-        return phi_A, phi_B
-
-    def _run_one_contrast(contrast_spec):
-        """Run identical Stage 1 + Stage 2 on observed contrast or one exchangeable permutation mirror."""
-        if design == "paired_donor":
-            c_is_a = contrast_spec
-            rows_pa = np.flatnonzero(c_is_a)
-            rows_pb = np.flatnonzero(~c_is_a)
-            U_dA = sp.csr_matrix((np.full(rows_pa.size, np.float32(inv_fano), dtype=np.float32), (cell_d[rows_pa], i_ab[rows_pa])), shape=(n_donors_eff, n_cells))
-            U_dB = sp.csr_matrix((np.full(rows_pb.size, np.float32(inv_fano), dtype=np.float32), (cell_d[rows_pb], i_ab[rows_pb])), shape=(n_donors_eff, n_cells))
-            if is_store:
-                X_dA_cur = sp.csc_matrix(np.vstack([X_in.dot_left(U_dA[d].toarray().ravel()) for d in range(n_donors_eff)]), dtype=np.float32)
-                X_dB_cur = sp.csc_matrix(np.vstack([X_in.dot_left(U_dB[d].toarray().ravel()) for d in range(n_donors_eff)]), dtype=np.float32)
-            else:
-                X_dA_cur = (U_dA @ X_in).tocsc()
-                X_dB_cur = (U_dB @ X_in).tocsc()
-            n_dA_cur = np.asarray(X_dA_cur.sum(axis=1)).ravel().astype(np.float64)
-            n_dB_cur = np.asarray(X_dB_cur.sum(axis=1)).ravel().astype(np.float64)
-            cnt_A_leaf = np.asarray(X_dA_cur.sum(axis=0)).ravel().astype(np.float64)
-            cnt_B_leaf = np.asarray(X_dB_cur.sum(axis=0)).ravel().astype(np.float64)
-            tot_A = float(n_dA_cur.sum())
-            tot_B = float(n_dB_cur.sum())
-        elif design == "nested_donor":
-            u_is_a = contrast_spec
-            cnt_A_leaf = np.asarray(X_unit_csc[u_is_a].sum(axis=0)).ravel().astype(np.float64)
-            cnt_B_leaf = np.asarray(X_unit_csc[~u_is_a].sum(axis=0)).ravel().astype(np.float64)
-            tot_A = float(unit_depth[u_is_a].sum())
-            tot_B = float(unit_depth[~u_is_a].sum())
-            eA_s = max(float(unit_depth[u_is_a].sum()), 1e-12)
-            eB_s = max(float(unit_depth[~u_is_a].sum()), 1e-12)
-            w_A_u = unit_depth[u_is_a] / eA_s
-            w_B_u = unit_depth[~u_is_a] / eB_s
-            bess_A_u = 1.0 / max(1.0 - float(np.sum(w_A_u * w_A_u)), 1e-6)
-            bess_B_u = 1.0 / max(1.0 - float(np.sum(w_B_u * w_B_u)), 1e-6)
-        else:
-            c_is_a = contrast_spec
-            cnt_A_leaf, cnt_B_leaf, tot_A, tot_B = _cell_group_sums(c_is_a)
-            # Hoist cell exposure weights ONCE per contrast (never recomputed inside interval loop!)
-            is_a_full = np.zeros(n_cells, dtype=bool)
-            is_b_full = np.zeros(n_cells, dtype=bool)
-            is_a_full[i_ab[c_is_a]] = True
-            is_b_full[i_ab[~c_is_a]] = True
-            eA_s = max(tot_A, 1e-12)
-            eB_s = max(tot_B, 1e-12)
-            w_A_full = np.where(is_a_full, n_frag / eA_s, 0.0)
-            w_B_full = np.where(is_b_full, n_frag / eB_s, 0.0)
-            bess_A_c = 1.0 / max(1.0 - float(np.sum(w_A_full * w_A_full)), 1e-6)
-            bess_B_c = 1.0 / max(1.0 - float(np.sum(w_B_full * w_B_full)), 1e-6)
-
-        cnt_AB_leaf = cnt_A_leaf + cnt_B_leaf
-        if design == "paired_donor":
-            X_dAB_csr = (X_dA_cur + X_dB_cur).tocsr()
-            w_dA_cap, w_dB_cap = None, None
-            cap_args_paired = None
-            if cap_cache is not None and cap_cache[2].shape[0] > 0:
-                nz_cap, cell_bin_cap, g_mat_cap, nz_pos_map, l_cur_cap, c_cur_cap, cap_C_c, target_nz_cap = cap_cache
-                n_b_cap = g_mat_cap.shape[1]
-                w_dA_cap = np.zeros((n_donors_eff, n_b_cap), dtype=np.float64)
-                w_dB_cap = np.zeros((n_donors_eff, n_b_cap), dtype=np.float64)
-                for d_i in range(n_donors_eff):
-                    dc = donor_cells[d_i]
-                    cb_d = cell_bin_cap[dc]
-                    ma_d = c_is_a[dc] & (cb_d >= 0)
-                    mb_d = (~c_is_a[dc]) & (cb_d >= 0)
-                    if np.any(ma_d):
-                        w_dA_cap[d_i] = np.bincount(cb_d[ma_d], minlength=n_b_cap)
-                    if np.any(mb_d):
-                        w_dB_cap[d_i] = np.bincount(cb_d[mb_d], minlength=n_b_cap)
-                cap_args_paired = (nz_cap, nz_pos_map, g_mat_cap, l_cur_cap, c_cur_cap, cap_C_c, target_nz_cap, w_dA_cap, w_dB_cap)
-            hA_leaf, hB_leaf, delta_d_paired, beta_cap_paired = _fit_conditional_gc_p0_paired(
-                X_dA_cur, X_dAB_csr, n_dA_cur, n_dB_cur, bg_leaf_w, P_leaf, n_gcb,
-                cap_args=cap_args_paired,
-            )
-            log_gc_leaf = np.log(np.maximum(hA_leaf, 1e-300)) - np.log(np.maximum(hB_leaf, 1e-300))
-            logit_base_d = np.where(
-                (n_dA_cur > 0.0) & (n_dB_cur > 0.0),
-                np.log(np.maximum(n_dA_cur, 1e-300) / np.maximum(n_dB_cur, 1e-300)) + delta_d_paired,
-                np.where(n_dA_cur > 0.0, 30.0, -30.0),
-            )
-            # Exact donor-stratified Stage-1 null expectation: sum_d (X_dA + X_dB) * p0_{d,j}
-            ea_leaf = np.zeros(n_leaves, dtype=np.float64)
-            if w_dA_cap is not None:
-                nz_idx_s1 = np.flatnonzero(nz_cap)
-                n_nz_s1 = int(nz_idx_s1.size)
-                w_dA_T_s1 = np.ascontiguousarray(w_dA_cap.T, dtype=np.float64)
-                w_dB_T_s1 = np.ascontiguousarray(w_dB_cap.T, dtype=np.float64)
-                wA_tot_s1 = np.sum(w_dA_cap, axis=0)
-                wB_tot_s1 = np.sum(w_dB_cap, axis=0)
-                X_dAB_csc_s1 = (X_dA_cur + X_dB_cur).tocsc()[:, nz_idx_s1].tocsc()
-                dd_pos = np.where(delta_d_paired >= 0.0, 1.0, np.exp(np.minimum(delta_d_paired, 0.0)))[None, :]
-                dd_neg = np.where(delta_d_paired >= 0.0, np.exp(-np.maximum(delta_d_paired, 0.0)), 1.0)[None, :]
-                for b0 in range(0, n_nz_s1, 16384):
-                    b1 = min(n_nz_s1, b0 + 16384)
-                    bl = nz_idx_s1[b0:b1]
-                    if beta_cap_paired is None or not np.any(beta_cap_paired):
-                        g_blk = g_mat_cap[b0:b1]
-                        with _blas_lock_if_needed():
-                            eA_m = (g_blk @ w_dA_T_s1) * dd_pos
-                            eB_m = (g_blk @ w_dB_T_s1) * dd_neg
-                    else:
-                        with _blas_lock_if_needed():
-                            eta_b = beta_cap_paired[0] + P_leaf[bl] @ beta_cap_paired[1:]
-                        eA_m, eB_m, _, _ = _solve_censored_gc_block(
-                            l_cur_cap[b0:b1], c_cur_cap, eta_b, wA_tot_s1, wB_tot_s1,
-                            target_nz_cap[b0:b1], cap_C_c, w_dA_T_s1, w_dB_T_s1, need_jac=False,
-                        )
-                        eA_m *= dd_pos; eB_m *= dd_neg
-                    p0_m = np.clip(eA_m / np.maximum(eA_m + eB_m, 1e-15), 1e-12, 1.0 - 1e-12)
-                    M_blk = X_dAB_csc_s1[:, b0:b1].toarray().T.astype(np.float64)
-                    ea_leaf[bl] = np.sum(M_blk * p0_m, axis=1)
-            else:
-                for d_i in range(n_donors_eff):
-                    r0_d, r1_d = int(X_dAB_csr.indptr[d_i]), int(X_dAB_csr.indptr[d_i + 1])
-                    if r1_d <= r0_d:
-                        continue
-                    cols_d = X_dAB_csr.indices[r0_d:r1_d]
-                    vals_d = X_dAB_csr.data[r0_d:r1_d].astype(np.float64)
-                    p0_dj = np.clip(expit(float(logit_base_d[d_i]) + log_gc_leaf[cols_d]), 1e-12, 1.0 - 1e-12)
-                    ea_leaf[cols_d] += vals_d * p0_dj
-            p0_leaf = np.where(cnt_AB_leaf > 0.0, np.clip(ea_leaf / np.maximum(cnt_AB_leaf, 1e-12), 1e-12, 1.0 - 1e-12), 0.5)
-        else:
-            if cap_cache is not None:
-                nz_cap, cell_bin_cap, g_mat_cap = cap_cache[0], cap_cache[1], cap_cache[2]
-                n_b_cap = g_mat_cap.shape[1]
-                if g_mat_cap.shape[0] > 0:
-                    c_is_a_eff = u_is_a[cell_d] if design == "nested_donor" else c_is_a
-                    ba_m = c_is_a_eff & (cell_bin_cap >= 0)
-                    bb_m = (~c_is_a_eff) & (cell_bin_cap >= 0)
-                    wA_b = np.bincount(cell_bin_cap[ba_m], minlength=n_b_cap).astype(np.float64)
-                    wB_b = np.bincount(cell_bin_cap[bb_m], minlength=n_b_cap).astype(np.float64)
-                    with _blas_lock_if_needed():
-                        eA_base = g_mat_cap @ wA_b
-                        eB_base = g_mat_cap @ wB_b
-                    p_cap = np.full(n_leaves, float(np.clip(tot_A / max(tot_A + tot_B, 1e-12), 1e-12, 1.0 - 1e-12)), dtype=np.float64)
-                    p_cap[nz_cap] = np.clip(eA_base / np.maximum(eA_base + eB_base, 1e-15), 1e-12, 1.0 - 1e-12)
-                    base_logit_cap = np.log(p_cap / (1.0 - p_cap))
-                    p0_leaf, _, _ = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb, base_logit=base_logit_cap)
-                else:
-                    p0_leaf, _, _ = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb)
-            else:
-                p0_leaf, _, _ = _fit_conditional_gc_p0(cnt_A_leaf, cnt_B_leaf, tot_A, tot_B, bg_leaf_w, P_leaf, n_gcb)
-
-        records = []
-        cell_pending = []
-        for cid, cname, lidx, st, gb_rel, g_min, n_grid in chr_meta:
-            cA = cnt_A_leaf[lidx]
-            cAB = cnt_AB_leaf[lidx]
-            if float(cAB.sum()) < 3.0:
-                continue
-            p0_c = p0_leaf[lidx]
-            gA = np.bincount(gb_rel, weights=cA, minlength=n_grid)
-            gAB = np.bincount(gb_rel, weights=cAB, minlength=n_grid)
-            gEA = np.bincount(gb_rel, weights=p0_c * cAB, minlength=n_grid)
-            gEAB = gAB
-
-            pref_A = np.concatenate([[0.0], np.cumsum(gA)])
-            pref_AB = np.concatenate([[0.0], np.cumsum(gAB)])
-            pref_EA = np.concatenate([[0.0], np.cumsum(gEA)])
-            pref_EAB = np.concatenate([[0.0], np.cumsum(gEAB)])
-
-            # Uncapped max_width_bp scans up to full chromosome length
-            max_w_bins_c = n_grid if max_width_bp is None else max(min_w_bins, int(max_width_bp) // base_step)
-            s_b, e_b, t_ms, glr_z = _run_rw_scan_1d(
-                pref_A, pref_AB, pref_EA, pref_EAB,
-                step_bp=float(base_step), L_eff_bp=L_eff_bp,
-                min_w_bins=min_w_bins, max_w_bins=max_w_bins_c,
-                screen_thresh=-0.5, max_out=None,
-            )
-            if s_b.size == 0:
-                continue
-
-            # Pre-filter valid intervals on this chromosome
-            valid_ivs = []
-            for sb, eb, t_val, gz in zip(s_b, e_b, t_ms, glr_z):
-                st_bp = int((int(sb) + g_min) * base_step)
-                en_bp = int((int(eb) + g_min) * base_step)
-                width_bp = max(base_step, en_bp - st_bp)
-                l0 = int(np.searchsorted(st, st_bp, side="left"))
-                l1 = int(np.searchsorted(st, en_bp, side="left"))
-                if l1 <= l0:
-                    continue
-                k_A = float(cA[l0:l1].sum())
-                m_AB = float(cAB[l0:l1].sum())
-                if m_AB < 3.0:
-                    continue
-                k_B = m_AB - k_A
-                p0_I = float(np.clip(np.sum(p0_c[l0:l1] * cAB[l0:l1]) / max(m_AB, 1e-12), 1e-12, 1.0 - 1e-12))
-                valid_ivs.append((st_bp, en_bp, width_bp, l0, l1, k_A, k_B, m_AB, p0_I, float(gz)))
-            if not valid_ivs:
-                continue
-
-            if design == "cell":
-                for st_bp, en_bp, width_bp, l0, l1, k_A, k_B, m_AB, p0_I, gz in valid_ivs:
-                    cell_pending.append((cname, st_bp, en_bp, width_bp, lidx[l0:l1], k_A, k_B, m_AB, p0_I, gz))
-                continue
-
-            if design == "paired_donor":
-                X_cA = X_dA_cur[:, lidx]
-                X_cB = X_dB_cur[:, lidx]
-                pref_ea_chr_cap = None
-                if w_dA_cap is not None:
-                    # Compute exact per-donor expected A-counts ONCE per chromosome in 16,384-leaf blocks
-                    # strictly over leaves covered by candidate intervals, then read each interval in O(1)!
-                    chr_cov = np.zeros(lidx.size, dtype=bool)
-                    for _iv in valid_ivs:
-                        chr_cov[_iv[3]:_iv[4]] = True
-                    u_chr = np.flatnonzero(chr_cov)
-                    ea_chr_d = np.zeros((lidx.size, n_donors_eff), dtype=np.float64)
-                    if u_chr.size > 0:
-                        X_cAB_u = (X_cA[:, u_chr] + X_cB[:, u_chr]).tocsc()
-                        for u0 in range(0, u_chr.size, 16384):
-                            u1 = min(u_chr.size, u0 + 16384)
-                            uc_blk = u_chr[u0:u1]
-                            g_u = lidx[uc_blk]
-                            loc_u = nz_pos_map[g_u]
-                            ok_u = loc_u >= 0
-                            p0_u_mat = np.full((uc_blk.size, n_donors_eff), 0.5, dtype=np.float64)
-                            if np.any(ok_u):
-                                lu_ok = loc_u[ok_u]
-                                if beta_cap_paired is None or not np.any(beta_cap_paired):
-                                    g_iv = g_mat_cap[lu_ok]
-                                    with _blas_lock_if_needed():
-                                        eA_iv = (g_iv @ w_dA_T_s1) * dd_pos
-                                        eB_iv = (g_iv @ w_dB_T_s1) * dd_neg
-                                else:
-                                    with _blas_lock_if_needed():
-                                        eta_iv = beta_cap_paired[0] + P_leaf[g_u[ok_u]] @ beta_cap_paired[1:]
-                                    eA_iv, eB_iv, _, _ = _solve_censored_gc_block(
-                                        l_cur_cap[lu_ok], c_cur_cap, eta_iv, wA_tot_s1, wB_tot_s1,
-                                        target_nz_cap[lu_ok], cap_C_c, w_dA_T_s1, w_dB_T_s1, need_jac=False,
-                                    )
-                                    eA_iv *= dd_pos; eB_iv *= dd_neg
-                                p0_u_mat[ok_u] = np.clip(eA_iv / np.maximum(eA_iv + eB_iv, 1e-15), 1e-12, 1.0 - 1e-12)
-                            M_u = X_cAB_u[:, u0:u1].toarray().T.astype(np.float64)
-                            ea_chr_d[uc_blk] = M_u * p0_u_mat
-                    pref_ea_chr_cap = np.vstack([np.zeros((1, n_donors_eff), dtype=np.float64), np.cumsum(ea_chr_d, axis=0)])
-            else:
-                X_cU = X_unit_csc[:, lidx]
-
-            for st_bp, en_bp, width_bp, l0, l1, k_A, k_B, m_AB, p0_I, gz in valid_ivs:
-                if design == "paired_donor":
-                    X_iv_A = X_cA[:, l0:l1]
-                    X_iv_B = X_cB[:, l0:l1]
-                    yA_d = np.asarray(X_iv_A.sum(axis=1)).ravel().astype(np.float64)
-                    yB_d = np.asarray(X_iv_B.sum(axis=1)).ravel().astype(np.float64)
-                    m_d = yA_d + yB_d
-                    if pref_ea_chr_cap is not None:
-                        ea_iv_d = pref_ea_chr_cap[l1] - pref_ea_chr_cap[l0]
-                    else:
-                        X_iv_AB = (X_iv_A + X_iv_B).tocsr()
-                        iv_leaves = lidx[l0:l1]
-                        ea_iv_d = np.zeros(n_donors_eff, dtype=np.float64)
-                        lgc_sub = log_gc_leaf[iv_leaves]
-                        for d_i in range(n_donors_eff):
-                            r0_i, r1_i = int(X_iv_AB.indptr[d_i]), int(X_iv_AB.indptr[d_i + 1])
-                            if r1_i <= r0_i:
-                                continue
-                            c_loc = X_iv_AB.indices[r0_i:r1_i]
-                            v_loc = X_iv_AB.data[r0_i:r1_i].astype(np.float64)
-                            p0_loc = np.clip(expit(float(logit_base_d[d_i]) + lgc_sub[c_loc]), 1e-12, 1.0 - 1e-12)
-                            ea_iv_d[d_i] = float(np.sum(v_loc * p0_loc))
-                    p0_d = np.where(m_d > 0.0, np.clip(ea_iv_d / np.maximum(m_d, 1e-12), 1e-12, 1.0 - 1e-12), 0.5)
-                    logit0 = np.log(p0_d / (1.0 - p0_d))
-                    delta = 0.0
-                    k_A_d_sum = float(np.sum(yA_d))
-                    eps_d = 1e-9
-                    def _nll_1d(dl: float) -> float:
-                        et = logit0 + dl
-                        return float(np.sum(m_d * np.logaddexp(0.0, et))) - k_A_d_sum * dl + 0.5 * eps_d * dl * dl
-                    cur_1d = _nll_1d(delta)
-                    for _ in range(50):
-                        p1_d = expit(logit0 + delta)
-                        g_dl = k_A_d_sum - float(np.sum(m_d * p1_d)) - eps_d * delta
-                        if abs(g_dl) <= 1e-7 * (1.0 + m_AB):
-                            break
-                        h_dl = float(np.sum(m_d * p1_d * (1.0 - p1_d))) + eps_d
-                        step_dl = g_dl / h_dl
-                        a_ls = 1.0
-                        for _ls in range(25):
-                            c_dl = delta + a_ls * step_dl
-                            c_nll = _nll_1d(c_dl)
-                            if c_nll <= cur_1d - 1e-4 * a_ls * g_dl * step_dl:
-                                delta = c_dl
-                                cur_1d = c_nll
-                                break
-                            a_ls *= 0.5
-                        if abs(a_ls * step_dl) <= 1e-8 * (1.0 + abs(delta)):
-                            break
-                    act_d = m_d > 0.0
-                    D_act = int(np.count_nonzero(act_d))
-                    m_act = m_d[act_d]
-                    d_eff_m = (float(np.sum(m_act)) ** 2) / max(float(np.sum(m_act * m_act)), 1e-12) if D_act >= 2 else 0.0
-                    if D_act < 2 or d_eff_m < 1.5:
-                        continue
-                    p1_d = np.clip(expit(logit0 + delta), 1e-12, 1.0 - 1e-12)
-                    w1_d = (m_d * p1_d * (1.0 - p1_d))[act_d]
-                    v_exp_1 = float(np.sum(w1_d))
-                    # Bell-McCaffrey (2002) CR2 leverage adjustment prevents a single dominant donor from collapsing its own residual
-                    h_lev = np.clip(w1_d / max(v_exp_1, 1e-12), 0.0, 1.0 - 1e-6)
-                    e_cr2 = (yA_d - m_d * p1_d)[act_d] / np.sqrt(1.0 - h_lev)
-                    phi_paired = max(1.0, float(np.sum(e_cr2 * e_cr2)) / max(v_exp_1, 1e-12))
-                    p0_strat = float(np.clip(np.sum(m_d * p0_d) / max(m_AB, 1e-12), 1e-12, 1.0 - 1e-12))
-                    gz_strat = float(_signed_binom_glr_vec(np.array([k_A_d_sum]), np.array([m_AB]), np.array([p0_strat]))[0])
-                    z_sand = gz_strat / np.sqrt(phi_paired)
-                else:
-                    y_u = np.asarray(X_cU[:, l0:l1].sum(axis=1)).ravel().astype(np.float64)
-                    r_A = y_u[u_is_a] - k_A * w_A_u
-                    r_B = y_u[~u_is_a] - k_B * w_B_u
-                    phi_A = (bess_A_u * float(np.sum(r_A * r_A)) / max(k_A, 1.0)) if k_A >= 1.0 else 1.0
-                    phi_B = (bess_B_u * float(np.sum(r_B * r_B)) / max(k_B, 1.0)) if k_B >= 1.0 else 1.0
-                    phi_eff = max(1.0, (1.0 - p0_I) * phi_A + p0_I * phi_B)
-                    z_sand = gz / np.sqrt(phi_eff)
-
-                pen = float(np.sqrt(2.0 * np.log(max(np.e, np.e * L_eff_bp / float(width_bp)))))
-                t_final = (z_sand - pen) if z_sand >= 0.0 else (z_sand + pen)
-                if (z_sand >= 0.0 and t_final <= 0.0) or (z_sand < 0.0 and t_final >= 0.0):
-                    continue
-                if design == "paired_donor":
-                    # Common within-donor conditional log2 rate ratio with 0.5-count null-centered shrinkage
-                    logit_s = float(np.log(p0_strat / (1.0 - p0_strat)))
-                    delta_fc = float(delta)
-                    def _nll_fc(dl: float) -> float:
-                        return (
-                            float(np.sum(m_d * np.logaddexp(0.0, logit0 + dl)))
-                            + 0.5 * float(np.logaddexp(0.0, logit_s + dl))
-                            - (k_A_d_sum + 0.5 * p0_strat) * dl
-                        )
-                    cur_fc = _nll_fc(delta_fc)
-                    for _ in range(50):
-                        p1_fc = expit(logit0 + delta_fc)
-                        p_pr = float(expit(logit_s + delta_fc))
-                        g_fc = (k_A_d_sum + 0.5 * p0_strat) - float(np.sum(m_d * p1_fc)) - 0.5 * p_pr
-                        if abs(g_fc) <= 1e-7 * (1.0 + m_AB):
-                            break
-                        h_fc = float(np.sum(m_d * p1_fc * (1.0 - p1_fc))) + 0.5 * p_pr * (1.0 - p_pr) + 1e-9
-                        st_fc = g_fc / h_fc
-                        a_ls = 1.0
-                        for _ls in range(25):
-                            c_fc = delta_fc + a_ls * st_fc
-                            c_nll = _nll_fc(c_fc)
-                            if c_nll <= cur_fc - 1e-4 * a_ls * g_fc * st_fc:
-                                delta_fc = c_fc
-                                cur_fc = c_nll
-                                break
-                            a_ls *= 0.5
-                        if abs(a_ls * st_fc) <= 1e-8 * (1.0 + abs(delta_fc)):
-                            break
-                    l2fc = float(delta_fc / np.log(2.0))
-                else:
-                    rate_a = (k_A + 0.5) / max(m_AB * p0_I + 0.5, 1e-12)
-                    rate_b = (k_B + 0.5) / max(m_AB * (1.0 - p0_I) + 0.5, 1e-12)
-                    l2fc = float(np.log2(max(rate_a, 1e-12) / max(rate_b, 1e-12)))
-                records.append((cname, st_bp, en_bp, width_bp, l2fc, k_A, k_B, t_final, z_sand))
-
-        if design == "cell" and cell_pending:
-            phi_A_all, phi_B_all = _cell_interval_fano_batched(
-                [(x[4], x[5], x[6]) for x in cell_pending],
-                c_is_a, w_A_full, w_B_full, bess_A_c, bess_B_c, is_a_full, is_b_full,
-            )
-            for idx_v, (cname, st_bp, en_bp, width_bp, _iv_l, k_A, k_B, m_AB, p0_I, gz) in enumerate(cell_pending):
-                phi_eff = max(1.0, (1.0 - p0_I) * float(phi_A_all[idx_v]) + p0_I * float(phi_B_all[idx_v]))
-                z_sand = gz / np.sqrt(phi_eff)
-                pen = float(np.sqrt(2.0 * np.log(max(np.e, np.e * L_eff_bp / float(width_bp)))))
-                t_final = (z_sand - pen) if z_sand >= 0.0 else (z_sand + pen)
-                if (z_sand >= 0.0 and t_final <= 0.0) or (z_sand < 0.0 and t_final >= 0.0):
-                    continue
-                rate_a = (k_A + 0.5) / max(m_AB * p0_I + 0.5, 1e-12)
-                rate_b = (k_B + 0.5) / max(m_AB * (1.0 - p0_I) + 0.5, 1e-12)
-                l2fc = float(np.log2(max(rate_a, 1e-12) / max(rate_b, 1e-12)))
-                records.append((cname, st_bp, en_bp, width_bp, l2fc, k_A, k_B, t_final, z_sand))
-        return records
-
-    obs_spec = unit_is_a_obs if design == "nested_donor" else is_a_ab
-    obs_recs = _run_one_contrast(obs_spec)
-    if not obs_recs:
-        return pd.DataFrame(columns=cols_out)
-
-    rng = np.random.default_rng(seed + 4242)
-    null_scores_all = []
-    null_max_list = []
-    actual_mirrors = 0
-
-    if design == "paired_donor":
-        mirror_specs = []
-        for _ in range(eff_mirrors):
-            perm = np.zeros(i_ab.size, dtype=bool)
-            for dc, na_d in zip(donor_cells, donor_n_a):
-                if na_d > 0:
-                    perm[rng.choice(dc, size=na_d, replace=False)] = True
-            mirror_specs.append(perm)
-    elif design == "nested_donor":
-        n_ua = int(unit_is_a_obs.sum())
-        mirror_specs = []
-        attempts = 0
-        seen_perms = {tuple(unit_is_a_obs.tolist()), tuple((~unit_is_a_obs).tolist())}
-        while len(mirror_specs) < eff_mirrors and attempts < eff_mirrors * 40:
-            attempts += 1
-            perm = np.zeros(n_donors_eff, dtype=bool)
-            perm[rng.choice(n_donors_eff, size=n_ua, replace=False)] = True
-            key_p = tuple(perm.tolist())
-            if key_p not in seen_perms:
-                seen_perms.add(key_p)
-                mirror_specs.append(perm)
-        if not mirror_specs:
-            for _ in range(min(eff_mirrors, 4)):
-                perm = np.zeros(n_donors_eff, dtype=bool)
-                perm[rng.choice(n_donors_eff, size=n_ua, replace=False)] = True
-                if not np.array_equal(perm, unit_is_a_obs):
-                    mirror_specs.append(perm)
-    else:
-        n_ca = int(is_a_ab.sum())
-        mirror_specs = []
-        for _ in range(eff_mirrors):
-            perm = np.zeros(i_ab.size, dtype=bool)
-            perm[rng.choice(i_ab.size, size=n_ca, replace=False)] = True
-            mirror_specs.append(perm)
-
-    # All mirror contrasts are strictly read-only & independent; running them across threads parallelizes
-    # GIL-releasing C++20 Rivera-Walther scans and SciPy sparse matvecs with bit-exact deterministic ordering.
-    import os as _os_da
-    from concurrent.futures import ThreadPoolExecutor as _TPE_da
-    # INFRA/TILE concurrency cap: cap parallel mirror workers at 4 to avoid OpenMP thread
-    # oversubscription and bound concurrent streaming matvec scratch buffers on deep datasets.
-    _omp_t = int(_os_da.environ.get("OMP_NUM_THREADS", "0") or 0)
-    _n_w = min(len(mirror_specs), 4, _omp_t if _omp_t > 0 else min(_os_da.cpu_count() or 1, 4))
-    if _n_w > 1 and not is_store:
-        with _single_thread_blas(), _TPE_da(max_workers=_n_w) as _ex:
-            mirror_results = list(_ex.map(_run_one_contrast, mirror_specs))
-    else:
-        mirror_results = [_run_one_contrast(ms) for ms in mirror_specs]
-
-    for m_recs in mirror_results:
-        actual_mirrors += 1
-        if m_recs:
-            ms_abs = [abs(r[7]) for r in m_recs]
-            null_scores_all.extend(ms_abs)
-            null_max_list.append(max(ms_abs))
-        else:
-            null_max_list.append(0.0)
-
-    df = pd.DataFrame(obs_recs, columns=cols_out[:9])
-    obs_abs = np.abs(df["score"].values.astype(np.float64))
-    null_abs = np.asarray(null_scores_all, dtype=np.float64)
-    null_max_arr = np.asarray(null_max_list, dtype=np.float64)
-    qvals = _pooled_permutation_qvalues(obs_abs, null_abs, n_mirrors=max(actual_mirrors, 1), null_max_scores=null_max_arr, alpha=alpha)
-    df["qvalue"] = qvals
-    df["significant"] = df["qvalue"] <= alpha
-    df = df.sort_values(
-        by=["significant", "qvalue", "score"],
-        ascending=[False, True, False],
-        key=lambda s: np.abs(s) if s.name == "score" else s,
-    ).reset_index(drop=True)
-    return df
-
-
-class _Genome:
-    """The sequence of a genome, as ``openness.Survey`` asks for it: from several threads at a time."""
-
-    def __init__(self, path: str):
-        import pyfaidx
-        self.fasta, self.lock = pyfaidx.Fasta(path, sequence_always_upper=True), threading.Lock()
-        self.path, self.plain = path, not path.lower().endswith((".gz", ".bgz", ".bgzf"))
-
-    def read(self, chrom: str, start: int, end: int) -> np.ndarray:
-        """The letters from ``start`` to ``end``; N outside the chromosome, or if it is not in the file."""
-        letters, size = np.full(end - start, ord("N"), dtype=np.uint8), len(self.fasta[chrom]) if chrom in self.fasta else 0
-        low, high = max(start, 0), min(end, size)
-        if low < high:
-            letters[low - start:high - start] = self._lines(chrom, low, high)
-        return letters
-
-    def _lines(self, chrom: str, low: int, high: int) -> np.ndarray:
-        """Letters within a chromosome: the lines of the file without their ends if all are equally long, else by pyfaidx, which is slower."""
-        if self.plain:
-            index = self.fasta.faidx.index[chrom]
-            width, step = index.lenc, index.lenb
-            if width > 0 and step >= width:
-                first, last = low // width, (high - 1) // width + 1
-                with open(self.path, "rb") as file:                  # not one for all threads: files on a network are fast only if each is read in order
-                    file.seek(index.offset + first * step)
-                    raw = np.frombuffer(file.read((last - first) * step), dtype=np.uint8)
-                if raw.size < (last - first) * step:                 # the last line of the file may be short
-                    raw = np.concatenate([raw, np.zeros((last - first) * step - raw.size, dtype=np.uint8)])
-                lines = raw.reshape(-1, step)
-                letters = lines[:, :width].reshape(-1)[low - first * width:high - first * width]
-                if (lines[:-1, width:] <= ord("\r")).all() and (letters > ord("\r")).all():
-                    return letters
-        with self.lock:
-            return np.frombuffer(str(self.fasta[chrom][low:high]).encode("ascii"), dtype=np.uint8)
-
-    def copies(self, chrom: str, start: np.ndarray, end: np.ndarray) -> np.ndarray:
-        """Mean number of times that the k-mers of each place occur within it: 1 in unique sequence, n in n tandem copies.
-
-        k is the length at which a k-mer is not expected to occur twice in the chromosome by chance. ``start`` ascends.
-        """
-        copies, lib = np.ones(start.size, dtype=np.float64), get_native_lib()
-        if chrom not in self.fasta or start.size == 0:
-            return copies
-        k = max(8, min(31, int(np.ceil(np.log(max(len(self.fasta[chrom]), 16)) / np.log(4.0)))))
-        edges = np.concatenate([[0], np.flatnonzero(np.diff(start // 10_000_000)) + 1, [start.size]])          # places near each other are read at once
-        for a, b in zip(edges[:-1], edges[1:]):
-            letters = self.read(chrom, start[a], end[a:b].max())
-            first, last = (start[a:b] - start[a]).astype(np.int64), (end[a:b] - start[a]).astype(np.int64)
-            if lib is not None and hasattr(lib, "intaglio_copies_within"):
-                lib.intaglio_copies_within(*pointers(letters, first, last, copies[a:b]), b - a, k)
-                continue
-            for i, base in enumerate(_BASE_LUT[letters[x:y]].astype(np.int64) for x, y in zip(first, last)):
-                size = max(base.size - k + 1, 0)
-                kmer, known = np.zeros(size, dtype=np.int64), np.ones(size, dtype=bool)
-                for step in range(k):
-                    at = base[step:step + size]
-                    kmer, known = 4 * kmer + at, known & (at >= 0)
-                times = np.unique(kmer[known], return_counts=True)[1]
-                if times.size:
-                    copies[a + i] = (times ** 2).sum() / times.sum()
-        return copies
-
-
-def _open_genome(dataset: ChromatinDataset) -> Optional[_Genome]:
-    """The dataset's genome, or None (with a warning if one is named but of no use)."""
-    path = getattr(dataset, "fasta_path", None)
-    if path is None:
-        return None
-    unchecked = "places that the enzyme likes to cut and tandem repeats are not told from open ones"
-    if not os.path.exists(str(path)):
-        warnings.warn(f"dataset.fasta_path ({path}) does not exist on disk; {unchecked}.", RuntimeWarning, stacklevel=3)
-        return None
-    genome = _Genome(str(path))
-    missing = [c for c in dataset.chroms if c not in genome.fasta]
-    if len(missing) == len(dataset.chroms):
-        genome.fasta.close()
-        warnings.warn(f"dataset.fasta_path shares no chromosome names with dataset.chroms; {unchecked}.", RuntimeWarning, stacklevel=3)
-        return None
-    if missing:
-        preview = ", ".join(missing[:5]) + ("..." if len(missing) > 5 else "")
-        warnings.warn(
-            f"dataset.fasta_path is missing {len(missing)} chromosome(s) present in dataset.chroms ({preview}); {unchecked} there.",
-            RuntimeWarning, stacklevel=3)
-    return genome
-
-
-ELEMENT_COLUMNS = ["chrom", "start", "end", "width_bp", "counts", "expected", "fold_enrichment", "score", "z_glr", "qvalue", "significant"]
-
-
-def _open_places(dataset: ChromatinDataset, cell_mask: Optional[np.ndarray], alpha: float) -> pd.DataFrame:
-    """Survey the fragments of the chosen cells (``openness.py``); the last table is kept, since footprinting asks for it again.
-
-    A fragment counts once for each start, end and cell: further copies are PCR duplicates.
-    """
-    from .footprinting import _dedup_frags_96bit
-    from .fragments import read_chrom_shard
-
-    mask = None
-    if cell_mask is not None:
-        mask = np.asarray(cell_mask, dtype=bool).ravel()
-        if mask.size != dataset.X_leaf.shape[0]:
-            raise ValueError(f"cell_mask length {mask.size} != n_cells {dataset.X_leaf.shape[0]}.")
-    path = str(dataset.fasta_path)
-    asked = (str(dataset.shard_dir), path, os.path.exists(path), float(dataset.physics.nfr_upper_bp), alpha, None if mask is None else mask.tobytes())
-    if getattr(dataset, "_last_open_places", (None,))[0] == asked:
-        return dataset._last_open_places[1].copy()
-    reach, lib = window_reach(float(dataset.physics.nfr_upper_bp)), get_native_lib()
-
-    def read(cid: int) -> Track:
-        frags = read_chrom_shard(dataset.shard_dir, cid, len(dataset.chroms), memmap=True)
-        frags = np.array(frags[:, :3] if mask is None else frags[mask[frags[:, 2]], :3], dtype=np.int32, order="C", copy=True)
-        chrom = dataset.chroms[cid]
-        return Track.of(chrom, int(dataset.chrom_lengths[chrom]), _dedup_frags_96bit(frags, lib), reach)
-
-    tracks = in_parallel(read, len(dataset.chroms))
-    if not any(t.cuts[-1] for t in tracks):
-        return pd.DataFrame(columns=ELEMENT_COLUMNS)
-    genome = _open_genome(dataset)
-    try:
-        survey = Survey(tracks, alpha, genome, (0, 0) if genome is None else tn5_cut_shifts(dataset, genome.fasta, None if mask is not None else tracks))
-    finally:
-        if genome is not None:
-            genome.fasta.close()
-    p, tracks = survey.places, survey.tracks
-    df = pd.DataFrame({"chrom": np.array([t.chrom for t in tracks], dtype=object)[p["track"]], "start": p["first"] * BIN_BP})
-    df["end"] = np.minimum(p["end"] * BIN_BP, np.array([t.length_bp for t in tracks])[p["track"]])
-    df["width_bp"] = df["end"] - df["start"]
-    df["counts"] = 0.0
-    for i, own in p.groupby("track"):
-        df.loc[own.index, "counts"] = tracks[i].cuts[own["end"]].astype(np.float64) - tracks[i].cuts[own["first"]]
-    cuts_per_bin = 2.0 * survey.per_bin / survey.typical          # expected in one bin, for each fragment expected in its window
-    df["expected"] = p["expected"] * cuts_per_bin * (p["end"] - p["first"])
-    df["fold_enrichment"] = p["count"] / p["expected"]
-    df["score"] = df["z_glr"] = np.sqrt(2.0 * p["strength"] / survey.dispersion)
-    df["qvalue"], df["significant"] = p["qvalue"], p["qvalue"] <= alpha
-    df = df.sort_values(by=["significant", "qvalue", "score", "chrom", "start"], ascending=[False, True, False, True, True]).reset_index(drop=True)
-    dataset._last_open_places = asked, df
-    del survey, tracks, p
-    if lib is not None and hasattr(lib, "intaglio_give_back_memory"):
-        lib.intaglio_give_back_memory()                          # the footprints need it in other sizes
-    return df.copy()
-
-
-def call_accessible_elements(
-    dataset: ChromatinDataset,
-    cell_mask: Optional[np.ndarray] = None,
-    alpha: float = 0.05,
-    min_width_bp: Optional[int] = None,
-    max_width_bp: Optional[int] = None,
-) -> pd.DataFrame:
-    """Call accessible chromatin elements from a single sample.
-
-    On raw fragments an element is a place that holds more fragments, and shorter ones, than closed DNA of this sample
-    shows in such surroundings and of such a sequence (``openness.py``). ``qvalue`` is the false discovery rate,
-    ``score`` the evidence in standard deviations. Tile matrices carry no fragments, so there counts decide alone.
-    """
-    cols_out = ELEMENT_COLUMNS
-    if dataset.shard_dir is not None and len(dataset.chroms) > 0:
-        df = _open_places(dataset, cell_mask, alpha)
-        if min_width_bp is not None:
-            df = df[df["width_bp"] >= int(min_width_bp)]
-        if max_width_bp is not None:
-            df = df[df["width_bp"] <= int(max_width_bp)]
-        return df.reset_index(drop=True)
-
-    X_in = dataset.X_leaf
-    n_cells, n_leaves = X_in.shape
-    if cell_mask is not None:
-        ind = np.asarray(cell_mask, dtype=bool).ravel().astype(np.float64)
-        if ind.size != n_cells:
-            raise ValueError(f"cell_mask length {ind.size} != n_cells {n_cells}.")
-        leaf_cnt = X_in.dot_left(ind) if isinstance(X_in, CompactChromatinStore) else np.asarray(ind @ X_in).ravel().astype(np.float64)
-    else:
-        leaf_cnt = np.asarray(X_in.sum(axis=0)).ravel().astype(np.float64)
-
-    inv_fano_el = 1.0 / max(float(getattr(dataset, "count_fano_scale", 1.0)), 1.0)
-    if inv_fano_el < 1.0 - 1e-9:
-        leaf_cnt = leaf_cnt * inv_fano_el
-    if float(leaf_cnt.sum()) < 3.0:
-        return pd.DataFrame(columns=cols_out)
-
-    base_step = max(1, int(dataset.physics.leaf_bp))
-    min_w_bp = int(min_width_bp) if min_width_bp is not None else max(base_step, int(dataset.physics.nfr_upper_bp))
-    min_w_bins = max(1, min_w_bp // base_step)
-    L_eff_bp = float(sum(int(dataset.chrom_lengths[c]) for c in dataset.chroms))
-
-    recs = []
-    for cid, cname in enumerate(dataset.chroms):
-        lidx = np.flatnonzero(dataset.leaf_chrom_idx == cid)
-        if lidx.size == 0:
-            continue
-        st = dataset.leaf_start_bp[lidx].astype(np.int64)
-        c_cnt = leaf_cnt[lidx]
-        gb = (st // base_step).astype(np.int64)
-        g_min = int(gb.min())
-        gb_rel = (gb - g_min).astype(np.int32)
-        n_grid = int(gb_rel.max()) + 1
-        g_obs = np.bincount(gb_rel, weights=c_cnt, minlength=n_grid)
-        from scipy.ndimage import median_filter as _median_filter
-        # 100 kb domain-scale local trimmed background (matches openness.py far reach: tracks CN/euchromatin domains
-        # without erasing 6-45 kb super-enhancers or broad accessible domains!)
-        win_bg = min(n_grid, max(1, int(round(100_000.0 / base_step))))
-        if win_bg % 2 == 0 and win_bg > 1:
-            win_bg += 1
-        loc_med = _median_filter(g_obs, size=min(win_bg, n_grid), mode="nearest") if n_grid >= 3 else g_obs.copy()
-        loc_cut = loc_med + 4.0 * np.sqrt(np.maximum(loc_med, 1.0))
-        chr_bg_m = g_obs <= loc_cut
-        # Compute local mean with a tight 10 kb kernel over the 100 kb-trimmed background mask (prevents 100 kb boxcar
-        # smearing across sharp CN/euchromatin step boundaries while falling back to the 100 kb mean inside broad domains!),
-        # and enforce the exact Chen-Rubin Poisson/NB median-mean floor (g_exp >= loc_med)!
-        win_10k = min(n_grid, max(3, int(round(10_000.0 / base_step))))
-        if win_10k % 2 == 0 and win_10k > 1:
-            win_10k += 1
-        ker_100 = np.ones(min(win_bg, n_grid), dtype=np.float64)
-        ker_10 = np.ones(min(win_10k, n_grid), dtype=np.float64)
-        bg_ind = chr_bg_m.astype(np.float64)
-        bg_num_100 = np.convolve(g_obs * bg_ind, ker_100, mode="same")
-        bg_den_100 = np.convolve(bg_ind, ker_100, mode="same")
-        bg_num_10 = np.convolve(g_obs * bg_ind, ker_10, mode="same")
-        bg_den_10 = np.convolve(bg_ind, ker_10, mode="same")
-        lam_chr = float(g_obs[chr_bg_m].mean()) if np.any(chr_bg_m) else float(np.median(g_obs))
-        lam_chr = max(lam_chr, 1e-6)
-        g_loc_100 = np.where(bg_den_100 >= 1.0, bg_num_100 / np.maximum(bg_den_100, 1.0), np.maximum(loc_med, lam_chr))
-        g_loc = np.where(bg_den_10 >= 4.0, bg_num_10 / np.maximum(bg_den_10, 1.0), g_loc_100)
-        g_exp = np.maximum(np.maximum(g_loc, loc_med), 1e-6)
-        # Unbiased Pearson moment dispersion estimator: E[(Y - mu)^2 / mu] = 1 for ALL Poisson(mu > 0) with zero discrete
-        # quantization bias (unlike median(chi2) / 0.4549 which inflates to ~1.98 on exact Poisson(2.5)!)
-        bg_pos = chr_bg_m & (g_exp >= 1.0)
-        if int(np.count_nonzero(bg_pos)) >= 20:
-            chi2_bg = ((g_obs[bg_pos] - g_exp[bg_pos]) ** 2) / g_exp[bg_pos]
-            phi_bg = max(1.0, float(np.mean(chi2_bg)))
-        else:
-            phi_bg = 1.0
-        inv_phi = 1.0 / phi_bg
-
-        C_pois = 1000.0
-        pref_A = np.concatenate([[0.0], np.cumsum(g_obs * inv_phi)])
-        pref_exp = np.concatenate([[0.0], np.cumsum(g_exp * inv_phi)])
-        pref_AB = pref_A + C_pois * pref_exp
-        pref_EA = pref_AB / (1.0 + C_pois)
-        pref_EAB = pref_AB
-
-        # Pass 1: Minimal-Significant-Interval (NOT) width-ascending scan (uncapped when max_width_bp=None)
-        max_w_bins_c = n_grid if max_width_bp is None else min(n_grid, max(min_w_bins, int(max_width_bp) // base_step))
-        s_b1, e_b1, t_ms1, glr_z1 = _run_rw_scan_1d(
-            pref_A, pref_AB, pref_EA, pref_EAB,
-            step_bp=float(base_step), L_eff_bp=L_eff_bp,
-            min_w_bins=min_w_bins, max_w_bins=max_w_bins_c,
-            screen_thresh=0.0, max_out=None, minimal_first=True,
-        )
-        claimed = np.zeros(n_grid, dtype=bool)
-        p1_ivs = []
-        for sb, eb, tv, gz in zip(s_b1, e_b1, t_ms1, glr_z1):
-            if gz <= 0.0 or tv <= 0.0:
-                continue
-            sbi, ebi = int(sb), int(eb)
-            claimed[sbi:ebi] = True
-            p1_ivs.append([sbi, ebi])
-
-        # Exact Pythagorean Poisson-Binomial homogeneity merge of strictly adjacent Pass-1 intervals:
-        # 2*GLR_Pois(I) + 2*GLR_Pois(J) = 2*GLR_Pois(I u J) + 2*GLR_Bin(k_I, k_I+k_J; mu_I/(mu_I+mu_J)).
-        # Merge adjacent (e_I == s_J) when |z_split| <= Dumbgen-Spokoiny penalty (never bridges dead gaps!).
-        p1_ivs.sort(key=lambda x: x[0])
-        merged_p1 = []
-        if p1_ivs:
-            import math as _math
-            _e_L = _math.e * L_eff_bp
-            _log = _math.log
-            _sqrt = _math.sqrt
-            for sbi, ebi in p1_ivs:
-                if merged_p1 and merged_p1[-1][1] == sbi:
-                    ps, pe = merged_p1[-1]
-                    k_i = float(pref_A[pe] - pref_A[ps])
-                    mu_i = float(pref_exp[pe] - pref_exp[ps])
-                    k_j = float(pref_A[ebi] - pref_A[sbi])
-                    mu_j = float(pref_exp[ebi] - pref_exp[sbi])
-                    m_ij = k_i + k_j
-                    mu_ij = mu_i + mu_j
-                    w_ij_bp = float((ebi - ps) * base_step)
-                    pen2 = 2.0 * _log(max(_math.e, _e_L / w_ij_bp))
-                    if m_ij > 0.0 and mu_ij > 1e-12:
-                        p0 = min(max(mu_i / mu_ij, 1e-12), 1.0 - 1e-12)
-                        ph = k_i / m_ij
-                        glr = (k_i * _log(ph / p0) if k_i > 0.0 else 0.0) + (k_j * _log((1.0 - ph) / (1.0 - p0)) if k_j > 0.0 else 0.0)
-                        two_glr = 2.0 * glr if glr > 0.0 else 0.0
-                    else:
-                        two_glr = 0.0
-                    if two_glr <= pen2:
-                        merged_p1[-1][1] = ebi
-                        continue
-                merged_p1.append([sbi, ebi])
-
-            mp_arr = np.asarray(merged_p1, dtype=np.int64)
-            sb_a = mp_arr[:, 0]
-            eb_a = mp_arr[:, 1]
-            obs_a = pref_A[eb_a] - pref_A[sb_a]
-            exp_a = pref_exp[eb_a] - pref_exp[sb_a]
-            m_a = obs_a + C_pois * exp_a
-            gz_a = _signed_binom_glr_vec(obs_a, m_a, np.full_like(m_a, 1.0 / (1.0 + C_pois)))
-            w_a = np.maximum(base_step, (eb_a - sb_a) * base_step)
-            pen_a = np.sqrt(2.0 * np.log(np.maximum(np.e, np.e * L_eff_bp / w_a.astype(np.float64))))
-            tv_a = gz_a - pen_a
-            keep_m = (gz_a > 0.0) & (tv_a > 0.0)
-            if np.any(keep_m):
-                st_a = (sb_a[keep_m] + g_min) * base_step
-                en_a = (eb_a[keep_m] + g_min) * base_step
-                w_k = w_a[keep_m]
-                obs_k = obs_a[keep_m] * phi_bg
-                exp_k = exp_a[keep_m] * phi_bg
-                fe_k = obs_k / np.maximum(exp_k, 1e-6)
-                tv_k = tv_a[keep_m]
-                gz_k = gz_a[keep_m]
-                for idx_k in range(st_a.size):
-                    recs.append((cname, int(st_a[idx_k]), int(en_a[idx_k]), int(w_k[idx_k]), float(obs_k[idx_k]), float(exp_k[idx_k]), float(fe_k[idx_k]), float(tv_k[idx_k]), float(gz_k[idx_k])))
-
-        # Pass 2: Residual rescan with Pass-1 bins masked from both obs and exp (recovers broad domains without merging isolated enhancers)
-        if np.any(claimed) and not np.all(claimed):
-            g_obs_r = np.where(claimed, 0.0, g_obs * inv_phi)
-            g_exp_r = np.where(claimed, 0.0, g_exp * inv_phi)
-            pA_r = np.concatenate([[0.0], np.cumsum(g_obs_r)])
-            pE_r = np.concatenate([[0.0], np.cumsum(g_exp_r)])
-            pAB_r = pA_r + C_pois * pE_r
-            pEA_r = pAB_r / (1.0 + C_pois)
-            s_b2, e_b2, t_ms2, glr_z2 = _run_rw_scan_1d(
-                pA_r, pAB_r, pEA_r, pAB_r,
-                step_bp=float(base_step), L_eff_bp=L_eff_bp,
-                min_w_bins=min_w_bins, max_w_bins=max_w_bins_c,
-                screen_thresh=0.0, max_out=None, minimal_first=True,
-            )
-            for sb, eb, tv, gz in zip(s_b2, e_b2, t_ms2, glr_z2):
-                if gz <= 0.0 or tv <= 0.0:
-                    continue
-                sbi, ebi = int(sb), int(eb)
-                st_bp = int((sbi + g_min) * base_step)
-                en_bp = int((ebi + g_min) * base_step)
-                w_bp = max(base_step, en_bp - st_bp)
-                obs_i = float(pA_r[ebi] - pA_r[sbi]) * phi_bg
-                exp_i = float(pE_r[ebi] - pE_r[sbi]) * phi_bg
-                fe = obs_i / max(exp_i, 1e-6)
-                recs.append((cname, st_bp, en_bp, w_bp, obs_i, exp_i, fe, float(tv), float(gz)))
-
-    if not recs:
-        return pd.DataFrame(columns=cols_out)
-
-    df = pd.DataFrame(recs, columns=cols_out[:9])
-    # Exact one-sided p-value from Dumbgen-Spokoiny calibrated multiscale score
-    pvals = norm.sf(df["score"].to_numpy(dtype=np.float64))
-    ord_p = np.argsort(pvals, kind="stable")
-    ranks = np.arange(1, pvals.size + 1, dtype=np.float64)
-    q_s = np.minimum(1.0, np.minimum.accumulate((pvals[ord_p] * float(pvals.size) / ranks)[::-1])[::-1])
-    qvals = np.empty_like(pvals)
-    qvals[ord_p] = q_s
-    df["qvalue"] = qvals
-    df["significant"] = df["qvalue"] <= alpha
-    return df.sort_values(by=["significant", "qvalue", "score"], ascending=[False, True, False]).reset_index(drop=True)
+    ratio, doubt = ratio[: len(table)], np.round(doubt[: len(table)], 12)          # the given places, if there are others; equal places are equally sure
+    in_order = np.sort(doubt)
+    q = (np.cumsum(in_order) / np.arange(1, doubt.size + 1))[np.searchsorted(in_order, doubt, side="right") - 1]          # the mean over all that are at least as sure
+    table["width_bp"], table["log2fc"] = table["end"] - table["start"], ratio / np.log(2.0)
+    for name, cells in (("counts_a", a), ("counts_b", b)):
+        table[name] = np.asarray(cells.astype(np.float64) @ counts).ravel()[: len(table)]
+    table["lfsr"], table["qvalue"], table["significant"] = doubt, q, q <= alpha
+    return table.loc[np.lexsort((-np.abs(ratio), q > alpha)), DIFFERENCE_COLUMNS].reset_index(drop=True)

@@ -1,4 +1,4 @@
-# INTAGLIO v0.15.5
+# INTAGLIO v0.16.0
 
 [![Paper (v0.1.0 preprint)](https://img.shields.io/badge/Paper-v0.1.0_PDF-b31b1b.svg)](paper/INTAGLIO.pdf)
 
@@ -16,6 +16,60 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 
 *Figure 1 plate recorded on the v0.3–v0.4 legacy core (29 dimensions); see the v0.7.0 table and Known issues below for current paired metrics.*
 
+
+## What's new in v0.16.0
+
+**INTAGLIO now finds far more of the places that differ between two groups of cells, and it rarely gets their direction wrong.** `differential_accessibility()` looks at each place in two ways. It compares the fragments of both groups. It also learns from all cells of the sample how places change together, and so how the place should change on the way from one group to the other. With 25 cells of each type in a blood sample, it finds 78% of the places that differ, and SnapATAC2 finds 10%.
+
+![Share of the differing places that each method finds in a blood sample, in three bone marrow donors, and in four samples that were set aside](figures/fig5_places_that_differ_found.png)
+
+| Share of the differing places that is found | rank-sum test | SnapATAC2 | edgeR | DESeq2 | v0.15.5 | v0.16.0 |
+|---|---:|---:|---:|---:|---:|---:|
+| One blood sample, 25 cells of each type | 2% | 10% | – | – | 15% | **78%** |
+| One blood sample, 100 cells of each type | 56% | 57% | – | – | 28% | **97%** |
+| One blood sample, 400 cells of each type | 72% | 71% | – | – | 28% | **100%** |
+| Three bone marrow donors, 10 cells per donor and type | – | – | 0% | 0% | 5% | **28%** |
+| Three bone marrow donors, 30 cells per donor and type | – | – | 1% | 0% | 12% | **41%** |
+| Three bone marrow donors, 100 cells per donor and type | – | – | 20% | 10% | 19% | **52%** |
+| Three bone marrow donors, all their cells | – | – | 54% | 40% | 22% | **68%** |
+| Thale cress, 100 cells of each type | 37% | 51% | – | – | 51% | **98%** |
+| Zebrafish, 100 cells of each type | 7% | 14% | – | – | 37% | **80%** |
+| Fruit fly, 100 cells of each type | 4% | 7% | – | – | **57%** | 14% |
+| Mouse tissues, 100 cells of each type | 9% | 16% | – | – | **44%** | 38% |
+
+- **How we know what differs.** We split the cells of each type. The methods saw one part. The other cells showed which places differ: at least twofold, and by at least 4.5 standard errors. In the bone marrow, other donors showed it.
+- **Four samples were set aside.** We made no choice in the method by the results in thale cress, zebrafish, fruit fly and the mouse tissues. Some weak results there made us look for the causes. We did that in the other samples.
+- **A caveat about v0.15.5.** In the fly and the mouse tissues it finds more of these places. But 30% and 20% of its directions are wrong there. In v0.16.0, 0.1% and 0.3% are wrong.
+
+![Share of the calls with a wrong direction, and false calls in tests in which nothing differs](figures/fig6_places_that_differ_false.png)
+
+**What is better**
+
+- **Few wrong directions.** Many calls can be judged by the other cells. In one sample, 0.19% of them have the wrong direction (61% in v0.15.5). With three donors it is 0.43% (65%), and in the four samples that were set aside 0.22% (20%). The mouse tissues have the highest share of the four, 0.23%. SnapATAC2 has 0.21% in these four samples, but it makes only 27% as many calls.
+- **Few false calls.** In 95 tests, both groups were cells of the same type from one sample. 92 of them give no call, and the other three give 1, 2 and 3. In 240 tests with several donors, 230 give no call. In 405 more tests the sample held only two groups of the same type, often with unequal depth or a GC bias: 403 give no call, and none gives more than one.
+- **Counts of 0 and 1 work, too.** Some matrices only tell whether a cell has a fragment at a place. We cut our counts to 0 and 1 and left only a quarter of the fragments in one group. In 88 such tests both groups were cells of one type from one sample, and none of them gives a call (48 do with SnapATAC2, 3 in v0.15.5). Between cell types, it still finds 95% of the places that differ (SnapATAC2 19%).
+- **About as many false calls as promised.** In 23 tests we changed a tenth of the places in real cells by a known factor. 5.3% of the calls are false, close to the 5% that we asked for (12% with SnapATAC2).
+- **Marker genes come out right.** We compared six cell types of the bone marrow with all other cells. Of 60 marker genes, 57 are called more open in their own cell type, and none is called less open. In v0.15.5 it was 45 and 14.
+- **RNA agrees.** We compared six pairs of blood cell types with 100 cells of each. On average, 1,179 genes change in the same direction in their RNA and at their promoter, and 184 in the opposite one. In v0.15.5 it was 889 and 570.
+- **Large samples take less time.** In PBMC 10k, one cell type is compared with all others in 22 s (100 s in v0.15.5), and in PBMC 3k in 7 s (15 s). The first comparison also lists the open places, which adds 21 s and 14 s. Peak memory falls from 12.1 to 7.6 GB, and from 4.0 to 3.0 GB.
+- **Chance in the computation hardly matters.** Another order of the cells or places and swapped groups changed no call in 27 comparisons. In 36 comparisons with another seed, at most 0.06% of the calls changed.
+
+**What changes for you**
+
+- **The places are given.** The function tests the open places of all cells together, which it finds with `call_elements()`. If a matrix came without fragments, it tests the columns. Pass `elements=` to test places of your own, as few as you like, or wide windows for broad domains.
+- **There are other columns.** `score` and `z_sandwich` are gone. `lfsr` is new: it is an upper bound for the chance that the place does not differ, or differs in the other direction. `qvalue` is the mean `lfsr` of a place and all places that are surer.
+- **Small differences count, too.** In a large sample, almost every place differs a little. When one cell type of PBMC 10k is compared with all others, 95% of the places are significant. The largest differences come first in the table, and `log2fc` tells how large they are.
+- **No embedding is needed.** The function finds the main axes of the cells by itself, from how cells of the same group and donor differ.
+- **Donor labels must be complete.** Cells without a label are now an error. Each group needs at least two donors.
+- **Three arguments have no effect any more:** `n_mirrors`, `min_width_bp` and `max_width_bp`. They give a warning.
+
+**Where it is weak**
+
+- **A few cells of a mixed tissue.** We compared whole mouse tissues with 25 cells of each. Only 88% of the directions held in the other cells, and it should be 95%. With 100 cells of each it was 95%.
+- **Differences between laboratories.** Do not put all donors of one laboratory into the same group. In one such test with 30 cells per donor, 3,694 places were called that differ between the laboratories. edgeR called one. With counts of 0 and 1 and a quarter of the fragments left in one group, it was 10,815.
+- **Counts of 0 and 1 in very deep cells.** If counts are cut to 1 and most places are open in most cells, donors of unequal depth seem to differ at the common places. Then few places are called.
+- **A million cells take time.** One comparison then takes 7 minutes on 30 processors and 64 GB of memory.
+- **Places that are open only in a rare cell type.** They can be missing from the list, because they are not open in the sample as a whole. For 38 of the 11,000 cells in PBMC 10k, 1,535 of their 32,620 open places are not tested.
 
 ## What's new in v0.15.5
 
@@ -502,9 +556,8 @@ It works directly on raw Tn5 fragment files, `.h5ad`, paired-end BAMs, or sparse
 - **Near-duplicates and thinning asymmetry:** Exact copies are removed cleanly (0/56), while 1-count edited 10% near-duplicates leak about 80.2 false dimensions (vs. 0.6 in v0.6.1). On Buenrostro 3x / 10x thinning, pooled mixing (0.5021 / 0.5318) and linear AUROC (0.5028 / 0.5140) improve, while directed mixing is asymmetric (0.425/0.570 at 3x; 0.294/0.642 at 10x; block-norm 0.537 / 0.590).
 - **Accuracy, memory, seed, and linking tradeoffs:** Mouse purity 0.8365 vs. 0.8519 (32.37 vs. 31.20 GB), Fly ARI 0.132 vs. 0.144, Arabidopsis 5-seed flip 0.0092 vs. 0.0023; default `link_genes()` recovers 349/400 BH and 311/400 `p_link>=0.5` PBMC 3k planted links and 402/402 BH and 394/402 `p_link>=0.5` on BMMC (v0.9.0 `embedding=False`: 397/400 BH and 370/400 `p_link>=0.5` on PBMC 3k; 378/402 on BMMC).
 - **Synthetic batch and stress trades:** On v0.6.1 fixtures, ordinary batch mixing is 0.353 vs. 0.463 (opposite-GC rises 0.0004 -> 0.207) and pure-GC imbalanced types give rank 0 (vs. 0.993); unscaled NB2 repeats give 4/5 FPs, and 11/32 extreme 1 Mb contig rare cases keep 4 axes.
-- **Raw-count paired DA can reverse broad contrasts (also in v0.7.1):** On BMMC monocytes vs. rest, raw counts call all 10 markers down (605 calls); 0/1 counts give 9 up, 0 down without GC (8,153 calls; with GC, 5 up and 3 down). Binary/capped paired DA with GC takes 2.6x–3.4x longer at flat peak RAM (-3 MB on 2.31M bins).
 - **Uneven nulls & TF panels:** Uneven nulls reached 9.7% (130 bp) and 5.9% (two-peak) on the v0.13.1 set, vs 0.86% (130 bp), 1.67% (165 bp), 0.75% (210 bp, spread-dependent), and 0.46% (two-peak, unchanged 16->16) on this distinct 12-seed set; ENCODE scores 19/19/24 TFs.
-- **Execution, replay, and constants:** `fit_embedding()` defaults to `device="auto"` (using NVIDIA GPUs automatically via the bundled zero-dependency `ctypes` driver backend when available, or falling back cleanly to multi-threaded CPU), `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 14 open entries remain tracked openly.
+- **Execution, replay, and constants:** `fit_embedding()` defaults to `device="auto"` (using NVIDIA GPUs automatically via the bundled zero-dependency `ctypes` driver backend when available, or falling back cleanly to multi-threaded CPU), `transform(X_ref)` differs from `emb.embedding` (median cosine ~0.75 on raw PBMC 3k; 0.0 query drift), and 20 open entries remain tracked openly.
 - **Short tandem repeats & deep naked `fp_significant`:** `M_eff` suppresses peaks on >=100 bp `(GGAA)_n` repeats (0/16 vs 16/16 in v0.13.1; real K562 planted recovery is 300/300 at full proper-pair depth, 286/300 on half-depth forward-R1 chr19–22). Until v0.14.9, 5x deep naked DNA gave 13,331 `fp_significant` sites; since v0.15.0 sites are called only in open places.
 - **Focal tumor amplicons:** On narrow focal 4 Mb tumor amplicons where one subclone spans >1 Mb without distal contrast, copy-number-correlated cis pairs can stay elevated because only trans and >1 Mb distal chromatin serve as null controls.
 
@@ -635,14 +688,14 @@ Z = emb.embedding                       # (n_cells, 2*K*)
 Z_new = emb.transform(X_unseen_leaves)  # zero-drift online projection
 emb.save("pbmc_intaglio_model")
 
-# 3. Gene activity, one-sample accessible elements, and multi-scale DA
+# 3. Gene activity, open places of the sample, and places that differ between two groups of cells
 gene_act, gene_names = model.gene_activity(tss_df)          # pooled over each cell's neighbourhood, computed on request
 ms4a1 = gene_act[:, gene_names.index("MS4A1")].toarray()    # one gene for every cell; gene_act.toarray() gives them all
 raw_act, _ = intaglio.compute_gene_activity(ds, tss_df)     # raw sparse sums: use these to test for differences
 elements_df = model.call_elements(alpha=0.05)
 da = model.differential_accessibility(
     group_a=(cell_types == "pDC"),
-    donor_labels=donors,   # optional: paired within-donor and case-control designs
+    donor_labels=donors,   # optional: the differences then hold for donors like these, not only for this sample
     alpha=0.05,
 )
 
@@ -702,18 +755,16 @@ All five public 10x Genomics Multiome atlases were run on 100% of nuclei against
 
 K\* for PBMC 10k is shown for v0.2.0 / v0.3.0. On this internal PBMC 10k panel, when half of nuclei are thinned to 10% of their fragments, INTAGLIO keeps a shallow-to-deep mixing ratio of 1.06 (ideal 1.00), against 0.14 for SnapATAC2 and 0.12 for TF-IDF + LSI (on unseen 10x Multiome datasets in the independent benchmark above, INTAGLIO scores 0.703–0.794 vs. 0.646–0.685 for SnapATAC2 2.10.0).
 
-### Motifs, rare-cell DA and footprinting
+### Motifs and binding
 
-![INTAGLIO peak-free DA, motif deviations, footprinting and null calibration](figures/fig2_peakfree_da_footprinting_motifs.png)
+![AUROC of motif deviations for 13 immune factors beside a chromVAR-style score, and of predicted binding against ChIP-seq for 19 factors](figures/fig2_motifs_and_binding.png)
 
-| Task (PBMC 10k) | INTAGLIO | Comparator |
+| Task | INTAGLIO | Comparator |
 |---|---|---|
-| Motif deviations, 13 immune TFs (mean AUROC) | **0.880–0.882**, ahead on 10 of 13, 1 tie | chromVAR-style on 10x peaks: 0.839 |
-| Rare pDCs (0.46%, 55 cells) | 3,676 gained elements, 35.5% outside MACS3 peaks | Shuffled-label null: 0 false discoveries |
-| Rare plasma cells (0.78%, 93 cells) | 5,305 gained elements, 36.0% outside MACS3 peaks | Shuffled-label null: 0 false discoveries |
+| PBMC 10k, motif deviations, 13 immune TFs (mean AUROC) | **0.880–0.882**, ahead on 10 of 13, 1 tie | chromVAR-style on 10x peaks: 0.839 |
 | ENCODE3 ChIP-seq binding, 19 TFs genome-wide (v0.3.0 AUROC) | `p_bind` + accessibility + PWM: 0.695 | Accessibility + PWM: 0.713; accessibility: 0.677; PWM: 0.584 |
 
-Rare-cell hits land on canonical markers (`LILRA4`, `CLEC4C`, `IL3RA`, `MZB1`, `XBP1`, `JCHAIN`, `TNFRSF17`). On the v0.3.0 sparse scATAC chr19–22 all-site setup, accessibility + PWM beat adding legacy `p_bind` (no like-for-like PBMC re-evaluation exists for that composite; on the separate v0.10.0+ in-peak GM12878 IDR ChIP benchmark, standalone `p_bind` scores 0.7921–0.8080 on PBMC 3k/10k and beats TOBIAS on K562, GM12878, and blind HepG2).
+On the v0.3.0 sparse scATAC chr19–22 all-site setup, accessibility + PWM beat adding legacy `p_bind` (no like-for-like PBMC re-evaluation exists for that composite; on the separate v0.10.0+ in-peak GM12878 IDR ChIP benchmark, standalone `p_bind` scores 0.7921–0.8080 on PBMC 3k/10k and beats TOBIAS on K562, GM12878, and blind HepG2).
 
 <details><summary>Per-TF motif AUROC (INTAGLIO vs chromVAR-style)</summary>
 
@@ -742,7 +793,7 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 - **Embedding:** 0/444 spurious dimensions on pure noise (N = 200 to 20,000 cells, P = 3,000 to 60,000 tiles), and 0/10 on pure-batch nulls.
 - **Element calling:** 0 false calls on uniform Poisson nulls (λ = 0.5 to 100 counts per leaf), with 10/10 exact-width recovery of planted 768-bp peaks.
 - **Differential footprinting:** 0/13 false TFs across 3 random 50/50 null splits of PBMC 10k.
-- **Differential accessibility:** 17/240 (7.1%) shuffled-label global nulls at α = 0.05, or 10/240 (4.2%) with `n_mirrors = 99`.
+- **Places that differ between two groups of cells:** no false call in 60 tests on counts that were drawn at random with the real depth of every cell, none in 45 tests on samples without structure (2,000 to 70,000 cells), and none in 88 tests on real cells with counts cut to 0 and 1 and a quarter of the fragments left in one group. The section on v0.16.0 shows more tests on real cells.
 - **Enhancer–gene links:** 0/16 Multiome and 0/10 cell-permuted PBMC 3k pure nulls.
 - **Footprints:** 0.0% false footprints on naked-DNA 30× Tn5-bias nulls.
 
@@ -764,7 +815,11 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 
 1. **Tn5 and GC physics:** detects the cut-site convention, fits a leave-one-chromosome-out 9-bp k-mer and dinucleotide Tn5 bias model with Empirical-Bayes shrinkage, and fits per-cell fragment-GC tilts.
 2. **Conditional spectral embedding:** deduplicates exact copies via Rasch collision probability, removes censoring and GC nuisance structure, selects rank against a genomic-horizon signed hollow Wishart edge, and projects queries via streaming `O(P x D)` `transform()`.
-3. **Differential accessibility:** a multi-scale Binomial likelihood-ratio scan that needs no peaks, with donor-aware dispersion and a permutation FDR.
+3. **Places that differ between two groups of cells:** each place is looked at in two ways, and both are weighed by likelihood.
+   - The fragments of both groups are compared, at the same depth and without what follows GC content smoothly.
+   - Cells of the same group and donor differ, too. The main axes of these differences show which places change together. Where the two groups lie on these axes tells how each place should differ.
+   - Some places stay the same, some follow the axes, and some change in their own way. How many there are of each kind, and how strongly they change, is learned from all places.
+   - Chance is what varies between donors, or between cells if there is one donor. It is at least what a random draw of the cells gives. Where counts are cut to 0 and 1, it also includes how the cut can shift groups of unequal depth.
 4. **Open places of one sample:** a window around every 64 bp is compared with closed DNA, which is learned from the quarter of all windows farthest from any place that stands out.
    - Four things are learned there: how many fragments to expect from the surroundings, where the enzyme likes to cut, how widely counts scatter, and how long fragments are.
    - A place reaches as far as cuts lie at least twice as densely as around it. The false discovery rate counts every window of the genome.
@@ -777,13 +832,14 @@ The comparator is a textbook Python chromVAR-style implementation (`n_bg = 50` G
 - Repeats of which the reference genome holds too few copies can be called open. In human DNA without chromatin, 42 of the 64 false places lie in ENCODE's blacklist; remove these regions where they matter.
 - Legacy v0.4.0 standalone `p_bind` was weak on the sparse scATAC chr19–22 all-site setup (0.5383; accessibility + PWM 0.6473 vs. adding `p_bind` 0.6354; on the separate v0.10.0+ in-peak GM12878 IDR ChIP setup, standalone `p_bind` scores 0.7921 on PBMC 3k and 0.8080 on PBMC 10k).
 - After `fit_embedding()`, `gene_activity()` returns scores in which neighbouring cells share counts. Use them to view markers and to name cells, not to test for differences or to correlate genes; `compute_gene_activity(ds, tss_df)` returns the raw sums for that. In a cell type sequenced ten times shallower than the rest, strong contrasts come out 7% to 15% smaller.
+- `differential_accessibility()` calls differences between laboratories, too, if all donors of one laboratory are in the same group. With only about 25 cells of a mixed tissue in each group, more directions are wrong than it promises. From counts of 0 and 1 it finds little if most places are open in most cells. A comparison among a million cells takes 7 minutes.
 - `batch_labels` removes additive batch offsets only; don't enable it across compositionally distinct conditions such as tumor vs normal.
 - `transform(X_new)` on tile matrices expects columns in the exact leaf order of `dataset.X_leaf`.
 - The v0.4.0 1M-cell timing used the legacy streaming core; since v0.14.7 `fit_embedding()` uses `int64` CSR `indptr` (removing the 2^31 - 1 nonzero cap; rows + columns remain capped at 2^31 - 1) while still materializing `CompactChromatinStore` to CSR in host RAM.
 
 <details><summary>Full limitations</summary>
 
-- **Open places of one sample:** `call_elements()` compares each place with the 10 kb around it, so it finds places up to a few kilobases wide. Use `differential_accessibility()` between two samples for broad domains.
+- **Open places of one sample:** `call_elements()` compares each place with the 10 kb around it, so it finds places up to a few kilobases wide. For broad domains that differ between two groups of cells, pass wide windows as `elements` to `differential_accessibility()`.
 - **Tile-matrix and AnnData column order:** `from_tile_matrix()` and `from_anndata()` drop low-count tiles (`min_leaf_count`) and sort columns into genomic `(chrom, start)` order; pass `X_new` in the exact leaf order of `dataset.X_leaf`.
 - **Standalone `p_bind` on sparse scATAC:** On 12× enhancer domes, steric filtering reaches AUROC >= 0.95 with 0.0% naked-DNA FPs. On the legacy v0.4.0 sparse PBMC 10k chr19–22 all-site setup, `p_bind` scored 0.5383 (`acc+PWM+p_bind` 0.6354 vs. `acc+PWM` 0.6473); on the different v0.10.0+ in-peak GM12878 IDR ChIP setup, standalone `p_bind` scores 0.8080 (true per-base steric cuts still benefit from deeper pseudobulk).
 - **Motif comparator and GC skew:** the comparator is a Python chromVAR-style implementation, not the R package. Under extreme 16× GC skew, residual motif-group shifts fall from >1.1 (v0.1.0) to ~0.3 z; on a two-group ×3 promoter-class contrast, z std is 1.43 (3.3–4.5 in v0.1.0).
@@ -804,7 +860,7 @@ INTAGLIO has no dataset-specific tuning knobs (no `n_features`, `n_comps`, drop-
 | Spectral GC projection & depth prior | Empirical GC bins (`round(g * mean_w)`) with depth-slope interaction; within-batch log-depth prior amplitude `1.0 * (E/(E+noise))/t` | Removes non-parametric GC bias and guides depth-confounded power without fitting depth as a signal |
 | Motif-deviation quadrature | 8 log-accessibility strata × 16 GC bins, degree 3 | Per-cell conditioning (`lam_eb = 0.25`, logits ±12, step ±1.5, decoy target ≥ 16, chunk 16,384 cells) |
 | Genomic-horizon Block-QVE & Lanczos | Deterministic 2-grid Residual-Congruence Block-QVE (`H_bp = max(32768, 32*w)`, two half-shifted Bayes-odds grids `0.0 / 0.5`, Jacobi `<= 32` + LAPACK above); dense `eigvalsh` for `n <= 256`, `min_steps = 24` + 2-step convergence | Uncapped rank (`max_rank = None`), polar `D = 2*K*` unit-sphere readout (`2.0 * sqrt(k_eff)`); `n_signed_draws` and `tw_pad` retired in v0.14.9 |
-| DA mirrors, widths and capped-count expectation | `n_mirrors = max(20, ceil(1 / alpha) - 1)`; `max_width_bp = None`; 32 depth bins, self-stopping Newton (`tol = 1e-10`), `P(Pois(mu_top) > C) > 1e-3` trigger | Mirror count scales with α; exact censored-Poisson expectation in cell, paired-donor, and nested-donor designs |
+| Differences between two groups of cells | 8 knots for the curve over GC content; log ratios up to 8; scales of differences up to 2, each twice the one before; as many groups of places for the laws of scatter as the cube root of their number; chance on the axes at least once what a random draw of the cells gives; for counts of 0 and 1, a variance of up to about 1 for the rates of like cells | Other values, as half and twice, move the number of places found by at most 3.8% in all but one of 12 comparisons. The other one has the least evidence, ten cells per donor of two similar cell types; there it moves by −78% to +102%. Five numbers are tracked openly |
 | One-sample element calling | Fragments: windows every 64 bp, two nucleosome-free lengths wide; surroundings of 10 kb, 100 kb and the genome; closed DNA from the farthest quarter of all windows; 7-mers; 8 length classes per doubling; density smoothed over blocks of 64 bp to 8 kb; edges at twice the density of the surroundings. Tile matrices: `mu + 4*sqrt(mu)` trim, `C_pois = 1000` | Five of them matter, tracked openly. Change of the mean F1 of 12 tests in points: surroundings of 5 kb −5.6, of 20 kb −0.3; least expected number at half the genome's mean −1.2, at twice −2.5; edges at 1.5 times the density +0.1, at 2.5 times −2.5, at 3 times −5.8; density not averaged over a nucleosome-free length −1.1. Words half or twice as long for counting repeats give 21 or 117 instead of 64 false places in human DNA without chromatin |
 | Differential footprinting variance | Paired-end factor 2.0; `d0 = 10`; `df = max(2, 0.5*(TA+TB) - 2)` | Two-cuts-per-fragment bound, dispersion floor and fragment-df Student-t |
 | Footprinting centering and `p_bind` | Closed-chromatin `rho_m` (`T_m >= 1`, >=30 controls, median-T weights, 50 pseudo-count), tested `T_m >= 5`, per-motif BY `fp_qvalue`, SBB `B(q)`, decoupled `P(open)` (`pi/sqrt(3)` normal-logistic scale, `z_open=min(z_rel, z_abs)`), 1D-DP mean-field NFR Boltzmann `P(occ)` (`occ_temp=1.0`, `kl_mult=2.0`, `jeffreys=0.5`), pure multiplicative Noisy-OR prior `alpha * P(occ)` | Strictly per-motif calibration; zero cross-motif pooling; `p_bind <= alpha` when `q >= 1/e` |

@@ -695,7 +695,7 @@ def test_hardening_hyper_repeat_cn_amplicon_sparse_kappa_large_cap_and_noncontig
             cc_l.append(u_l); dd_l.append(u_c.astype(np.float32))
             lam_t = float(n_fr_sh) / float(hi - lo)
             a_t = 150.0 / 256.0
-            mu_c = float(hi - lo) * lam_t * (1.0 - (1.0 + lam_t * a_t) * np.exp(-lam_t * a_t))
+            mu_c = 0.35 * float(hi - lo) * lam_t * (1.0 - (1.0 + lam_t * a_t) * np.exp(-lam_t * a_t))
             c_sh[ci] = r_sh.poisson(mu_c)
         X_sh = sp.csr_matrix((np.concatenate(dd_l), (np.concatenate(rr_l), np.concatenate(cc_l))), shape=(N_sh, P_sh))
         Z_sh = np.zeros((N_sh, 2), dtype=np.float32); Z_sh[:nA_sh, 0] = 1.0; Z_sh[nA_sh:, 1] = 1.0
@@ -732,3 +732,61 @@ def test_hardening_hyper_repeat_cn_amplicon_sparse_kappa_large_cap_and_noncontig
     rs_2x = np.asarray(ds_2xe.X_leaf.sum(axis=1)).ravel(); ga_2x = rs_2x >= np.median(rs_2x)
     da_2xe = intaglio.differential_accessibility(ds_2xe, ga_2x, ~ga_2x, alpha=0.05, seed=0)
     assert (int(da_2xe["significant"].sum()) if len(da_2xe) else 0) <= 1, f"Paired-end 2x diploid DA FPs: {int(da_2xe['significant'].sum())}"
+
+    # (8) Diploid 2-allele heterotypic doublet recall when singlets have c_i == 0 (85/15, compact, 5x deeper) + 95/5 shallow singlets
+    for sc_lbl, frac_b, dep_mult, c_het_mu in (("85_15", 0.15, 1.0, 8.0), ("compact", 0.30, 1.0, 8.0), ("5x_deep", 0.30, 5.0, 12.0)):
+        r_dh = np.random.default_rng(9300 + int(frac_b * 100) + int(dep_mult * 10))
+        n_sg = 500; nB_h = int(round(n_sg * frac_b)); nA_h = n_sg - nB_h
+        n_het_h, n_hom_h = 25, 25; N_dh = n_sg + n_het_h + n_hom_h
+        pA_h, pB_h = (20000, 3000) if sc_lbl == "compact" else (12000, 12000); P_dh = pA_h + pB_h
+        rr_h, cc_h, dd_h = [], [], []
+        c_dh = np.zeros(N_dh, dtype=np.int64); nf_dh = np.zeros(N_dh, dtype=np.int64)
+        for ci in range(N_dh):
+            if ci < nA_h:
+                nf_i = int(3000 * dep_mult); loci = r_dh.integers(0, pA_h, nf_i, dtype=np.int32)
+            elif ci < n_sg:
+                nf_i = 3000; loci = r_dh.integers(pA_h, P_dh, nf_i, dtype=np.int32)
+            elif ci < n_sg + n_het_h:
+                nf_i = int(3000 * dep_mult) + 3000
+                loci = np.r_[r_dh.integers(0, pA_h, int(3000 * dep_mult), dtype=np.int32), r_dh.integers(pA_h, P_dh, 3000, dtype=np.int32)]
+                c_dh[ci] = r_dh.poisson(c_het_mu) + 4
+            else:
+                nf_i = int(6000 * dep_mult); loci = r_dh.integers(0, pA_h, nf_i, dtype=np.int32)
+                c_dh[ci] = r_dh.poisson(60.0) + 10
+            nf_dh[ci] = nf_i
+            u_l, u_c = np.unique(loci, return_counts=True)
+            rr_h.append(np.full(u_l.size, ci, dtype=np.int32)); cc_h.append(u_l); dd_h.append(u_c.astype(np.float32))
+        X_dh = sp.csr_matrix((np.concatenate(dd_h), (np.concatenate(rr_h), np.concatenate(cc_h))), shape=(N_dh, P_dh))
+        Z_dh = np.zeros((N_dh, 2), dtype=np.float32)
+        Z_dh[:nA_h, 0] = 1.0; Z_dh[nA_h:n_sg, 1] = 1.0; Z_dh[n_sg : n_sg + n_het_h] = [0.707, 0.707]; Z_dh[n_sg + n_het_h :, 0] = 1.0
+        z_dh = _compute_diploid_collision_score(c_dh, nf_dh, X_leaf=X_dh, Z=Z_dh, leaf_width_bp=np.full(P_dh, 256, np.int32), frag_len_bp=150.0)
+        assert float((z_dh[:n_sg] > 3.0).mean()) <= 0.01, f"{sc_lbl} singlet FP too high"
+        assert float((z_dh[n_sg : n_sg + n_het_h] > 3.0).mean()) >= 0.90, f"{sc_lbl} heterotypic recall collapsed"
+        assert float((z_dh[n_sg + n_het_h :] > 3.0).mean()) >= 0.95, f"{sc_lbl} homotypic recall collapsed"
+
+    # (9) 95/5 shallow unconstrained-Poisson singlets (zero_frac > 0.85, kappa_true = 0.35 -> compact FP <= 0.05)
+    r_95 = np.random.default_rng(9505)
+    nA_95, nB_95, pA_95, pB_95 = 380, 20, 20000, 3000; N_95, P_95 = 400, 23000; nfr_95 = 500
+    rr_9, cc_9, dd_9, c_95 = [], [], [], np.zeros(N_95, dtype=np.int64)
+    for ci in range(N_95):
+        lo, hi = (0, pA_95) if ci < nA_95 else (pA_95, P_95)
+        loci = r_95.integers(lo, hi, size=nfr_95, dtype=np.int32)
+        u_l, u_c = np.unique(loci, return_counts=True)
+        rr_9.append(np.full(u_l.size, ci, dtype=np.int32)); cc_9.append(u_l); dd_9.append(u_c.astype(np.float32))
+        lam_t = float(nfr_95) / float(hi - lo); a_t = 150.0 / 256.0
+        c_95[ci] = r_95.poisson(0.35 * float(hi - lo) * lam_t * (1.0 - (1.0 + lam_t * a_t) * np.exp(-lam_t * a_t)))
+    X_95 = sp.csr_matrix((np.concatenate(dd_9), (np.concatenate(rr_9), np.concatenate(cc_9))), shape=(N_95, P_95))
+    Z_95 = np.zeros((N_95, 2), dtype=np.float32); Z_95[:nA_95, 0] = 1.0; Z_95[nA_95:, 1] = 1.0
+    z_95 = _compute_diploid_collision_score(c_95, np.full(N_95, nfr_95, dtype=np.int64), X_leaf=X_95, Z=Z_95, leaf_width_bp=np.full(P_95, 256, np.int32), frag_len_bp=150.0)
+    assert float((z_95[nA_95:] > 3.0).mean()) <= 0.05
+
+    # (10) Appending +50 all-zero feature columns causes zero DA call flips
+    r_z50 = np.random.default_rng(379)
+    X_z0 = r_z50.poisson(0.4, (160, 300)).astype(np.float32); ga_z0 = np.arange(160) < 80
+    X_z0[ga_z0, :15] = r_z50.poisson(3.0, (80, 15)).astype(np.float32)
+    ds_z0 = from_tile_matrix(sp.csr_matrix(X_z0), ["chr1"] * 300, np.arange(300) * 512, np.full(300, 512, np.int32), min_leaf_count=1)
+    ds_z50 = from_tile_matrix(sp.csr_matrix(np.hstack([X_z0, np.zeros((160, 50), np.float32)])), ["chr1"] * 350, np.arange(350) * 512, np.full(350, 512, np.int32), min_leaf_count=0)
+    m_z0 = intaglio.differential_accessibility(ds_z0, ga_z0, ~ga_z0, seed=0).merge(
+        intaglio.differential_accessibility(ds_z50, ga_z0, ~ga_z0, seed=0), on=["chrom", "start", "end"], suffixes=("_a", "_b")
+    )
+    assert int((m_z0["significant_a"] != m_z0["significant_b"]).sum()) == 0

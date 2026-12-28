@@ -1150,14 +1150,18 @@ def test_broad_domain_da_one_sample_elements_and_differential_footprinting():
     n_cells, n_bins = 200, 1200  # 1200 x 512 bp = 614 kb
     X = rng.poisson(0.15, size=(n_cells, n_bins)).astype(np.float32)
     group_a = np.arange(n_cells) < 100
-    # Subtle 1.8x enrichment across a 150 kb broad domain (bins 300..600): weak per-bin, huge at 150 kb scale!
+    # 2-fold enrichment across a 150 kb domain (bins 300..600): 32 against 15 counts in each tile, so few tiles are sure by themselves
     X[group_a, 300:600] = rng.poisson(0.32, size=(100, 300)).astype(np.float32)
     ds_broad = intaglio.from_tile_matrix(
         sp.csr_matrix(X), ["chr1"] * n_bins, np.arange(n_bins, dtype=np.int64) * 512, np.full(n_bins, 512, np.int32), min_leaf_count=1
     )
-    da_broad = intaglio.differential_accessibility(ds_broad, group_a=group_a, alpha=0.05, max_width_bp=None, n_mirrors=10, seed=0)
-    sig_b = da_broad[da_broad["significant"] & (da_broad["log2fc"] > 0)]
-    assert len(sig_b) >= 1 and int(sig_b["width_bp"].max()) > 65536, f"Broad >65 kb domain not detected: max_w={sig_b['width_bp'].max() if len(sig_b) else 0}"
+    da_broad = intaglio.differential_accessibility(ds_broad, group_a=group_a, alpha=0.05)
+    inside = (da_broad["start"] >= 300 * 512) & (da_broad["start"] < 600 * 512) & (da_broad["log2fc"] > 0)
+    called = da_broad["significant"]
+    assert int((called & inside).sum()) >= 20 and int((called & ~inside).sum()) <= 0.1 * int(called.sum()) + 1
+    domains = pd.DataFrame({"chrom": "chr1", "start": np.arange(0, n_bins, 60) * 512, "end": np.arange(60, n_bins + 60, 60) * 512})      # the same in pieces of 31 kb, given as places
+    whole = intaglio.differential_accessibility(ds_broad, group_a=group_a, elements=domains).sort_values("start").reset_index(drop=True)
+    assert whole["significant"][5:10].all() and (whole["log2fc"][5:10] > 0.8).all() and int(whole["significant"].sum()) <= 7
 
     # 2. One-sample call_accessible_elements recovers planted open peaks cleanly
     X_pk = rng.poisson(0.05, size=(100, 1000)).astype(np.float32)
@@ -1648,8 +1652,6 @@ def test_paired_donor_da_simpson_stratification_and_l2fc_sign():
         da = intaglio.differential_accessibility(ds, group_a=ga, donor_labels=donors, alpha=0.05, seed=0)
         sig = da[da["significant"]]
         assert len(sig) >= 5, f"Direction {direction}: expected >=5 significant hits, got {len(sig)}"
-        mismatches = int(((sig["z_sandwich"] > 0) & (sig["log2fc"] < 0)).sum() + ((sig["z_sandwich"] < 0) & (sig["log2fc"] > 0)).sum())
-        assert mismatches == 0, f"Direction {direction}: {mismatches} sign mismatches between z_sandwich and log2fc"
         found = 0
         for b in planted:
             pos = b * 256 + 128
@@ -2241,8 +2243,8 @@ def test_v044_variance_function_dispersion_parity_nulls_and_invariance(tmp_path)
     da_pf = intaglio.differential_accessibility(ds_mf, ga_m, ~ga_m, donor_labels=don_p, alpha=0.05, seed=0)
     da_pi = intaglio.differential_accessibility(ds_mi, ga_m, ~ga_m, donor_labels=don_p, alpha=0.05, seed=0)
     assert len(da_pf) == len(da_pi)
-    if len(da_pf):
-        assert float(np.max(np.abs(da_pf["z_sandwich"].values - da_pi["z_sandwich"].values) / np.maximum(np.abs(da_pf["z_sandwich"].values), 1.0))) < 0.08
+    both = da_pf.merge(da_pi, on=["chrom", "start"])
+    assert len(both) == len(da_pf) and float(np.max(np.abs(both["log2fc_x"] - both["log2fc_y"]))) < 0.05 and float(np.max(np.abs(both["lfsr_x"] - both["lfsr_y"]))) < 0.05
 
     ch2 = ["chr1"] * (N_f // 2) + ["chr2"] * (N_f // 2)
     st2 = [i * 500 for i in range(N_f // 2)] * 2
@@ -2486,16 +2488,16 @@ def test_v044_gammaincc_overflow_and_saturated_repeat_columns():
     from scipy.stats import poisson
     import intaglio.differential as diff_mod
 
-    # (a) Production _censored_poisson_g_dg exactness & finiteness up to mu=1e8 (verifies overflow-free gammaincc/gammainc up to mu=1e8!)
-    mu_ext = np.array([0.0, 1e-6, 1e-3, 0.5, 1.0, 5.0, 15.0, 20.0, 60.0, 100.0, 300.0, 1e4, 1e8])
+    # (a) Counts of two groups when no cell can show more than C, for equal and for different rates: against the plain sums, up to rates of 1e6
+    rates, d1, d2 = np.geomspace(0.1, 1e6, 40), np.array([0.5, 1.0, 2.0]), np.array([3.0, 5.0])
     for C in (1, 2, 3, 5, 18, 19, 20, 21, 30, 50):
-        g_val, dg_val = diff_mod._censored_poisson_g_dg(mu_ext, C)
-        assert np.all(np.isfinite(g_val)) and np.all(np.isfinite(dg_val))
-        assert np.all(g_val >= -1e-12) and np.all(g_val <= float(C) + 1e-12)
-        ks = np.arange(C)
-        bf = np.array([float(np.sum(ks * poisson.pmf(ks, m)) + C * poisson.sf(C - 1, m)) for m in mu_ext[:11]])
-        rel = float(np.max(np.abs(g_val[:11] - bf) / np.maximum(bf, 1e-12)))
-        assert rel < 1e-12, f"_censored_poisson_g_dg rel_err={rel} at C={C}"
+        table, ks = diff_mod.Counting([(d1, np.ones(3)), (d2, np.ones(2))], float(C)), np.arange(C)
+        for shift in (-2.3, 0.0, 1.1):
+            cut = lambda mu: np.array([np.sum(ks * poisson.pmf(ks, m)) + C * poisson.sf(C - 1, m) for m in mu])
+            a, b = sum(cut(d * rates * np.exp(0.5 * shift)) for d in d1), sum(cut(d * rates * np.exp(-0.5 * shift)) for d in d2)
+            got, slope = table.odds(a + b, np.full(rates.size, shift))
+            ok = a + b < 5 * C * (1 - 1e-3)
+            assert np.all(np.isfinite(got)) and np.all(slope >= 0.0) and float(np.max(np.abs(got - np.log(a / b))[ok])) < 0.02, f"C={C}, shift={shift}"
 
     # End-to-end planted DA recovery at cap=19 and cap=20 with a saturated mean=80 column (verifies zero NaN in g_mat & planted DA recovery!)
     for cap_c in (19, 20):
@@ -2846,7 +2848,7 @@ def test_v061_low_cov_closed_fp_controls_and_batched_da_parity():
         if old_omp is None: os.environ.pop("OMP_NUM_THREADS", None)
         else: os.environ["OMP_NUM_THREADS"] = old_omp
     assert len(r1) == len(r4) and int(r1["significant"].sum()) >= 2
-    assert float(np.max(np.abs(r1["z_sandwich"].to_numpy() - r4["z_sandwich"].to_numpy()))) == 0.0
+    assert float(np.max(np.abs(r1["log2fc"].to_numpy() - r4["log2fc"].to_numpy()))) == 0.0
 
 
 def test_v070_conditional_spectral_core_and_gate2_invariants(tmp_path):
@@ -5434,3 +5436,710 @@ def test_v0143_nucleosome_periodicity_pava_qbic_rejects_long_single_humps_and_de
     assert infer_fragment_physics(h_long).has_nucleosome_periodicity is False
     h_huge = _hist(rng.normal(165.0, 30.0, size=50_000)) * 2000.0  # 1e8 total fragments
     assert infer_fragment_physics(h_huge).has_nucleosome_periodicity is False
+
+
+def _table(counts, in_a, donors=None, gc=None, **more):
+    """The test on a plain matrix of cells and places."""
+    counts, n = sp.csr_matrix(counts).astype(np.float32), counts.shape[1]
+    ds = intaglio.from_tile_matrix(counts, ["chr1"] * n, np.arange(n) * 500, np.full(n, 500), feature_gc=None if gc is None else np.asarray(gc, dtype=np.float32), min_leaf_count=0)
+    return intaglio.differential_accessibility(ds, in_a, donor_labels=donors, **more).sort_values("start").reset_index(drop=True)
+
+
+def _three_types(tilt, two_types, n=1500, n_places=6000, seed=0):
+    """Three cell types whose own places follow GC content in different ways. A and B are 150 cells each of one type, or of two
+    types; the fragments of B get a GC bias of ``tilt`` for each standard deviation of GC content."""
+    rng = np.random.default_rng(seed)
+    gc, base, types = np.clip(rng.normal(0.5, 0.1, n_places), 0.2, 0.8), rng.lognormal(0.0, 1.0, n_places), rng.integers(0, 3, n)
+    own = np.zeros((3, n_places))
+    for t in range(3):
+        hit = rng.random(n_places) < 0.15
+        own[t, hit] = rng.normal(0.0, 1.0, hit.sum()) + (t - 1) * 10.0 * (gc[hit] - 0.5)
+    first = rng.permutation(np.flatnonzero(types == 0))
+    a, b = first[:150], rng.permutation(np.flatnonzero(types == 1))[:150] if two_types else first[150:300]
+    rate = base * np.exp(own[types])
+    rate[b] *= np.exp(tilt * (gc - 0.5) / 0.1)
+    rate /= rate.sum(1, keepdims=True)
+    X = sp.csr_matrix(rng.poisson(rate * 3000.0 * rng.lognormal(0.0, 0.3, n)[:, None]).astype(np.float32))
+    ds = intaglio.from_tile_matrix(X, ["chr1"] * n_places, np.arange(n_places) * 500, np.full(n_places, 500), feature_gc=gc.astype(np.float32), min_leaf_count=0)
+    truth = own[0] - own[1] if two_types else np.zeros(n_places)
+    return ds, np.isin(np.arange(n), a), np.isin(np.arange(n), b), truth - np.median(truth)
+
+
+def test_gc_bias_of_one_group_is_no_difference_and_biology_that_follows_gc_is_found():
+    for tilt in (0.1, 0.35):                                           # the bias also moves the cells of B on the axes
+        ds, a, b, _ = _three_types(tilt, two_types=False)
+        assert int(intaglio.differential_accessibility(ds, a, b)["significant"].sum()) <= 5
+    ds, a, b, truth = _three_types(0.0, two_types=True)
+    df = intaglio.differential_accessibility(ds, a, b)
+    called = df[df["significant"]]
+    true = truth[(called["start"] // 500).to_numpy()]
+    right = np.sign(true) == np.sign(called["log2fc"])
+    assert int((right & (np.abs(true) > 0.1)).sum()) >= 1000 and int((~right & (np.abs(true) > 0.1)).sum()) <= 10
+
+
+def test_places_with_counts_in_one_group_only_are_found_with_few_cells_of_few_donors():
+    rng = np.random.default_rng(5)
+    n_places, donors, in_a = 4000, np.repeat(np.arange(3), 20), np.tile(np.arange(20) < 10, 3)
+    rate = np.tile(rng.gamma(0.5, 0.2, n_places), (60, 1)) * rng.lognormal(0.0, 0.3, (3, n_places))[donors]
+    rate[:, :80] = np.where(in_a[:, None], 1.0, 0.0)
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(rng.poisson(rate).astype(np.float32)), ["chr1"] * n_places, np.arange(n_places) * 500, np.full(n_places, 500), min_leaf_count=0)
+    called = intaglio.differential_accessibility(ds, in_a, donor_labels=donors).query("significant")
+    planted = called["start"] < 80 * 500
+    assert int(planted.sum()) >= 76 and (called["log2fc"][planted] > 0).all() and int((~planted).sum()) <= 20
+
+
+def _donors(shared, apart, seed, fold=0.0, n_changed=0, n_places=4000, rate=1.0):
+    """10 cells for each donor and group; every donor has rates of its own. The first places are exp(fold) times higher in A."""
+    rng = np.random.default_rng([seed, shared, apart])
+    base, own = rng.gamma(0.7, rate / 0.7, n_places), rng.lognormal(0.0, 0.4, (shared + 2 * apart, n_places))
+    counts, donors, in_a = [], [], []
+    for d in range(shared + 2 * apart):
+        for a in (True, False) if d < shared else ((d - shared) % 2 == 0,):
+            r = base * own[d] * np.where((np.arange(n_places) < n_changed) & a, np.exp(fold), 1.0)
+            counts.append(rng.poisson(r * rng.lognormal(0.0, 0.3, (10, 1))))
+            donors, in_a = donors + [d] * 10, in_a + [a] * 10
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(np.vstack(counts).astype(np.float32)), ["chr1"] * n_places, np.arange(n_places) * 500, np.full(n_places, 500), min_leaf_count=0)
+    return ds, np.array(in_a), np.array(donors)
+
+
+def test_reference_stays_when_many_places_change_in_one_direction():
+    for n_changed, found in ((200, 170), (800, 700)):                  # 5% and 20% of the places go up 7.4 times
+        ds, a, donors = _donors(4, 0, seed=0, fold=2.0, n_changed=n_changed)
+        called = intaglio.differential_accessibility(ds, a, donor_labels=donors).query("significant")
+        planted = called["start"] < n_changed * 500
+        assert int(planted.sum()) >= found and (called["log2fc"][planted] > 0).all() and (~planted).mean() <= 0.15
+
+
+@pytest.mark.parametrize("shared, apart", [(0, 4), (1, 1), (1, 4), (2, 1), (2, 3)])
+def test_donors_in_one_group_and_in_both(shared, apart):
+    ds, a, donors = _donors(shared, apart, seed=1)
+    assert int(intaglio.differential_accessibility(ds, a, donor_labels=donors)["significant"].sum()) <= 2
+    ds, a, donors = _donors(shared, apart, seed=1, fold=2.0, n_changed=200)
+    called = intaglio.differential_accessibility(ds, a, donor_labels=donors).query("significant")
+    assert int((called["start"] < 200 * 500).sum()) >= 120
+
+
+def test_missing_donor_labels_are_an_error():
+    ds, a, donors = _donors(4, 0, seed=2, n_places=300)
+    with pytest.raises(ValueError, match="missing for 3"):
+        intaglio.differential_accessibility(ds, a, donor_labels=np.where(np.arange(a.size) < 3, np.nan, donors))
+
+
+def test_swapped_groups_give_the_same_calls_with_opposite_signs():
+    ds, a, donors = _donors(4, 0, seed=3, fold=1.0, n_changed=400)
+    one, other = (intaglio.differential_accessibility(ds, g, donor_labels=donors).sort_values("start") for g in (a, ~a))
+    assert np.array_equal(one["significant"], other["significant"]) and int(one["significant"].sum()) > 100
+    np.testing.assert_allclose(one["log2fc"].to_numpy(), -other["log2fc"].to_numpy(), atol=1e-4)
+    np.testing.assert_allclose(one["lfsr"].to_numpy(), other["lfsr"].to_numpy(), atol=1e-4)
+
+
+def test_the_curve_is_found_beside_places_where_the_axes_expect_almost_nothing():
+    from intaglio.differential import _level, _spline
+
+    rng = np.random.default_rng(0)
+    gc, total = np.sort(rng.uniform(0.2, 0.8, 5000)), rng.poisson(200, 5000) + 1.0
+    curve = _spline(gc, np.quantile(gc, np.linspace(0.0, 1.0, 8)))
+    truth = np.sin(6.0 * gc)
+    k = rng.binomial(total.astype(int), 1.0 / (1.0 + np.exp(-truth))).astype(np.float64)
+    slopes, weight = curve.copy(), total.copy()
+    slopes[::100] *= rng.normal(0.0, 300.0, 50)[:, None]               # there a tiny expected rate makes the log ratio change a lot
+    weight[::100] = 1.0
+    start = np.linalg.lstsq(curve, truth + 2.0, rcond=None)[0]
+    w = _level(k, total - k, weight, lambda shift: (shift, np.ones(shift.size)), slopes, np.zeros((curve.shape[1], curve.shape[1])), start)
+    assert np.sqrt(np.mean((curve @ w - truth) ** 2)) < 0.05
+
+
+@pytest.mark.parametrize("each, log_ratio", [(8, 0.7), (3, 1.4), (2, 0.7)])
+def test_false_calls_among_a_few_deep_samples_stay_near_the_promised_rate(each, log_ratio):
+    """Samples of 2 million fragments whose rates scatter by 20% around those of their group; a tenth of the places differs by exactly log_ratio."""
+    right = false = 0
+    for seed in range(2):
+        rng = np.random.default_rng([each, seed])
+        n_places, in_a = 12000, np.arange(2 * each) < each
+        change = np.where(rng.random(n_places) < 0.1, rng.choice([-log_ratio, log_ratio], n_places), 0.0)
+        base = rng.gamma(0.8, 1.0, n_places) + 0.01
+        depth = 2e6 * rng.lognormal(0.0, 0.3, 2 * each)
+        rate = depth[:, None] * base / base.sum() * np.exp(np.where(in_a[:, None], 0.5, -0.5) * change) * rng.gamma(25.0, 1.0 / 25.0, (2 * each, n_places))
+        ds = intaglio.from_tile_matrix(sp.csr_matrix(rng.poisson(rate).astype(np.float32)), ["chr1"] * n_places, np.arange(n_places) * 500, np.full(n_places, 500), min_leaf_count=0)
+        d = intaglio.differential_accessibility(ds, in_a)
+        called, truth = d["significant"].to_numpy(), change[d["start"].to_numpy() // 500]
+        hit = called & (truth != 0) & (np.sign(d["log2fc"].to_numpy()) == np.sign(truth))
+        right, false = right + int(hit.sum()), false + int((called & ~hit).sum())
+    assert right > 500 and false <= 0.075 * (right + false), (right, false)
+
+
+def test_places_that_one_donor_or_a_few_cells_carry_alone_are_not_called():
+    n_places, private = 12000, 25
+    for units in ("donors", "cells"):
+        rng = np.random.default_rng(1)
+        rate = rng.gamma(0.7, 0.12 / 0.7, n_places)
+        rate[:private] = 0.01
+        if units == "donors":                                          # the fourth donor alone has these places open
+            donors = np.repeat(np.arange(6), [60, 40, 42, 40, 11, 13])
+            each = np.tile(rate, (6, 1)) * rng.lognormal(0.0, 0.15, (6, n_places))
+            each[3, :private] = 1.2
+            counts, in_a = rng.poisson(each[donors]), donors < 3
+        else:                                                          # three cells of one group hold all of the counts
+            donors, in_a = None, np.arange(200) < 100
+            counts = rng.poisson(np.tile(rate, (200, 1)) * rng.lognormal(0.0, 0.4, 200)[:, None])
+            for j in range(private):
+                counts[100 + rng.choice(100, 3, replace=False), j] = rng.poisson(10.0, 3)
+        ds = intaglio.from_tile_matrix(sp.csr_matrix(counts.astype(np.float32)), ["chr1"] * n_places, np.arange(n_places) * 500, np.full(n_places, 500), min_leaf_count=0)
+        called = intaglio.differential_accessibility(ds, in_a, donor_labels=donors)["significant"]
+        assert int(called.sum()) <= 2, (units, int(called.sum()))
+
+
+def test_places_that_one_donor_has_in_one_group_only_are_not_called():
+    """Six donors in both groups. At five places all of the many fragments come from the cells of one donor in A."""
+    rng = np.random.default_rng(18)
+    donors, in_a = np.repeat(np.arange(6), 100), np.tile(np.arange(100) < 50, 6)
+    rate = np.tile(rng.gamma(0.7, 0.3 / 0.7, 3000), (600, 1)) * rng.lognormal(0.0, 0.2, (6, 3000))[donors]
+    rate[:, :5] = np.where((donors == 0) & in_a, 3.0, 0.0)[:, None]
+    assert int(_table(rng.poisson(rate), in_a, donors)["significant"].sum()) <= 1
+
+
+@pytest.mark.parametrize("cells_a, cells_b, times_deeper, by_donor", [([200], [200], 10.0, False), ([180, 10, 10], [60, 60, 60], 1.0, True), ([40, 40], [40] * 10, 1.0, True)])
+def test_false_calls_stay_near_the_promised_rate_in_uneven_designs(cells_a, cells_b, times_deeper, by_donor):
+    """A tenth of the places differs by a factor of 2.7. One group is ten times deeper, or one donor holds most of its cells, or it has few donors."""
+    right = false = 0
+    for seed in range(4):
+        rng = np.random.default_rng([seed, 77])
+        n_places = 4000
+        rate = rng.gamma(0.7, (0.1 if times_deeper > 1 else 0.5) / 0.7, n_places)
+        change = np.where(rng.random(n_places) < 0.1, rng.choice([-1, 1], n_places), 0)
+        cells = [*cells_a, *cells_b]
+        donors, in_a = np.repeat(np.arange(len(cells)), cells), np.repeat(np.arange(len(cells)) < len(cells_a), cells)
+        own = rng.lognormal(0.0, 0.2 if by_donor else 0.0, (len(cells), n_places))
+        depth = rng.lognormal(0.0, 0.4, donors.size) * np.where(in_a, times_deeper, 1.0)
+        counts = rng.poisson(depth[:, None] * rate * own[donors] * np.exp(np.where(in_a[:, None], 0.5, -0.5) * change))
+        ds = intaglio.from_tile_matrix(sp.csr_matrix(counts.astype(np.float32)), ["chr1"] * n_places, np.arange(n_places) * 500, np.full(n_places, 500), min_leaf_count=0)
+        d = intaglio.differential_accessibility(ds, in_a, donor_labels=donors if by_donor else None)
+        called, truth = d["significant"].to_numpy(), change[d["start"].to_numpy() // 500]
+        hit = called & (truth != 0) & (np.sign(d["log2fc"].to_numpy()) == truth)
+        right, false = right + int(hit.sum()), false + int((called & ~hit).sum())
+    assert right > 700 and false <= 0.065 * (right + false), (right, false)
+
+
+def test_a_few_given_places_are_judged_as_among_all_places():
+    """Places that are all higher in A: only the others tell that this is unusual. Both for a matrix and for fragments."""
+    rng = np.random.default_rng(3)
+    n_places, n_changed = 3000, 150
+    rate = rng.gamma(0.7, 0.5 / 0.7, n_places)
+    in_a = np.arange(300) < 150
+    counts = rng.poisson(np.where(in_a[:, None] & (np.arange(n_places) < n_changed), 3.0 * rate, rate))
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(counts.astype(np.float32)), ["chr1"] * n_places, np.arange(n_places) * 1000, np.full(n_places, 500), min_leaf_count=0)
+    whole = intaglio.differential_accessibility(ds, in_a).set_index("start")
+    for some in (np.arange(n_changed), np.arange(20), np.arange(3)):
+        given = pd.DataFrame({"chrom": "chr1", "start": some * 1000, "end": some * 1000 + 500})
+        few = intaglio.differential_accessibility(ds, in_a, elements=given).set_index("start")
+        assert sorted(few.index) == sorted(given["start"])
+        np.testing.assert_allclose(few["lfsr"], whole.loc[few.index, "lfsr"], atol=1e-6)
+        np.testing.assert_allclose(few["log2fc"], whole.loc[few.index, "log2fc"], atol=1e-6)
+        assert few["counts_a"].tolist() == whole.loc[few.index, "counts_a"].tolist()
+    assert int((whole.loc[np.arange(n_changed) * 1000, "log2fc"] > 1.0).sum()) > 100
+    nowhere = intaglio.differential_accessibility(ds, in_a, elements=pd.DataFrame({"chrom": ["1", "chr1"], "start": [0, 0], "end": [500, 500]})).set_index("chrom")
+    assert nowhere.loc["1", "lfsr"] == 1.0 and nowhere.loc["1", "counts_a"] == 0 and nowhere.loc["chr1", "lfsr"] == pytest.approx(whole.loc[0, "lfsr"], abs=1e-6)
+    with pytest.raises(ValueError, match="end after"):
+        intaglio.differential_accessibility(ds, in_a, elements=pd.DataFrame({"chrom": ["chr1"], "start": [500], "end": [0]}))
+
+
+def test_donors_that_gave_few_cells_to_one_of_the_groups():
+    """Donors with 200 cells in one group and 20 in the other: the many tell what to expect of the few."""
+    n_places, right, false = 4000, 0, 0
+    for seed in range(3):
+        rng = np.random.default_rng([seed, 11])
+        rate = rng.gamma(0.7, 0.5 / 0.7, n_places)
+        change = np.where(rng.random(n_places) < 0.1, rng.choice([-1.0, 1.0], n_places), 0.0)
+        counts, in_a, donors = [], [], []
+        for donor in range(4):
+            own = rate * rng.lognormal(0.0, 0.3, n_places)
+            for a in (True, False):
+                n = 200 if a == (donor % 2 == 0) else 20
+                of_cells = own * rng.lognormal(0.0, 0.3, n_places) * np.exp(change * (0.5 if a else -0.5))
+                counts.append(rng.poisson(rng.lognormal(0.0, 0.4, (n, 1)) * of_cells))
+                in_a += [a] * n
+                donors += [donor] * n
+        ds = intaglio.from_tile_matrix(sp.csr_matrix(np.vstack(counts).astype(np.float32)), ["chr1"] * n_places, np.arange(n_places) * 500, np.full(n_places, 500), min_leaf_count=0)
+        result = intaglio.differential_accessibility(ds, np.array(in_a), donor_labels=np.array(donors))
+        called = result[result["significant"]]
+        good = change[called["start"] // 500] * called["log2fc"] > 0
+        right, false = right + int(good.sum()), false + int((~good).sum())
+    assert right > 650 and false < 0.08 * right, (right, false)
+
+
+def test_given_places_on_several_chromosomes_keep_their_counts_when_fragments_are_there(tmp_path):
+    rng = np.random.default_rng(2)
+    n_cells, places, lines = 120, 90, []
+    in_a = np.arange(n_cells) < 60
+    for chrom in ("chr1", "chr2", "chr3"):
+        rate = rng.uniform(0.3, 1.5, places)
+        change = np.where(np.arange(places) < 12, 1.5, 0.0)
+        for p in range(places):
+            at = 4000 * (p + 1)
+            for cell in range(n_cells):
+                for _ in range(rng.poisson(rate[p] * np.exp(change[p] * (0.5 if in_a[cell] else -0.5)))):
+                    s = at + int(rng.integers(0, 300))
+                    lines.append((chrom, s, s + int(rng.integers(40, 200)), f"C{cell}"))
+        for s in rng.integers(0, 4000 * places, 1500):
+            lines.append((chrom, int(s), int(s) + 180, f"C{rng.integers(n_cells)}"))
+    path = tmp_path / "fragments.tsv"
+    path.write_text("".join(f"{c}\t{s}\t{e}\t{b}\t1\n" for c, s, e, b in sorted(lines)))
+    ds = intaglio.ingest_fragments(path, [f"C{i}" for i in range(n_cells)], {c: 4000 * (places + 2) for c in ("chr1", "chr2", "chr3")}, shard_dir=tmp_path / "shards")
+    key = ["chrom", "start", "end"]
+    whole = intaglio.differential_accessibility(ds, in_a).set_index(key)
+    assert len(whole) > 200 and int(whole["significant"].sum()) > 20
+    given = whole.reset_index()[key].sample(25, random_state=1)
+    given = pd.concat([given, pd.DataFrame({"chrom": ["chr9"], "start": [100], "end": [900]})], ignore_index=True)
+    few = intaglio.differential_accessibility(ds, in_a, elements=given).set_index(key)
+    assert len(few) == 26 and few.loc[("chr9", 100, 900), "lfsr"] == 1.0
+    few = few.drop(index=("chr9", 100, 900))
+    both = whole.loc[few.index]
+    assert few["counts_a"].tolist() == both["counts_a"].tolist() and few["counts_b"].tolist() == both["counts_b"].tolist()
+    np.testing.assert_allclose(few[["log2fc", "lfsr"]].to_numpy(), both[["log2fc", "lfsr"]].to_numpy(), atol=1e-6)
+
+
+def test_a_narrow_place_among_overlapping_columns_takes_the_one_that_holds_it():
+    rng = np.random.default_rng(6)
+    starts, widths = np.r_[0, 400, 5000 + 2000 * np.arange(40)], np.r_[1000, 200, np.full(40, 500)]
+    counts = rng.poisson(2.0, size=(80, starts.size)).astype(np.float32)
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(counts), ["chr1"] * starts.size, starts, widths, min_leaf_count=0)
+    in_a = np.arange(80) < 40
+    result = intaglio.differential_accessibility(ds, in_a, elements=pd.DataFrame({"chrom": ["chr1"], "start": [700], "end": [800]}))
+    assert result["counts_a"][0] == counts[in_a, 0].sum() and result["counts_b"][0] == counts[~in_a, 0].sum()
+
+
+def test_nothing_to_test_gives_an_empty_table():
+    ds, in_a, donors = _donors(4, 0, seed=1)
+    empty = pd.DataFrame({"chrom": pd.Series(dtype=str), "start": pd.Series(dtype=int), "end": pd.Series(dtype=int)})
+    result = intaglio.differential_accessibility(ds, in_a, donor_labels=donors, elements=empty)
+    assert len(result) == 0 and "lfsr" in result.columns
+
+
+def test_a_column_that_touches_a_given_place_is_not_counted_beside_it():
+    rng = np.random.default_rng(7)
+    starts = np.r_[0, 500, 5000 + 2000 * np.arange(60)]
+    counts = rng.poisson(2.0, size=(100, starts.size)).astype(np.float32)
+    other = counts.copy()
+    other[:, 1] = rng.poisson(np.where(np.arange(100) < 50, 40.0, 1.0))        # only this column is another: it shares 200 bases with the place, its middle lies outside
+    results = []
+    for x in (counts, other):
+        ds = intaglio.from_tile_matrix(sp.csr_matrix(x), ["chr1"] * starts.size, starts, np.full(starts.size, 500), min_leaf_count=0)
+        results.append(intaglio.differential_accessibility(ds, np.arange(100) < 50, elements=pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [700]})))
+    pd.testing.assert_frame_equal(*results)
+
+
+def test_places_that_are_equally_sure_share_one_q_value():
+    rng = np.random.default_rng(8)
+    n_places, copies = 300, 8
+    in_a = np.arange(120) < 60
+    counts = rng.poisson(rng.gamma(1.0, 1.0, n_places) * np.exp(np.where(in_a[:, None], 0.5, -0.5) * rng.normal(0.0, 0.5, n_places)))
+    counts = np.repeat(counts, copies, axis=1).astype(np.float32)
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(counts), ["chr1"] * counts.shape[1], np.arange(counts.shape[1]) * 1000, np.full(counts.shape[1], 500), min_leaf_count=0)
+    result = intaglio.differential_accessibility(ds, in_a)
+    same = result.groupby(result["start"] // (1000 * copies))
+    assert same["lfsr"].agg(np.ptp).max() < 1e-6 and same["qvalue"].agg(np.ptp).max() < 1e-6
+    assert same["significant"].nunique().max() == 1 and 0 < result["significant"].sum() < len(result)
+
+
+def test_places_that_rest_on_a_few_odd_cells_are_as_unsure_as_these_are_few():
+    """A holds 25 - n cells of one type and n of another, B 25 of a third. The axes know the places of the odd cells from all cells."""
+    rng = np.random.default_rng(10)
+    n_places = 3000
+    kind, rate = np.repeat([0, 1, 2], 150), rng.gamma(0.7, 2.0 / 0.7, n_places)
+    of_kind = np.array_split(rng.permutation(n_places)[:900], 3)
+    program = np.ones((3, n_places))
+    for k, places in enumerate(of_kind):
+        program[:, places] = 0.1
+        program[k, places] = 3.0
+    counts = rng.poisson(rate * program[kind] * rng.lognormal(0.0, 0.3, (kind.size, 1))).astype(np.float32)
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(counts), ["chr1"] * n_places, np.arange(n_places) * 500, np.full(n_places, 500), min_leaf_count=0)
+    in_b, unsure = np.isin(np.arange(kind.size), 150 + np.arange(25)), {}
+    for n in (3, 12):
+        in_a = np.isin(np.arange(kind.size), np.r_[np.arange(25 - n), 300 + np.arange(n)])
+        lfsr = intaglio.differential_accessibility(ds, in_a, in_b).set_index("start")["lfsr"]
+        unsure[n] = lfsr.loc[of_kind[2] * 500].to_numpy()
+    assert np.quantile(unsure[3], 0.1) > 0.01                          # 3 of 25 against 0 of 25: the exact chance of the other sign is 0.03
+    assert np.median(unsure[12]) < 0.001
+
+
+@pytest.mark.parametrize("deeper, tilt", [(0.25, 0.0), (1.0, 0.4), (0.5, -0.4)])
+def test_two_groups_alone_in_a_sample_that_differ_in_depth_and_gc_bias_only(deeper, tilt):
+    """No other cells are there. Between such groups the largest axis of the sample is the bias itself."""
+    for seed in range(3):
+        rng = np.random.default_rng([seed, 5])
+        n_places, in_a = 5000, np.arange(300) < 150
+        gc, subtype = np.clip(rng.normal(0.5, 0.1, n_places), 0.2, 0.8), rng.integers(0, 2, 300)
+        program = np.where(rng.random((2, n_places)) < 0.2, rng.normal(0.0, 1.0, (2, n_places)), 0.0)
+        rate = rng.lognormal(0.0, 1.2, n_places) * np.exp(program[subtype] + np.where(in_a[:, None], tilt, 0.0) * (gc - 0.5) / 0.1)
+        rate *= rng.lognormal(0.0, 0.4, (300, 1)) * np.where(in_a[:, None], deeper, 1.0) * 4000.0 / rate.sum(1, keepdims=True)
+        assert int(_table(rng.poisson(0.5 * rate) * 2, in_a, gc=gc)["significant"].sum()) <= 3          # cuts come in pairs
+
+
+def test_one_large_count_does_not_hide_where_the_data_are_cut():
+    """Counts of 0 and 1, or of 0, 1 and 2, in cells of very different depth, and one entry of 20."""
+    for cap, scale in ((1, 0.35), (2, 0.7)):
+        rng = np.random.default_rng(700 + cap)
+        depth = rng.lognormal(0.0, 0.75, 400)
+        counts = np.minimum(rng.poisson(scale * np.outer(depth, rng.lognormal(0.0, 1.0, 1200))), cap)
+        counts[tuple(np.argwhere(counts)[0])] = 20
+        assert not _table(counts, depth >= np.median(depth))["significant"].any()
+
+
+def test_the_count_at_which_data_are_cut():
+    from intaglio.differential import _cap
+    rng = np.random.default_rng(13)
+    mean = np.outer(rng.lognormal(0.0, 0.6, 600), rng.lognormal(-1.0, 1.0, 800))
+    plain, wide = rng.poisson(mean), rng.poisson(mean * rng.gamma(0.5, 2.0, mean.shape))
+    for whole in (plain, wide, 2 * rng.poisson(0.5 * mean), 7 * rng.poisson(mean / 7.0)):          # as Poisson counts, far wider, in pairs, in sevens
+        assert _cap(sp.csr_matrix(whole)) == whole.max()
+        for cap in (1, 2, 3):
+            cut = np.minimum(whole, cap)
+            if len(np.unique(cut)) > 2 or cap == 1:
+                assert _cap(sp.csr_matrix(cut)) == cut.max()
+                cut[0, :3] = 50                                        # a few larger ones do not matter
+                assert _cap(sp.csr_matrix(cut)) == np.unique(cut)[-2]
+
+
+def test_depth_of_cells_whose_counts_are_cut():
+    from intaglio.differential import _depth
+    rng = np.random.default_rng(14)
+    depth, rate = rng.lognormal(0.0, 0.8, 1500), rng.lognormal(-1.0, 1.3, 3000)
+    counts = np.minimum(rng.poisson(np.outer(depth, rate)), 1)
+    found = _depth(counts.sum(1), counts.sum(0), 1.0)
+    share = found / found.sum() / (depth / depth.sum())
+    plain = counts.sum(1) / counts.sum() / (depth / depth.sum())
+    deep = depth > np.quantile(depth, 0.95)
+    assert abs(np.median(share[deep]) - 1.0) < 0.05 < 1.0 - np.median(plain[deep])
+    whole = rng.poisson(np.outer(depth, 0.01 * rate))
+    np.testing.assert_allclose(_depth(whole.sum(1), whole.sum(0), 30.0), whole.sum(1), rtol=1e-6)
+
+
+def _groups(parts, units, n_units):
+    """A and B from the counts of their cells and the unit of each cell."""
+    from intaglio import differential as D
+    sample = D.Sample(sp.csr_matrix(np.vstack(parts), dtype=np.float32))
+    depth, cells = [x.sum(1) for x in parts], np.split(np.arange(sum(map(len, parts))), [len(parts[0])])
+    weights = D._weights(*(np.bincount(u, d, n_units) for u, d in zip(units, depth)))
+    return [D.Group(sample, *of) for of in zip(cells, depth, units, weights)]
+
+
+def _scattered(each, by_donor, both_alike, seed=0, n_places=8000, n_donors=4):
+    """Donors in both groups, ``each`` cells in either. Cuts come in pairs. The rates of a donor scatter by the variance
+    ``by_donor`` around those of all: in both groups alike, or in each by itself. A third of the places is three times higher in A."""
+    from intaglio import differential as D
+    rng = np.random.default_rng([seed, each])
+    rate = rng.gamma(0.7, 1.0 / 0.7, n_places)
+    unit, groups = np.repeat(np.arange(n_donors), each), []
+    own, higher = rng.lognormal(0.0, np.sqrt(by_donor), (n_donors, n_places)), np.where(rng.random(n_places) < 1 / 3, 3.0, 1.0)
+    for change in (higher, 1.0):
+        own = own if both_alike else rng.lognormal(0.0, np.sqrt(by_donor), (n_donors, n_places))
+        groups.append(2.0 * rng.poisson(0.5 * rate * change * own[unit]))
+    a, b = _groups(groups, [unit, unit], n_donors)
+    return D._scatter(a, b, rate / rate.sum(), np.ones((2, n_places)), np.full(n_places, np.log(a.total / b.total))), rate
+
+
+def test_the_scatter_between_donors_is_told_the_same_by_few_cells_and_by_many():
+    for each in (10, 40, 160):
+        (_, by_chance, by_donors, _, _), rate = _scattered(each, 0.15, both_alike=False)
+        for low, high in ((0.3, 1.0), (1.0, 10.0)):                    # from rare places to common ones
+            here = (rate > low) & (rate < high)
+            np.testing.assert_allclose(np.median(by_chance[:, here], 1), 2.0, rtol=0.2)
+            np.testing.assert_allclose(np.median(by_donors[:, here], 1), 0.15 / 4, rtol=0.4)
+
+
+def test_the_scatter_of_single_cells_where_two_kinds_of_cells_are_alone_in_the_sample():
+    """Cuts come in pairs, so counts scatter twice as much as Poisson counts at every place, open or not, and in both groups, though
+    B has fewer cells of less depth. At half of the places one of the kinds is four times as open. How open a place is, only the
+    same counts tell."""
+    from intaglio import differential as D
+    rng = np.random.default_rng(23)
+    n_places, base = 20000, rng.gamma(0.7, 0.03 / 0.7, 20000)
+    change, groups = np.where(rng.random(n_places) < 0.5, rng.choice([-0.7, 0.7], n_places), 0.0), []
+    for n_cells, depth, sign in ((150, 1.0, 1.0), (100, 0.4, -1.0)):
+        groups.append(2.0 * rng.poisson(depth * base * np.exp(sign * change), (n_cells, n_places)))
+    a, b = _groups(groups, [np.arange(150), np.arange(150, 250)], 250)
+    count = a.count + b.count
+    scatter = D._scatter(a, b, count / count.sum(), np.ones((2, n_places)), np.full(n_places, np.log(a.total / b.total)))[0]
+    for low, high in ((3.0, 6.0), (6.0, 15.0), (15.0, 1000.0)):
+        here = (count > low) & (count < high)
+        np.testing.assert_allclose(np.median(scatter[:, here], 1), 2.0, rtol=0.1)
+
+
+def test_what_donors_have_in_both_groups_alike_is_no_scatter_of_the_ratio():
+    for each in (10, 160):
+        (_, by_chance, by_donors, _, _), rate = _scattered(each, 0.3, both_alike=True)
+        assert np.median(by_donors[:, rate > 0.3]) < 0.1 * 0.3 / 4
+        np.testing.assert_allclose(np.median(by_chance[:, rate > 0.3], 1), 2.0, rtol=0.25)
+
+
+@pytest.mark.parametrize("cells_a, cells_b, n_found", [([100, 10], [100, 1000], 230), ([60, 10, 300], [60, 300, 10], 220)])
+def test_donors_that_are_uneven_in_both_groups_cost_little(cells_a, cells_b, n_found):
+    """A tenth of the 4,000 places differs by a factor of 2.7. Donors have rates of their own, in both groups alike."""
+    right = false = 0
+    for seed in range(3):
+        rng = np.random.default_rng([seed, 19])
+        rate, change = rng.gamma(0.7, 0.5 / 0.7, 4000), np.where(rng.random(4000) < 0.1, rng.choice([-1, 1], 4000), 0)
+        own, donors = rng.lognormal(0.0, 0.3, (len(cells_a), 4000)), np.r_[np.repeat(np.arange(len(cells_a)), cells_a), np.repeat(np.arange(len(cells_b)), cells_b)]
+        in_a = np.arange(donors.size) < sum(cells_a)
+        result = _table(rng.poisson(rate * own[donors] * np.exp(np.where(in_a[:, None], 0.5, -0.5) * change) * rng.lognormal(0.0, 0.4, (donors.size, 1))), in_a, donors)
+        hit = result["significant"] & (np.sign(result["log2fc"]) == change)
+        right, false = right + int(hit.sum()), false + int((result["significant"] & ~hit).sum())
+    assert right > 3 * n_found and false < 0.08 * right, (right, false)
+
+
+@pytest.mark.parametrize("cap", [1.0, 2.0])
+def test_how_much_cut_counts_scatter_where_one_group_is_more_open(cap):
+    """No cell shows more than ``cap`` fragments. Where one group is far more open, its counts are near the most they can be and
+    scatter little, and those of the other group are not."""
+    from intaglio import differential as D
+    rng = np.random.default_rng(41)
+    depth = [rng.lognormal(0.0, 0.5, 400), rng.lognormal(0.5, 0.5, 60)]
+    counting = D.Counting([(d, np.ones(d.size)) for d in depth], cap)
+    for shift in (-3.0, 0.0, 3.0):
+        counts = [np.minimum(rng.poisson(d * np.exp(sign * shift), (20000, d.size)), cap).sum(1) for d, sign in zip(depth, (0.5, -0.5))]
+        told = counting.chance(np.array([counts[0].mean() + counts[1].mean()]), np.array([shift]))[:, 0]
+        np.testing.assert_allclose(told, [c.var() / c.mean() for c in counts], rtol=0.06)
+
+
+@pytest.mark.parametrize("cap", [1.0, 2.0])
+def test_how_far_cells_that_vary_move_the_groups_apart_where_counts_are_cut(cap):
+    """If the rate at a place varies among cells, by a gamma law, more counts are cut, and more of them in the deeper group."""
+    from intaglio import differential as D
+    rng = np.random.default_rng(47)
+    depth, vary = [rng.lognormal(0.0, 0.5, 400), rng.lognormal(-1.2, 0.5, 300)], 0.02
+    counting = D.Counting([(d, np.ones(d.size)) for d in depth], cap)
+    alike = lambda x: 1.0 - np.exp(-x) if cap == 1 else 2.0 - (2.0 + x) * np.exp(-x)
+    varied = lambda x: 1.0 - (1.0 + vary * x) ** (-1.0 / vary) if cap == 1 else 2.0 - (2.0 + 2.0 * vary * x + x) * (1.0 + vary * x) ** (-1.0 / vary - 1.0)
+    grid = np.geomspace(1e-3, 30.0, 40000)
+    all_alike = [alike(d[:, None] * grid).sum(0) for d in depth]
+    for rate in (0.05, 0.3, 1.0, 2.5):
+        a, b = (varied(d * rate).sum() for d in depth)
+        as_open = [np.interp(a + b, all_alike[0] + all_alike[1], x) for x in all_alike]
+        told = 0.5 * vary * counting.look_up(counting.bend, np.array([a + b]), np.zeros(1))[0][0]
+        np.testing.assert_allclose(told, np.log(a / b) - np.log(as_open[0] / as_open[1]), rtol=0.05, atol=2e-5)
+
+
+def test_cells_that_vary_are_no_difference_between_the_groups_where_counts_are_cut():
+    """Cells of one kind, whose rates vary at half of the places, with counts of 0 and 1. One group is five times as deep, so more
+    of its counts are cut there. The cells also vary in how open all these places are, and the groups must not seem to."""
+    calls = []
+    for seed in (0, 1, 3):
+        rng = np.random.default_rng([seed, 77])
+        rate, vary, state = np.exp(rng.uniform(np.log(0.02), np.log(0.8), 4000)), rng.random(4000) < 0.5, rng.normal(size=1200)
+        in_a, depth = np.arange(1200) < 600, 1.2 * rng.lognormal(0.0, 0.3, 1200)
+        mean = (depth * np.where(in_a, 1.0, 0.2))[:, None] * rate * np.exp(vary * (0.35 * state[:, None] - 0.06125))
+        counts = np.minimum(rng.poisson(mean * np.where(vary, rng.gamma(2.0, 0.5, mean.shape), 1.0)), 1)
+        calls.append(int(_table(counts, in_a)["significant"].sum()))
+    assert sum(calls) <= 12, calls                                     # one place of a thousand
+
+
+def test_no_false_calls_with_zeros_and_ones_and_a_strong_gc_bias_in_pairs_of_donors():
+    """Nothing differs but how GC content biases the two groups, up to twelve times. Half of the places are open in nearly all cells
+    of B, and the others in few of them."""
+    gc = np.where(np.arange(200) % 2 == 0, 0.15, 0.85)
+    in_a, donors = np.tile(np.arange(110) < 100, 6), np.repeat(np.arange(6), 110)
+    rate = np.where(gc < 0.5, 2.5, 0.25) * np.exp(np.where(in_a, 3.5, -3.5)[:, None] * (gc - 0.5))
+    calls = [_table(np.minimum(np.random.default_rng([43, seed]).poisson(rate), 1), in_a, donors, gc=gc)["significant"].sum() for seed in range(16)]
+    assert sum(calls) <= 1, calls
+
+
+@pytest.mark.parametrize("elsewhere", [0.0, 0.01, 0.03, 0.3])
+def test_what_one_donor_alone_shows_is_no_difference_between_the_groups(elsewhere):
+    """Six donors are in both groups. At four places one of them has many counts, only in A, and the others next to none in either
+    group, or some. That says little of other donors. At four more places, all six donors differ."""
+    rng = np.random.default_rng(37)
+    donors, in_a = np.repeat(np.arange(6), 100), np.tile(np.arange(100) < 50, 6)
+    rate = np.full((600, 400), 0.15)
+    rate[:, 100:104] = elsewhere
+    rate[:50, 100:104] += 3.0
+    rate[in_a, 200:204] += 1.5
+    table = _table(rng.poisson(rate), in_a, donors)
+    assert np.flatnonzero(table["significant"]).tolist() == [200, 201, 202, 203]
+
+
+def test_a_donor_that_has_nothing_to_be_compared_with_counts_for_neither_group():
+    """Three donors are in both groups, and one, the second, only in B. Then its cells are not compared with anything."""
+    rng = np.random.default_rng(29)
+    donors, in_a = np.repeat([0, 1, 2, 3, 0, 2, 3], 40), np.arange(280) >= 160
+    rate = rng.gamma(0.7, 1.0, 3000) * rng.lognormal(0.0, 0.4, (4, 3000))[donors]
+    rate[:, :100] *= np.where(donors == 1, 20.0, 1.0)[:, None]         # it is very different at some places
+    counts = 2 * rng.poisson(0.3 * rate)
+    with_it, without = _table(counts, in_a, donors), _table(counts, in_a, donors, group_b=~in_a & (donors != 1))
+    np.testing.assert_allclose(with_it[["log2fc", "lfsr"]], without[["log2fc", "lfsr"]], atol=1e-6)
+    assert (with_it["counts_b"] >= without["counts_b"]).all() and not with_it["significant"].any()
+
+
+@pytest.mark.parametrize("kind", ["pairs of cuts", "zeros and ones", "deep", "clumps", "a few huge counts", "all the same", "nearly empty"])
+def test_small_and_odd_inputs(kind):
+    """From two cells and one place on: every result is finite, and the order of cells and places does not matter."""
+    draw = {"pairs of cuts": lambda rng, m: 2 * rng.poisson(m / 2), "zeros and ones": lambda rng, m: np.minimum(rng.poisson(m), 1), "deep": lambda rng, m: rng.poisson(500 * m), "clumps": lambda rng, m: rng.negative_binomial(0.3, 0.3 / (0.3 + m)),
+            "a few huge counts": lambda rng, m: np.where(rng.random(m.shape) < 0.02, 5000, rng.poisson(m)), "all the same": lambda rng, m: np.ones(m.shape), "nearly empty": lambda rng, m: rng.random(m.shape) < 0.01}[kind]
+    for seed in range(8):
+        rng = np.random.default_rng([seed, 31])
+        n_places, n_a, n_b, others = (int(rng.choice(c)) for c in ([1, 3, 12, 150], [2, 5, 30], [2, 5, 30], [0, 40]))
+        n = n_a + n_b + others
+        counts = np.asarray(draw(rng, rng.gamma(0.7, 0.5, n_places) * rng.lognormal(0.0, 0.8, (n, 1)) + 1e-9), dtype=np.float32)
+        in_a, in_b = np.arange(n) < n_a, (np.arange(n) >= n_a) & (np.arange(n) < n_a + n_b)
+        donors = [None, np.arange(n) % 2, np.where(in_a, 0, 3) + np.arange(n) % 2][seed % 3]
+        cells, places, gc = rng.permutation(n), rng.permutation(n_places), rng.uniform(0.3, 0.7, n_places)
+        result = _table(counts, in_a, donors, gc, group_b=in_b)
+        again = _table(counts[cells][:, places], in_a[cells], None if donors is None else donors[cells], gc[places], group_b=in_b[cells])
+        if len(result):                                                # with no counts in a group there is no table
+            values = result[["log2fc", "lfsr", "qvalue"]].to_numpy()
+            assert np.isfinite(values).all() and (values[:, 1:] >= 0).all() and (values[:, 1:] <= 1).all()
+            np.testing.assert_allclose(again.set_index(places)[["log2fc", "lfsr"]].sort_index(), result[["log2fc", "lfsr"]], atol=0.02)
+
+
+@pytest.mark.parametrize("deeper", [1.0, 0.25])
+def test_a_small_group_that_lacks_a_rare_kind_of_cells_by_chance(deeper):
+    """3% of the cells are of a rare kind: 30 of the 1,000 in A, and none of the 100 in B, which is so once in 20 times."""
+    for seed in range(3):
+        rng = np.random.default_rng([seed, 15])
+        n_places, kind = 4000, np.repeat([0, 1, 2, 3, 0, 1, 2], [700, 200, 70, 30, 70, 20, 10])
+        program = np.where(rng.random((4, n_places)) < 0.15, rng.normal(0.0, 1.2, (4, n_places)), 0.0)
+        rate = rng.gamma(0.7, 0.5 / 0.7, n_places) * np.exp(program[kind]) * rng.lognormal(0.0, 0.4, (kind.size, 1))
+        in_a = np.arange(kind.size) < 1000
+        rate[~in_a] *= deeper
+        assert int(_table(rng.poisson(rate), in_a)["significant"].sum()) <= 20
+
+
+def test_axes_are_what_cells_of_one_group_vary_along():
+    from intaglio.differential import Axes, Sample
+    rng = np.random.default_rng(16)
+    n_cells, n_places = 1000, 2000
+    kind, base = np.arange(n_cells) % 2, rng.gamma(1.0, 0.2, n_places)
+    program = rng.normal(0.0, 0.8, n_places)
+
+    def axes(kinds, alike):
+        counts = sp.csr_matrix(rng.poisson(base * np.exp(np.outer(kinds - 0.5, program)) * rng.lognormal(0.0, 0.4, (n_cells, 1))).astype(np.float32))
+        counts.sort_indices()
+        return Axes(Sample(counts), np.asarray(counts.sum(1), dtype=np.float64).ravel(), alike, (1.0, 0.0), 0)
+    everyone, half = np.zeros(n_cells, dtype=int), (np.arange(n_cells) < n_cells // 2).astype(int)
+    assert not axes(0.5 * np.ones(n_cells), everyone).any              # all cells are alike
+    assert not axes(half, half).any                                    # only the groups differ, and that is left out
+    found = axes(kind, half)                                           # both kinds in both groups
+    assert found.slope.shape[1] == 1
+    assert abs(np.corrcoef(found.slope[:, 0] * found.per_count, program)[0, 1]) > 0.9
+
+
+def test_how_long_an_axis_noise_alone_makes():
+    from intaglio.differential import _longest
+    rng = np.random.default_rng(20)
+    for n, noise in ((300, np.ones(3000)), (600, rng.gamma(0.7, 1.0, 3000) + 0.01), (2000, rng.lognormal(0.0, 1.0, 1000))):
+        seen = np.linalg.norm(rng.normal(size=(n, noise.size)) * np.sqrt(noise), 2) ** 2
+        assert 0.95 < seen / _longest(noise, n) < 1.02
+    np.testing.assert_allclose(_longest(np.ones(3000), 300), (np.sqrt(300) + np.sqrt(3000)) ** 2, rtol=1e-6)
+
+
+@pytest.mark.parametrize("n, n_start", [(400, 16), (20, 16), (12, 12)])
+def test_the_search_finds_all_axes_longer_than_noise(n, n_start):
+    from intaglio.differential import _long_axes
+    rng = np.random.default_rng(21)
+    edge = (np.sqrt(n) + np.sqrt(1000)) ** 2
+    ways, slopes = (np.linalg.qr(rng.normal(size=(m, min(n, 40))))[0] for m in (n, 1000))
+    M = rng.normal(size=(n, 1000)) + ways * np.sqrt(edge * np.geomspace(0.1, 30.0, ways.shape[1])) @ slopes.T
+    size, way = np.linalg.eigh(M @ M.T)
+    right = way[:, size > edge] * np.sqrt(size[size > edge])
+    for seed in range(3):
+        found = _long_axes(lambda Y: M @ (M.T @ Y), np.random.default_rng(seed).normal(size=(n, n_start)), edge)
+        assert found.shape == right.shape
+        np.testing.assert_allclose(found @ found.T, right @ right.T, atol=1e-4 * size.max())
+
+
+def test_chance_moves_two_groups_at_least_as_far_as_random_draws_of_their_cells():
+    """The cells of three donors are split at random, so A and B lie apart by the draw alone. The scatter of three donors often tells
+    of much less, but how the cells of each donor vary is known."""
+    from intaglio import differential as D
+    rng = np.random.default_rng(31)
+    n_cells, n_places, n_donors, each = 900, 3000, 3, 20
+    kind, donor = rng.integers(0, 6, n_cells), np.arange(n_cells) % n_donors
+    rate = rng.gamma(0.7, 0.7, n_places) * np.exp(np.where(rng.random((6, n_places)) < 0.3, rng.normal(0.0, 1.0, (6, n_places)), 0.0))
+    counts = sp.csr_matrix(rng.poisson(rate[kind]).astype(np.float32))
+    sample, depth = D.Sample(counts), np.asarray(counts.sum(1), dtype=np.float64).ravel()
+    axes = D.Axes(sample, depth, donor, (1.0, 0.0), 0)
+    assert axes.slope.shape[1] >= 5
+    spots, told, seen = axes.spots(axes.slope), [], []
+    for seed in range(300):
+        of_donors = [np.random.default_rng([seed, d]).permutation(np.flatnonzero(donor == d)) for d in range(n_donors)]
+        cells = [np.sort(np.concatenate([c[half] for c in of_donors])) for half in (slice(each), slice(each, 2 * each))]
+        seen.append(sum(sign * np.mean([np.average(spots[c[donor[c] == d]], axis=0, weights=depth[c[donor[c] == d]]) for d in range(n_donors)], axis=0) for sign, c in zip((1.0, -1.0), cells)))
+        if seed < 25:
+            weights = D._weights(*(np.bincount(donor[c], depth[c], n_donors) for c in cells))
+            a, b = (D.Group(sample, c, depth[c], donor[c], w) for c, w in zip(cells, weights))
+            told.append(np.diag(axes.scatter(a, b, float(n_donors - 1))[0]))
+    assert (np.array(told) > 0.6 * np.var(seen, axis=0)).all()
+
+
+def test_another_seed_changes_no_call_where_cells_vary_in_many_weak_ways():
+    """40 kinds of cells that differ a little from each other. A and B hold different mixtures of them."""
+    rng = np.random.default_rng([0, 37])
+    n_cells, n_places, n_kinds = 900, 6000, 40
+    base, sd = rng.gamma(0.7, 0.5, n_places), 0.7 * np.linspace(0.6, 1.6, n_kinds)[:, None]
+    program = np.where(rng.random((n_kinds, n_places)) < 0.3, rng.normal(0.0, sd, (n_kinds, n_places)), 0.0)
+    group = np.repeat([0, 1, 2], n_cells // 3)
+    mixtures = [*rng.dirichlet(np.full(n_kinds, 0.6), 2), np.full(n_kinds, 1.0 / n_kinds)]
+    kind = np.concatenate([rng.choice(n_kinds, n_cells // 3, p=share) for share in mixtures])
+    counts = 2 * rng.poisson(0.5 * base * np.exp(program[kind]) * rng.lognormal(0.0, 0.4, (n_cells, 1)))
+    results = [_table(counts, group == 0, group_b=group == 1, seed=seed) for seed in range(3)]
+    assert results[0]["significant"].sum() > 200
+    for other in results[1:]:
+        assert (results[0]["significant"] != other["significant"]).sum() <= 0.005 * results[0]["significant"].sum()
+        np.testing.assert_allclose(results[0]["log2fc"], other["log2fc"], atol=0.02)
+
+
+def test_more_scatter_between_donors_never_makes_the_direction_surer():
+    from intaglio import differential as D
+    one, nothing, usual = lambda x: np.array([float(x)]), np.zeros((1, 0)), np.eye(1, D.TIMES.size)
+    for ratio in (0.5, 2.0, 5.0):
+        wrong = []
+        for sd in (0.0, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0):
+            for x, y in ((100.0, 100.0 * np.exp(-ratio)), (100.0 * np.exp(-ratio), 100.0)):          # A higher than B, and B higher than A
+                follow = (np.array([[x]]), np.array([[y]]), np.zeros((1, 1)), np.zeros((1, 1)))
+                sign = D._judge(np.array([[0.0, 1.0, 0.0]]), usual, one(0), one(0), np.full((2, 1), sd ** 2), follow, (nothing, nothing), one(1), np.array([[1.0], [0.0]]), np.zeros((2, 1)), 5.0)[1]
+                wrong.append(0.5 * (1.0 - sign[0]))
+        assert np.allclose(wrong[::2], wrong[1::2]) and (np.diff(wrong[::2]) > -1e-9).all()
+        assert wrong[-1] > 0.3
+
+
+def test_a_place_that_both_views_see_higher_in_a_is_never_called_lower():
+    from intaglio import differential as D
+    one, usual = lambda x: np.array([float(x)]), np.eye(1, D.TIMES.size)
+    k, h, o, word, noise, own = one(1000), one(900), one(0), np.tanh(one(0.1)), one(0.05), one(0.01)
+    like, follow, alone = D._kinds(k, h, o, k, h, o, one(1), usual, word, noise, own, 0.0, 2.0 ** np.arange(-3.0, 2.0), 2.0 ** np.arange(-4.0, 3.5, 0.5))
+    P = D._posterior(like, np.full(like.shape[1], 1.0 / like.shape[1]))
+    for chance, believe in ((0.1, 0.2), (0.6, 0.5), (1.0, 1.0)):
+        ratio, sign = D._judge(P, usual, o, own, np.zeros((2, 1)), follow, alone, one(chance), np.array([[believe], [0.0]]), np.array([[0.01], [0.0]]), 10.0)
+        assert ratio[0] > 0 and -1e-12 <= sign[0] <= 1.0
+
+
+def test_the_order_of_cells_and_places_and_the_seed_do_not_matter():
+    ds, in_a, donors = _donors(4, 0, seed=7, fold=0.7, n_changed=400)
+    counts, rng = ds.X_leaf.toarray(), np.random.default_rng(0)
+    cells, places = rng.permutation(counts.shape[0]), rng.permutation(counts.shape[1])
+    for labels in (donors, None):
+        one = _table(counts, in_a, labels)
+        other = _table(counts[np.ix_(cells, places)], in_a[cells], None if labels is None else labels[cells])
+        for name in ("lfsr", "log2fc"):
+            np.testing.assert_allclose(one[name].to_numpy()[places], other[name].to_numpy(), atol=1e-6)
+        assert (one["significant"] == _table(counts, in_a, labels, seed=1)["significant"]).mean() > 0.995
+
+
+def test_differences_of_all_sizes_are_found():
+    """All places differ, most of them a little and some a lot."""
+    rng = np.random.default_rng(9)
+    in_a, change = np.arange(120) < 60, rng.laplace(0.0, 0.8, 4000)
+    result = _table(rng.poisson(rng.gamma(0.7, 2.0 / 0.7, 4000) * np.exp(np.where(in_a[:, None], 0.5, -0.5) * change) * rng.lognormal(0.0, 0.3, (120, 1))), in_a)
+    right = (np.sign(result["log2fc"]) == np.sign(change))[result["significant"]]
+    assert right.sum() > 2000 and (~right).sum() < 0.05 * right.size
+
+
+def test_donors_with_one_cell_each_and_places_that_only_one_group_has():
+    rng = np.random.default_rng(17)
+    in_a = np.arange(16) < 8
+    rate = np.tile(rng.gamma(1.0, 20.0, 1500), (16, 1)) * rng.lognormal(0.0, 0.2, (16, 1500))
+    rate[in_a, :50] = 0.0
+    counts = rng.poisson(rate)
+    with_donors, without = _table(counts, in_a, np.arange(16)), _table(counts, in_a)
+    for result in (with_donors, without):
+        assert np.isfinite(result[["log2fc", "lfsr", "qvalue"]].to_numpy()).all()
+        assert int(result["significant"][:50].sum()) >= 40 and int(result["significant"][50:].sum()) <= 8

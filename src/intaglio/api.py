@@ -9,7 +9,8 @@ import pandas as pd
 import scipy.sparse as sp
 
 from .aligner import from_fastqs as _from_fastqs
-from .differential import call_accessible_elements, differential_accessibility
+from .differential import differential_accessibility
+from .elements import call_accessible_elements
 from .embedding import IntaglioEmbedding, fit_embedding
 from .footprinting import (
     build_leaf_motif_matrices,
@@ -274,21 +275,15 @@ class Intaglio:
         group_b: Optional[np.ndarray] = None,
         donor_labels: Optional[np.ndarray] = None,
         alpha: float = 0.05,
-        n_mirrors: Optional[int] = None,
-        max_width_bp: Optional[int] = None,
+        *,
+        elements: Optional[pd.DataFrame] = None,
+        **former: object,
     ) -> pd.DataFrame:
-        """Multi-scale continuous peak-free differential accessibility."""
+        """Places whose accessibility differs between two groups of cells (``differential_accessibility``)."""
         if self.dataset is None:
             raise RuntimeError("Load or ingest a dataset first.")
         return differential_accessibility(
-            self.dataset,
-            group_a=group_a,
-            group_b=group_b,
-            donor_labels=donor_labels,
-            alpha=alpha,
-            n_mirrors=n_mirrors,
-            max_width_bp=max_width_bp,
-            seed=self.seed,
+            self.dataset, group_a, group_b, donor_labels=donor_labels, alpha=alpha, elements=elements, seed=self.seed, **former
         )
 
     def call_elements(

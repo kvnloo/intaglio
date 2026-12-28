@@ -65,14 +65,6 @@ def _single_thread_blas():
                         pass
 
 
-@contextlib.contextmanager
-def _blas_lock_if_needed():
-    if _HAVE_THREADPOOLCTL and _BLAS_SINGLE_THREAD_DEPTH > 0:
-        yield
-        return
-    with _BLAS_LOCK:
-        yield
-
 import hashlib
 import os
 import shutil

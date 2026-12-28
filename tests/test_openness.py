@@ -10,7 +10,8 @@ import pytest
 from scipy.special import digamma
 
 import intaglio
-from intaglio import differential, openness
+from intaglio import elements as caller
+from intaglio import openness
 from intaglio.openness import CLASSES, K, Survey, Track, length_class, window_reach
 
 
@@ -386,13 +387,13 @@ def test_each_group_of_cells_has_its_own_places(tmp_path):
 def test_copies_of_a_tandem_repeat(compiled, tmp_path, monkeypatch):
     """Ten copies in a row count ten times, on either strand; unknown bases and the end of the sequence are no trouble."""
     if not compiled:
-        monkeypatch.setattr(differential, "get_native_lib", lambda: None)
+        monkeypatch.setattr(caller, "get_native_lib", lambda: None)
     rng = np.random.default_rng(23)
     unique = ["".join(rng.choice(list("ACGT"), n)) for n in (3_000, 40, 3_000)]
     letters = unique[0] + 10 * unique[1] + "N" * 400 + unique[2]
     other = letters.translate(str.maketrans("ACGT", "TGCA"))[::-1]
     (tmp_path / "strands.fa").write_text(f">one\n{letters}\n>other\n{other}\n")
-    genome = differential._Genome(str(tmp_path / "strands.fa"))
+    genome = caller._Genome(str(tmp_path / "strands.fa"))
     start, end = np.array([1_000, 3_000, 3_400, 6_500]), np.array([1_400, 3_400, 3_800, 9_000])
     copies = genome.copies("one", start, end)
     assert copies == pytest.approx([1.0, 10.0, 1.0, 1.0], rel=0.05)
@@ -405,7 +406,7 @@ def test_sequence_is_read_right_whatever_the_lines_are(tmp_path):
     even = "\n".join(letters[i:i + 50] for i in range(0, 5_000, 50))
 
     def check(name, plain=True):
-        genome = differential._Genome(str(tmp_path / f"{name}.fa"))
+        genome = caller._Genome(str(tmp_path / f"{name}.fa"))
         genome.plain = plain                                         # if not, it is read as compressed files are
         for start, end in ((0, 5_000), (-3, 47), (49, 51), (4_960, 5_003), (120, 130)):
             expected = "".join(letters[i] if 0 <= i < 5_000 else "N" for i in range(start, end))
@@ -422,7 +423,7 @@ def test_sequence_is_read_right_whatever_the_lines_are(tmp_path):
     path, index = tmp_path / "even.fa", tmp_path / "even.fa.fai"
     path.write_bytes(f">chrα\n{even[:60]}{even[61:]}\n".encode("utf-8"))
     os.utime(index, (path.stat().st_mtime + 10, path.stat().st_mtime + 10))
-    genome = differential._Genome(str(path))
+    genome = caller._Genome(str(path))
     for start, end in ((0, 40), (52, 60), (0, 4_000)):
         assert not np.isin(genome.read("chrα", start, end), np.frombuffer(b"\n\r\0", dtype=np.uint8)).any()
 
@@ -501,7 +502,7 @@ def test_no_factor_is_called_where_nothing_is_open(tmp_path):
 
 def test_genome_reader_crlf_irregular_wrap_and_malformed_fai(tmp_path):
     """_Genome.read matches pyfaidx on CRLF, irregular interior wrap, and malformed .fai fallback."""
-    from intaglio.differential import _Genome
+    from intaglio.elements import _Genome
 
     seq = "ACGTNacgtn" * 17 + "GATTACA"
     for name, body in [

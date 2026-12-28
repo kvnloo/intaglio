@@ -176,17 +176,31 @@ def _compute_diploid_collision_score(
 
             valid = expected_raw > 1e-9
             if np.any(valid):
-                # Unified singlet-bulk trimmed Poisson MLE ratio-of-sums calibration across all depths and sparsities:
-                # smoothly trims the upper doublet tail without any discontinuous zero-fraction median cliff!
+                # Unified Anscombe sqrt(E_i)-weighted median initialization + singlet-bulk Jeffreys Poisson MLE IRLS:
+                # the sqrt(E_i)-weighted median is unbiased at all high-E compact singlets (unlike a lower-half mean),
+                # stays strictly inside singlets even at 25% high-depth doublets, avoids the unweighted zero-fraction cliff
+                # on shallow 70/30..95/5 singlets, and equals 0 (Jeffreys floor 0.5/sum(E_bulk)) on true diploid 2-allele
+                # singlets (c_i == 0) so doublets never contaminate the singlet null!
                 c_v = c[valid]
                 e_v = expected_raw[valid]
                 rat_v = c_v / e_v
-                q85 = float(np.quantile(rat_v, 0.85))
-                bulk = rat_v <= q85
-                e_sum = float(np.sum(e_v[bulk]))
-                kappa = (float(np.sum(c_v[bulk])) / e_sum) if e_sum > 1e-12 else 0.0
-                if kappa <= 0.0:
-                    kappa = float(np.sum(c_v)) / max(float(np.sum(e_v)), 1e-12)
+                ord_v = np.argsort(rat_v, kind="stable")
+                cum_w = np.cumsum(np.sqrt(e_v[ord_v]))
+                cut_i = int(np.searchsorted(cum_w, 0.5 * cum_w[-1]))
+                wmed = float(rat_v[ord_v[min(cut_i, rat_v.size - 1)]])
+                bulk = rat_v <= wmed
+                kappa = max(wmed, 0.5 / max(float(np.sum(e_v[bulk])), 1e-12))
+                for _ in range(5):
+                    exp_v = np.maximum(kappa * e_v, 1e-6)
+                    z_v = (c_v - exp_v) / np.sqrt(np.maximum(exp_v, 1.0))
+                    nb = np.abs(z_v) <= 3.0
+                    if int(np.count_nonzero(nb)) < max(1, c_v.size // 2):
+                        break
+                    nkap = (float(np.sum(c_v[nb])) + 0.5) / max(float(np.sum(e_v[nb])), 1e-12)
+                    if abs(nkap - kappa) <= 1e-6 * max(kappa, 1.0):
+                        kappa = nkap
+                        break
+                    kappa = nkap
                 expected = np.maximum(kappa * expected_raw, 1e-6)
                 z_raw = (c - expected) / np.sqrt(np.maximum(expected, 1.0))
                 med_z = float(np.median(z_raw))

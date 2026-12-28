@@ -1,8 +1,13 @@
+import gzip
+
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
 import intaglio
+
+
+DONORS = (None, np.tile(np.arange(4), 40), np.repeat(np.arange(8), 20))       # cells alone; four donors in both groups; four in each
 
 
 def test_differential_accessibility_excludes_disjoint_nested_leaves():
@@ -16,27 +21,22 @@ def test_differential_accessibility_excludes_disjoint_nested_leaves():
     X[group_a, 1], X[~group_a, 1] = rng.poisson(18.0, size=80), 0.0
     X[group_a, 2], X[~group_a, 2] = rng.poisson(0.5, size=80), rng.poisson(10.0, size=80)
     ds = intaglio.from_tile_matrix(sp.csr_matrix(X), ch, st, wd, min_leaf_count=1)
-    inv_fano = 1.0 / max(float(ds.count_fano_scale), 1.0)
-    exp = [float(X[group_a, 2].sum()) * inv_fano, float(X[~group_a, 2].sum()) * inv_fano]
-    paired = np.tile(np.arange(4), 40)
-    nested = np.concatenate([np.repeat(np.arange(4), 20), np.repeat(np.arange(4, 8), 20)])
-    for donors in (None, paired, nested):
-        df = intaglio.differential_accessibility(ds, group_a, ~group_a, donor_labels=donors, n_mirrors=8, seed=0)
-        hit = df[(df["chrom"] == "chr1") & (df["start"] >= 5000) & (df["start"] < 10000)]
-        assert len(hit) == 1
-        row = hit.iloc[0]
-        np.testing.assert_allclose([row["counts_a"], row["counts_b"]], exp, rtol=1e-4)
-        assert row["log2fc"] < -2.0 and row["z_sandwich"] < -10.0 and row["score"] < -10.0
+    for donors in DONORS:
+        df = intaglio.differential_accessibility(ds, group_a, ~group_a, donor_labels=donors)
+        assert len(df) == len(ch)
+        row = df[(df["chrom"] == "chr1") & (df["start"] == 7000)].iloc[0]
+        assert (row["counts_a"], row["counts_b"]) == (X[group_a, 2].sum(), X[~group_a, 2].sum())
+        assert row["log2fc"] < -2.0 and row["significant"]
+        row = df[(df["chrom"] == "chr1") & (df["start"] == 100)].iloc[0]
+        assert row["counts_b"] == 0 and row["log2fc"] > 2.0 and row["significant"]
 
 
 def test_differential_accessibility_off_grid_straddling_neighbors_and_one_based_tiles():
     rng = np.random.default_rng(11)
     group_a = np.arange(160) < 80
-    paired = np.tile(np.arange(4), 40)
-    nested = np.concatenate([np.repeat(np.arange(4), 20), np.repeat(np.arange(4, 8), 20)])
 
-    # Non-overlapping off-grid peaks: neutral high-count peak [200, 600) straddles st_bp=500,
-    # followed by differential peak [650, 1150) in bin 1 ([500, 1000)) and neutral flank [1200, 1700).
+    # Non-overlapping off-grid peaks: neutral high-count peak [200, 600) straddles 500,
+    # followed by differential peak [650, 1150) and neutral flank [1200, 1700).
     ch = ["chr1"] * 19 + ["chr2"] * 16
     st = [200, 650, 1200] + [10000 + 1000 * i for i in range(16)] + [1000 * i for i in range(16)]
     wd = [400, 500, 500] + [500] * 32
@@ -45,29 +45,38 @@ def test_differential_accessibility_off_grid_straddling_neighbors_and_one_based_
     X[:, 2] = rng.poisson(5.0, size=160)  # ~400 vs ~400 neutral right flank
     cell_in_donor = np.arange(160) % 20
     X[:, 1] = np.where(group_a, (cell_in_donor < 15).astype(np.float32), (cell_in_donor < 3).astype(np.float32))
-    ds = intaglio.from_tile_matrix(sp.csr_matrix(X), ch, st, wd, min_leaf_count=1)
-    inv_fano = 1.0 / max(float(ds.count_fano_scale), 1.0)
-    exp = [float(X[group_a, 1].sum()) * inv_fano, float(X[~group_a, 1].sum()) * inv_fano]
-    for donors in (None, paired, nested):
-        df = intaglio.differential_accessibility(ds, group_a, ~group_a, donor_labels=donors, n_mirrors=8, seed=0)
-        hit = df[(df["chrom"] == "chr1") & (df["start"] == 500) & (df["end"] == 1000)]
-        assert len(hit) == 1
-        row = hit.iloc[0]
-        np.testing.assert_allclose([row["counts_a"], row["counts_b"]], exp, rtol=1e-4)
-        assert row["log2fc"] > 2.0 and row["z_sandwich"] > 5.0 and row["score"] > 2.0
-
     # 1-based fixed-width tiles (1, 501, 1001, ...): tile [1, 501) ends at 501 > 500.
     st_1b = [1, 501, 1001] + [10001 + 1000 * i for i in range(16)] + [1001 + 1000 * i for i in range(16)]
-    wd_1b = [500] * len(ch)
-    ds_1b = intaglio.from_tile_matrix(sp.csr_matrix(X), ch, st_1b, wd_1b, min_leaf_count=1)
-    inv_fano_1b = 1.0 / max(float(ds_1b.count_fano_scale), 1.0)
-    exp_1b = [float(X[group_a, 1].sum()) * inv_fano_1b, float(X[~group_a, 1].sum()) * inv_fano_1b]
-    df_1b = intaglio.differential_accessibility(ds_1b, group_a, ~group_a, n_mirrors=8, seed=0)
-    hit_1b = df_1b[(df_1b["chrom"] == "chr1") & (df_1b["start"] == 500) & (df_1b["end"] == 1000)]
-    assert len(hit_1b) == 1
-    row_1b = hit_1b.iloc[0]
-    np.testing.assert_allclose([row_1b["counts_a"], row_1b["counts_b"]], exp_1b, rtol=1e-4)
-    assert row_1b["log2fc"] > 2.0 and row_1b["z_sandwich"] > 5.0 and row_1b["score"] > 2.0
+    for starts, widths in ((st, wd), (st_1b, [500] * len(ch))):
+        ds = intaglio.from_tile_matrix(sp.csr_matrix(X), ch, starts, widths, min_leaf_count=1)
+        for donors in DONORS:
+            df = intaglio.differential_accessibility(ds, group_a, ~group_a, donor_labels=donors)
+            hit = df[(df["chrom"] == "chr1") & (df["start"] == starts[1]) & (df["end"] == starts[1] + 500)]
+            assert len(hit) == 1
+            row = hit.iloc[0]
+            assert (row["counts_a"], row["counts_b"]) == (X[group_a, 1].sum(), X[~group_a, 1].sum())
+            assert row["log2fc"] > 2.0 and row["significant"]
+
+
+def test_given_places_hold_the_columns_whose_middle_lies_in_them():
+    rng = np.random.default_rng(11)
+    group_a = np.arange(160) < 80
+    ch = ["chr1"] * 19 + ["chr2"] * 16
+    st = [200, 650, 1200] + [10000 + 1000 * i for i in range(16)] + [1000 * i for i in range(16)]
+    wd = [400, 500, 500] + [500] * 32
+    X = rng.poisson(2.0, size=(160, len(ch))).astype(np.float32)
+    X[:, 0], X[:, 2] = rng.poisson(5.0, size=160), rng.poisson(5.0, size=160)
+    X[:, 1] = rng.poisson(np.where(group_a, 4.0, 0.5))
+    ds = intaglio.from_tile_matrix(sp.csr_matrix(X), ch, st, wd, min_leaf_count=1)
+    where = pd.DataFrame({"chrom": ["chr1", "chr1", "chr1", "chr1", "chr9"] + ch[3:], "start": [500, 0, 880, 5000, 0] + st[3:], "end": [1000, 1500, 940, 6000, 500] + [s + 500 for s in st[3:]]})
+    holds = [[1], [0, 1, 2], [1], [], []] + [[k] for k in range(3, len(ch))]           # by the middles 400, 900 and 1450; the third is narrower than its column
+    for donors in DONORS:
+        df = intaglio.differential_accessibility(ds, group_a, ~group_a, donor_labels=donors, elements=where)
+        got = where.merge(df, on=["chrom", "start", "end"], how="left")
+        for own, a, b in zip(holds, got["counts_a"], got["counts_b"]):
+            assert (a, b) == (X[np.ix_(group_a, own)].sum(), X[np.ix_(~group_a, own)].sum())
+        assert got["significant"][0] and got["log2fc"][0] > 1.5
+        assert (got["lfsr"][[3, 4]] == 1.0).all() and not got["significant"][[3, 4]].any()
 
 
 def test_linking_excludes_disjoint_nested_leaves_for_elements_and_tss():
@@ -119,3 +128,23 @@ def test_linking_cis_window_sorts_overlapping_elements_by_midpoint():
         lk = intaglio.link_enhancers_to_genes(ds_i, tss, rna_counts=sp.csc_matrix(rna), rna_gene_names=["G1", "G2"], elements_df=el_i, max_cis_bp=5000, seed=0)
         hit = lk[(lk["gene_name"] == "G1") & (lk["start"] == 2000) & (lk["end"] == 2500)]
         assert len(hit) == 1 and int(hit.iloc[0]["distance_bp"]) == 50 and float(hit.iloc[0]["z_link"]) > 2.5
+
+
+def test_fragments_are_counted_once_in_every_place_that_holds_one_of_their_cuts(tmp_path):
+    rng = np.random.default_rng(3)
+    size, n_cells, rows = {"chr1": 60000, "chr2": 30000}, 12, []
+    for chrom, n in (("chr1", 3000), ("chr2", 1500)):
+        start = rng.integers(0, size[chrom] - 700, n)
+        rows += [(chrom, int(s), int(s + w), int(c)) for s, w, c in zip(start, rng.integers(30, 600, n), rng.integers(0, n_cells, n))]
+    rows += [rows[i] for i in rng.integers(0, len(rows), 600)]                      # PCR duplicates
+    with gzip.open(tmp_path / "f.tsv.gz", "wt") as f:
+        f.writelines(f"{c}\t{s}\t{e}\tC{x}\t1\n" for c, s, e, x in sorted(rows))
+    ds = intaglio.ingest_fragments(tmp_path / "f.tsv.gz", [f"C{i}" for i in range(n_cells)], size)
+    where = pd.DataFrame([(c, int(s), int(s + w)) for c in ("chr2", "chr1") for s, w in zip(rng.integers(0, size[c] - 3000, 60), rng.integers(1, 3000, 60))], columns=["chrom", "start", "end"])
+    where = pd.concat([where, pd.DataFrame({"chrom": ["chrUn"], "start": [100], "end": [900]})], ignore_index=True)       # overlapping places, and one that no fragment can reach
+    group_a = np.arange(n_cells) < 5
+    got = where.merge(intaglio.differential_accessibility(ds, group_a, elements=where), on=["chrom", "start", "end"])
+    assert len(got) == len(where)
+    for row in got.itertuples():
+        of = [x for c, s, e, x in set(rows) if c == row.chrom and (row.start <= s < row.end or row.start <= e - 1 < row.end)]
+        assert (row.counts_a, row.counts_b) == (sum(x < 5 for x in of), sum(x >= 5 for x in of))

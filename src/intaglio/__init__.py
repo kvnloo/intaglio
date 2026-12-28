@@ -1,7 +1,8 @@
 """INTAGLIO: Zero-tuning, peak-free single-cell ATAC-seq & Multiome analysis."""
 from .aligner import align_fastqs, build_index, detect_chemistry, detect_stream_roles, from_fastqs, inspect_index
 from .api import Intaglio
-from .differential import call_accessible_elements, differential_accessibility
+from .differential import differential_accessibility
+from .elements import call_accessible_elements
 from .embedding import IntaglioEmbedding, compute_same_state_log_bf_knn, fit_embedding
 from .footprinting import (
     build_leaf_motif_matrices,
@@ -33,7 +34,7 @@ from .linking import link_enhancers_to_genes, to_nomos_prior
 from .store import CompactChromatinStore
 from .tn5_bias import Tn5BiasModel, fit_cell_gc_tilts, fit_tn5_bias_model
 
-__version__ = "0.15.5"
+__version__ = "0.16.0"
 
 __all__ = [
     "Intaglio",
